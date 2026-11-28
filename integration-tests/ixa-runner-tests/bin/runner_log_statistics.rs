@@ -1,3 +1,6 @@
+// Kept on the deprecated `run_with_args` to check that it still works.
+#![allow(deprecated)]
+
 use std::time::Duration;
 
 use ixa::execution_stats::{log_execution_statistics, ExecutionStatistics};

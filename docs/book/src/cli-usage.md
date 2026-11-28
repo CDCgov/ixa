@@ -4,7 +4,7 @@ This document contains the help content for the `ixa` command-line program.
 
 ## `ixa`
 
-Default cli arguments for Ixa runner
+The standard command line arguments of an Ixa model
 
 **Usage:** `ixa [OPTIONS]`
 

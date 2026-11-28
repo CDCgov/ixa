@@ -1,3 +1,6 @@
+// Kept on the deprecated `run_with_custom_args` to check that it still works.
+#![allow(deprecated)]
+
 use clap::Args;
 use ixa::runner::run_with_custom_args;
 

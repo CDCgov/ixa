@@ -49,56 +49,55 @@ Run runner_test_custom_args --help -v to see more options
     }
 
     #[test]
-    fn test_merged_args_help_exits_zero() {
-        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_merged_args")
+    fn model_parser_help_lists_ixa_and_model_options() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("model_args")
             .arg("--help")
             .output()
             .unwrap();
         assert!(output.status.success());
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("Usage:"));
+        assert!(stdout.contains("A model that adds an option"));
+        assert!(stdout.contains("Usage: model_args"));
         assert!(stdout.contains("--random-seed"));
+        assert!(stdout.contains("The option the model adds"));
     }
 
     #[test]
-    fn test_merged_args_config_with_cli_override() {
+    fn model_parser_reads_ixa_and_model_options() {
+        assert_cmd::cargo::cargo_bin_cmd!("model_args")
+            .args(["--no-stats", "--random-seed", "42", "-a", "9"])
+            .assert()
+            .success()
+            .stdout(
+                "Current log levels enabled: ERROR
+Run model_args --help -v to see more options
+seed=42 a=9\n",
+            );
+    }
+
+    #[test]
+    fn model_parser_rejects_unknown_options() {
+        assert_cmd::cargo::cargo_bin_cmd!("model_args")
+            .arg("--no-such-option")
+            .assert()
+            .failure()
+            .code(2);
+    }
+
+    #[test]
+    fn config_args_section_is_an_error() {
         let temp_dir = tempdir().unwrap();
         let config_path = temp_dir.path().join("config.json");
-        fs::write(
-            &config_path,
-            r#"{
-  "args": {
-    "random_seed": 42,
-    "custom": { "a": 7 }
-  }
-}
-"#,
-        )
-        .unwrap();
+        fs::write(&config_path, r#"{ "args": { "random_seed": 42 } }"#).unwrap();
 
-        assert_cmd::cargo::cargo_bin_cmd!("runner_merged_args")
+        let output = assert_cmd::cargo::cargo_bin_cmd!("model_args")
             .arg("--config")
             .arg(&config_path)
-            .arg("--no-stats")
-            .assert()
-            .success()
-            .stdout(format!(
-                "Loading global properties from: {:?}\nCurrent log levels enabled: ERROR\nRun runner_merged_args --help -v to see more options\nseed=42 a=7\n",
-                config_path
-            ));
-
-        assert_cmd::cargo::cargo_bin_cmd!("runner_merged_args")
-            .arg("--config")
-            .arg(&config_path)
-            .arg("--no-stats")
-            .arg("-a")
-            .arg("9")
-            .assert()
-            .success()
-            .stdout(format!(
-                "Loading global properties from: {:?}\nCurrent log levels enabled: ERROR\nRun runner_merged_args --help -v to see more options\nseed=42 a=9\n",
-                config_path
-            ));
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("no longer read from the config file"));
     }
 
     #[test]

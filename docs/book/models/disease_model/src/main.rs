@@ -4,7 +4,7 @@ mod infection_manager;
 mod people;
 mod transmission_manager;
 
-use ixa::{error, info, run_with_args, Context};
+use ixa::{info, Context, IxaArgs, IxaError};
 
 static POPULATION: u64 = 100;
 static FORCE_OF_INFECTION: f64 = 0.1;
@@ -12,23 +12,17 @@ static INFECTION_DURATION: f64 = 10.0;
 static MAX_TIME: f64 = 200.0;
 // ANCHOR_END: header
 
-fn main() {
-    let result = run_with_args(|context: &mut Context, _args, _| {
-        // Cap the run without keeping an otherwise completed simulation alive.
-        context.schedule_shutdown(MAX_TIME);
-        people::init(context);
-        transmission_manager::init(context);
-        infection_manager::init(context);
-        incidence_report::init(context).expect("Failed to init incidence report");
-        Ok(())
-    });
+fn main() -> Result<(), IxaError> {
+    let mut context = Context::from_args(IxaArgs::parse())?;
 
-    match result {
-        Ok(_) => {
-            info!("Simulation finished executing");
-        }
-        Err(e) => {
-            error!("Simulation exited with error: {}", e);
-        }
-    }
+    // Cap the run without keeping an otherwise completed simulation alive.
+    context.schedule_shutdown(MAX_TIME);
+    people::init(&mut context);
+    transmission_manager::init(&mut context);
+    infection_manager::init(&mut context);
+    incidence_report::init(&mut context)?;
+
+    context.execute();
+    info!("Simulation finished executing");
+    Ok(())
 }

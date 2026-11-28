@@ -124,8 +124,11 @@ pub use random::{ContextRandomExt, RngId};
 pub mod report;
 pub use report::{ConfigReportOptions, ContextReportExt, Report};
 
+pub mod args;
+pub use args::IxaArgs;
 pub mod runner;
-pub use runner::{run_with_args, run_with_custom_args, run_with_merged_args, BaseArgs, RunnerArgs};
+#[allow(deprecated)]
+pub use runner::{run_with_args, run_with_custom_args, BaseArgs};
 
 pub mod log;
 pub use log::{

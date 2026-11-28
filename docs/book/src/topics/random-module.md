@@ -84,25 +84,25 @@ Initialization of the `random` module only needs to be done one time for a given
 the source. It is not an error to initialize more than once, but the `random`
 module's state will be reset on the second initialization.
 
-#### automatically with `run_with_args()`
+#### automatically with `Context::from_args()`
 
-This step is automatically done for you if you use `run_with_args()`, which is
-the recommended way to run your model. This allows you to provide a seed for the
-random module as a command line parameter, among other conveniences.
+This step is automatically done for you if you create your `Context` with
+`Context::from_args()`, which is the recommended way to run your model. This
+allows you to provide a seed for the random module as a command line parameter,
+among other conveniences.
 
-#### manually with `run_with_args()`
+#### manually after `Context::from_args()`
 
-Even if you are using `run_with_args()`, you might still wish to
+Even if you are using `Context::from_args()`, you might still wish to
 programmatically initialize the `Context` with a hard-coded random seed, say,
 during development.
 
 ```rust
-fn main() {
-    run_with_args(|context, _, _| {
-        context.init_random(42);
-        Ok(())
-    })
-    .unwrap();
+fn main() -> Result<(), IxaError> {
+    let mut context = Context::from_args(IxaArgs::parse())?;
+    context.init_random(42);
+    context.execute();
+    Ok(())
 }
 ```
 

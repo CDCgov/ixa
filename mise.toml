@@ -60,7 +60,7 @@ done
 description = "Build the Rust cli docs, API docs and Ixa website"
 run = '''
   mise run rust:version
-  cargo run --features write_cli_usage --example basic-infection -- --markdown-help
+  IXA_WRITE_CLI_USAGE=1 cargo test -p ixa --lib cli_usage_page
   cargo doc --all-features --no-deps
   rm -rf website/{book,doc}
   cp -r target/doc website
