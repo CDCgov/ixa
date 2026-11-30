@@ -4,13 +4,18 @@
 //! time-ordered plans and shutdown-time plans, sharing a single generational
 //! slab and monotonic tie-breaking sequence.
 
+use std::marker::PhantomData;
 use std::mem::{align_of, size_of, ManuallyDrop, MaybeUninit};
 
 use crate::context::{Context, ExecutionPhase};
 use crate::trace;
 
+type Callback = dyn FnOnce(&mut Context);
+
 const INLINE_CALLBACK_SIZE: usize = 32;
-const INLINE_CALLBACK_ALIGN: usize = align_of::<u64>();
+// Read from the storage type, so the inline check cannot drift from it.
+const INLINE_CALLBACK_ALIGN: usize = align_of::<InlineCallbackStorage>();
+const _: () = assert!(size_of::<InlineCallbackStorage>() == INLINE_CALLBACK_SIZE);
 
 #[repr(C, align(8))]
 struct InlineCallbackStorage([MaybeUninit<u8>; INLINE_CALLBACK_SIZE]);
@@ -27,6 +32,8 @@ struct SmallCallbackVTable {
 pub(crate) struct SmallCallback {
     storage: InlineCallbackStorage,
     vtable: &'static SmallCallbackVTable,
+    /// The closure may not be `Send` or `Sync`, so neither is this.
+    _closure: PhantomData<Box<Callback>>,
 }
 
 impl SmallCallback {
@@ -34,8 +41,9 @@ impl SmallCallback {
     pub(crate) fn new<F: FnOnce(&mut Context) + 'static>(callback: F) -> Self {
         let mut storage = InlineCallbackStorage([MaybeUninit::uninit(); INLINE_CALLBACK_SIZE]);
         if size_of::<F>() <= INLINE_CALLBACK_SIZE && align_of::<F>() <= INLINE_CALLBACK_ALIGN {
-            // SAFETY: `storage` is 8-byte aligned and 32 bytes wide, which satisfies
-            // `F`'s size and alignment requirements checked above.
+            // SAFETY: `storage` is `INLINE_CALLBACK_SIZE` bytes wide and
+            // `INLINE_CALLBACK_ALIGN` aligned, which the check above shows is
+            // enough for `F`.
             unsafe {
                 storage.0.as_mut_ptr().cast::<F>().write(callback);
             }
@@ -45,6 +53,7 @@ impl SmallCallback {
                     call: Self::call_inline::<F>,
                     drop: Self::drop_inline::<F>,
                 },
+                _closure: PhantomData,
             }
         } else {
             const {
@@ -65,6 +74,7 @@ impl SmallCallback {
                     call: Self::call_boxed::<F>,
                     drop: Self::drop_boxed::<F>,
                 },
+                _closure: PhantomData,
             }
         }
     }
@@ -162,12 +172,11 @@ impl PlanSlab {
             };
             PlanId::from_parts(index as u32, generation)
         } else {
-            let index = u32::try_from(self.slots.len())
-                .expect("Ixa internal error: plan slab capacity exceeded u32::MAX");
             assert!(
-                index < MAX_SLOT_INDEX,
-                "Ixa internal error: plan slab capacity exceeded 2^30 - 1"
+                self.slots.len() <= MAX_SLOT_INDEX as usize,
+                "Ixa cannot hold more than 2^30 scheduled plans at once"
             );
+            let index = self.slots.len() as u32;
             self.slots.push(PlanSlot::Occupied {
                 generation_and_flags: passive_bit,
                 sequence,
@@ -191,27 +200,9 @@ impl PlanSlab {
         slot_index: u32,
         expected_sequence: u32,
     ) -> Option<(SmallCallback, bool)> {
-        let slot = self.slots.get_mut(slot_index as usize)?;
-        match slot {
-            PlanSlot::Occupied {
-                generation_and_flags,
-                sequence,
-                ..
-            } if *sequence == expected_sequence => {
-                let is_passive = (*generation_and_flags & PASSIVE_FLAG) != 0;
-                let next_generation = (*generation_and_flags + 1) & GENERATION_MASK;
-                let previous = std::mem::replace(
-                    slot,
-                    PlanSlot::Vacant {
-                        generation: next_generation,
-                        next_free: self.free_head,
-                    },
-                );
-                self.free_head = slot_index;
-                match previous {
-                    PlanSlot::Occupied { callback, .. } => Some((callback, is_passive)),
-                    PlanSlot::Vacant { .. } => unreachable!(),
-                }
+        match self.slots.get(slot_index as usize)? {
+            PlanSlot::Occupied { sequence, .. } if *sequence == expected_sequence => {
+                Some(self.vacate(slot_index))
             }
             _ => None,
         }
@@ -220,29 +211,51 @@ impl PlanSlab {
     #[inline]
     fn remove_by_id(&mut self, plan_id: PlanId) -> Option<(SmallCallback, bool)> {
         let slot_index = plan_id.slot_index();
-        let expected_generation = plan_id.generation();
-        let slot = self.slots.get_mut(slot_index as usize)?;
-        match slot {
+        match self.slots.get(slot_index as usize)? {
             PlanSlot::Occupied {
                 generation_and_flags,
                 ..
-            } if (*generation_and_flags & GENERATION_MASK) == expected_generation => {
-                let is_passive = (*generation_and_flags & PASSIVE_FLAG) != 0;
-                let next_generation = (expected_generation + 1) & GENERATION_MASK;
-                let previous = std::mem::replace(
-                    slot,
-                    PlanSlot::Vacant {
-                        generation: next_generation,
-                        next_free: self.free_head,
-                    },
-                );
-                self.free_head = slot_index;
-                match previous {
-                    PlanSlot::Occupied { callback, .. } => Some((callback, is_passive)),
-                    PlanSlot::Vacant { .. } => unreachable!(),
-                }
+            } if (*generation_and_flags & GENERATION_MASK) == plan_id.generation() => {
+                Some(self.vacate(slot_index))
             }
             _ => None,
+        }
+    }
+
+    /// Empties an occupied slot, returning its callback and whether it was passive.
+    ///
+    /// A slot on its last generation is retired instead of reused, so a
+    /// `PlanId` is never issued twice.
+    #[inline]
+    fn vacate(&mut self, slot_index: u32) -> (SmallCallback, bool) {
+        let slot = &mut self.slots[slot_index as usize];
+        let PlanSlot::Occupied {
+            generation_and_flags,
+            ..
+        } = slot
+        else {
+            unreachable!("Ixa internal error: vacated an empty plan slot")
+        };
+        let is_passive = (*generation_and_flags & PASSIVE_FLAG) != 0;
+        let generation = *generation_and_flags & GENERATION_MASK;
+        let is_retired = generation == GENERATION_MASK;
+        let vacant = PlanSlot::Vacant {
+            generation: generation.wrapping_add(1) & GENERATION_MASK,
+            next_free: self.free_head,
+        };
+        let previous = std::mem::replace(slot, vacant);
+        if !is_retired {
+            self.free_head = slot_index;
+        }
+        match previous {
+            PlanSlot::Occupied { callback, .. } => (callback, is_passive),
+            PlanSlot::Vacant { .. } => unreachable!(),
+        }
+    }
+
+    fn set_sequence(&mut self, slot_index: u32, new_sequence: u32) {
+        if let PlanSlot::Occupied { sequence, .. } = &mut self.slots[slot_index as usize] {
+            *sequence = new_sequence;
         }
     }
 
@@ -302,7 +315,7 @@ impl<T: Copy + Ord> QuadHeap<T> {
         let len = data.len();
         let mut index = 0;
 
-        // Fast path: all 4 children exist (one 64-byte cache line for 16-byte keys).
+        // Fast path: all 4 children exist (64 adjacent bytes for 16-byte keys).
         while (index << 2) + 4 < len {
             let first = (index << 2) + 1;
             let children = &data[first..first + 4];
@@ -354,6 +367,17 @@ impl<T: Copy + Ord> QuadHeap<T> {
     #[allow(dead_code)]
     fn clear(&mut self) {
         self.data.clear();
+    }
+
+    fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    /// Replaces the contents with `values` in any order.
+    fn replace_with(&mut self, mut values: Vec<T>) {
+        // A descending array is a valid max-heap.
+        values.sort_unstable_by(|a, b| b.cmp(a));
+        self.data = values;
     }
 
     #[cfg(feature = "profiling")]
@@ -418,7 +442,7 @@ impl PlanQueue {
         is_passive: bool,
     ) -> PlanId {
         trace!("adding plan at {time}");
-        let sequence = self.next_sequence;
+        let sequence = self.take_sequence();
         let plan_id = self.slab.insert(callback, sequence, is_passive);
         self.queue.push(PlanSchedule::new(
             sequence,
@@ -429,10 +453,6 @@ impl PlanQueue {
         if !is_passive {
             self.regular_plan_count += 1;
         }
-        self.next_sequence = self
-            .next_sequence
-            .checked_add(1)
-            .expect("Ixa internal error: plan sequence overflow");
         self.update_profiling_high_water_marks();
 
         plan_id
@@ -448,7 +468,7 @@ impl PlanQueue {
         phase: ExecutionPhase,
     ) -> PlanId {
         trace!("adding shutdown-time plan");
-        let sequence = self.next_sequence;
+        let sequence = self.take_sequence();
         let plan_id = self.slab.insert(callback, sequence, true);
         self.shutdown_queue.push(PlanSchedule::new(
             sequence,
@@ -456,13 +476,57 @@ impl PlanQueue {
             0.0,
             phase,
         ));
-        self.next_sequence = self
-            .next_sequence
-            .checked_add(1)
-            .expect("Ixa internal error: plan sequence overflow");
         self.update_profiling_high_water_marks();
 
         plan_id
+    }
+
+    #[inline]
+    fn take_sequence(&mut self) -> u32 {
+        if self.next_sequence == u32::MAX {
+            self.renumber_sequences();
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        sequence
+    }
+
+    /// Renumbers the scheduled plans from zero in their insertion order and
+    /// drops the heap entries of canceled plans.
+    ///
+    /// Runs when the 32-bit sequence is used up, once per 2^32 plans at most.
+    /// A `PlanId` does not hold the sequence, so ids stay valid.
+    #[cold]
+    fn renumber_sequences(&mut self) {
+        let mut live_entries: Vec<(PlanSchedule, bool)> = Vec::new();
+        for (heap, is_shutdown) in [(&self.queue, false), (&self.shutdown_queue, true)] {
+            for &entry in heap.as_slice() {
+                if self
+                    .slab
+                    .contains_schedule(entry.slot_index(), entry.sequence())
+                {
+                    live_entries.push((entry, is_shutdown));
+                }
+            }
+        }
+        live_entries.sort_unstable_by_key(|(entry, _)| entry.sequence());
+
+        // At most 2^30 plans are live, so the new sequences fit with room to spare.
+        self.next_sequence = live_entries.len() as u32;
+        let mut regular_entries = Vec::new();
+        let mut shutdown_entries = Vec::new();
+        for (new_sequence, (entry, is_shutdown)) in live_entries.into_iter().enumerate() {
+            let new_sequence = new_sequence as u32;
+            self.slab.set_sequence(entry.slot_index(), new_sequence);
+            let renumbered = entry.with_sequence(new_sequence);
+            if is_shutdown {
+                shutdown_entries.push(renumbered);
+            } else {
+                regular_entries.push(renumbered);
+            }
+        }
+        self.queue.replace_with(regular_entries);
+        self.shutdown_queue.replace_with(shutdown_entries);
     }
 
     /// Cancel a plan that has been added to either queue.
@@ -643,7 +707,7 @@ impl Default for PlanQueue {
 pub(crate) struct PlanSchedule {
     /// Packed as `!(ordered_time:64 | phase:2 | sequence:32 | slot_index:30)`
     /// so that the earliest plan has the largest key: one integer comparison
-    /// per heap step, and four 16-byte children fit in one 64-byte cache line.
+    /// per heap step, and four sibling keys take 64 adjacent bytes.
     key: u128,
 }
 
@@ -668,6 +732,13 @@ impl PlanSchedule {
             | (u64::from(sequence) << SLOT_INDEX_BITS)
             | u64::from(slot_index);
         let ascending = (u128::from(ordered_time) << 64) | u128::from(low);
+        Self { key: !ascending }
+    }
+
+    /// The same time, phase and slot with another sequence.
+    fn with_sequence(self, sequence: u32) -> Self {
+        let sequence_mask = u128::from(u32::MAX) << SLOT_INDEX_BITS;
+        let ascending = (!self.key & !sequence_mask) | (u128::from(sequence) << SLOT_INDEX_BITS);
         Self { key: !ascending }
     }
 
@@ -736,11 +807,56 @@ pub(crate) struct Plan {
 #[cfg(test)]
 #[allow(clippy::float_cmp)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BinaryHeap, VecDeque};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::rc::Rc;
 
-    use super::{PlanQueue, PlanSchedule, SmallCallback};
+    use super::{
+        PlanId, PlanQueue, PlanSchedule, PlanSlot, QuadHeap, SmallCallback, GENERATION_MASK,
+        INLINE_CALLBACK_SIZE,
+    };
     use crate::context::{Context, ExecutionPhase};
+
+    const PHASES: [ExecutionPhase; 3] = [
+        ExecutionPhase::First,
+        ExecutionPhase::Normal,
+        ExecutionPhase::Last,
+    ];
+
+    /// Rounds of each randomized test, fewer under Miri, which is far slower.
+    const ROUNDS: u64 = if cfg!(miri) { 10 } else { 300 };
+
+    /// A small deterministic generator, so the tests need no RNG setup.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    /// A plan as the reference model sees it.
+    struct ModelPlan {
+        time: f64,
+        phase: ExecutionPhase,
+        insertion_order: u32,
+        plan_id: PlanId,
+    }
+
+    fn sort_model(model: &mut [ModelPlan]) {
+        model.sort_by(|a, b| {
+            a.time
+                .partial_cmp(&b.time)
+                .unwrap()
+                .then(a.phase.cmp(&b.phase))
+                .then(a.insertion_order.cmp(&b.insertion_order))
+        });
+    }
 
     fn callback(value: u32, observed: Rc<RefCell<Vec<u32>>>) -> SmallCallback {
         SmallCallback::new(move |_| observed.borrow_mut().push(value))
@@ -926,6 +1042,117 @@ mod tests {
         assert_eq!(second_plan.time, 2.0);
         run_plan(second_plan, &mut context);
         assert_eq!(*observed.borrow(), vec![1, 2]);
+    }
+
+    struct DropCounter(Rc<Cell<usize>>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    /// A callback holding a `DropCounter`, stored inline or, with padding, boxed.
+    fn counting_callback(drops: &Rc<Cell<usize>>, is_boxed: bool, panics: bool) -> SmallCallback {
+        let counter = DropCounter(Rc::clone(drops));
+        if is_boxed {
+            let padding = [0u64; 8];
+            let closure = move |_: &mut Context| {
+                let _held = (&counter, padding);
+                assert!(!panics, "callback panicked on purpose");
+            };
+            assert!(size_of_val(&closure) > INLINE_CALLBACK_SIZE);
+            SmallCallback::new(closure)
+        } else {
+            let closure = move |_: &mut Context| {
+                let _held = &counter;
+                assert!(!panics, "callback panicked on purpose");
+            };
+            assert!(size_of_val(&closure) <= INLINE_CALLBACK_SIZE);
+            SmallCallback::new(closure)
+        }
+    }
+
+    #[test]
+    fn small_callback_drops_its_captures_exactly_once() {
+        let mut context = Context::new();
+        for is_boxed in [false, true] {
+            let drops = Rc::new(Cell::new(0));
+
+            // Dropped without being called.
+            drop(counting_callback(&drops, is_boxed, false));
+            assert_eq!(drops.get(), 1);
+
+            // Called.
+            counting_callback(&drops, is_boxed, false).call(&mut context);
+            assert_eq!(drops.get(), 2);
+
+            // Called and panicked.
+            let callback = counting_callback(&drops, is_boxed, true);
+            let result = catch_unwind(AssertUnwindSafe(|| callback.call(&mut context)));
+            assert!(result.is_err());
+            assert_eq!(drops.get(), 3);
+
+            // Moved by a queue that reallocates, then half called and half dropped.
+            let mut queue = VecDeque::new();
+            for _ in 0..100 {
+                queue.push_back(counting_callback(&drops, is_boxed, false));
+            }
+            for _ in 0..50 {
+                queue.pop_front().unwrap().call(&mut context);
+            }
+            assert_eq!(drops.get(), 53);
+            drop(queue);
+            assert_eq!(drops.get(), 103);
+        }
+    }
+
+    #[test]
+    fn small_callback_holds_zero_sized_and_over_aligned_closures() {
+        #[repr(align(64))]
+        #[derive(Clone, Copy)]
+        struct WideZeroSized;
+
+        #[repr(align(64))]
+        #[derive(Clone, Copy)]
+        struct Wide(u8);
+
+        let mut context = Context::new();
+        let calls = Rc::new(Cell::new(0));
+
+        // Zero-sized and over-aligned: boxed without an allocation.
+        let wide = WideZeroSized;
+        let closure = move |_: &mut Context| {
+            let held = wide;
+            assert_eq!(std::ptr::from_ref(&held).align_offset(64), 0);
+        };
+        assert_eq!(size_of_val(&closure), 0);
+        SmallCallback::new(closure).call(&mut context);
+        drop(SmallCallback::new(closure));
+
+        // Over-aligned with data: the box keeps the alignment.
+        let wide = Wide(7);
+        let calls_clone = Rc::clone(&calls);
+        let closure = move |_: &mut Context| {
+            assert_eq!(std::ptr::from_ref(&wide).align_offset(64), 0);
+            calls_clone.set(calls_clone.get() + u64::from(wide.0));
+        };
+        SmallCallback::new(closure).call(&mut context);
+        assert_eq!(calls.get(), 7);
+
+        // Exactly the inline size.
+        let payload = [1u64, 2, 3];
+        let calls_clone = Rc::clone(&calls);
+        let closure = move |_: &mut Context| {
+            calls_clone.set(calls_clone.get() + payload.iter().sum::<u64>());
+        };
+        assert_eq!(size_of_val(&closure), INLINE_CALLBACK_SIZE);
+        SmallCallback::new(closure).call(&mut context);
+        assert_eq!(calls.get(), 13);
+
+        // A plain function item, zero-sized and stored inline.
+        fn function_item(_: &mut Context) {}
+        SmallCallback::new(function_item).call(&mut context);
     }
 
     #[test]
@@ -1199,5 +1426,202 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quad_heap_matches_binary_heap() {
+        let mut rng = TestRng(7);
+        for round in 0..ROUNDS {
+            let mut quad_heap = QuadHeap::new();
+            let mut binary_heap = BinaryHeap::new();
+            for _ in 0..=rng.below(400) {
+                if rng.below(3) == 0 {
+                    assert_eq!(quad_heap.pop(), binary_heap.pop());
+                } else {
+                    // Few distinct values in early rounds, so ties are common.
+                    let value = rng.below(1 + round);
+                    quad_heap.push(value);
+                    binary_heap.push(value);
+                }
+                assert_eq!(quad_heap.peek(), binary_heap.peek());
+            }
+            while let Some(expected) = binary_heap.pop() {
+                assert_eq!(quad_heap.pop(), Some(expected));
+            }
+            assert_eq!(quad_heap.pop(), None);
+        }
+    }
+
+    #[test]
+    fn queue_matches_a_sorted_model_through_adds_cancels_and_pops() {
+        let mut rng = TestRng(11);
+        for _ in 0..ROUNDS {
+            let observed = Rc::new(RefCell::new(Vec::new()));
+            let mut context = Context::new();
+            let mut plan_queue = PlanQueue::new();
+            let mut model: Vec<ModelPlan> = Vec::new();
+            let mut expected = Vec::new();
+            let mut insertion_order = 0;
+
+            for _ in 0..rng.below(300) {
+                match rng.below(5) {
+                    0..=2 => {
+                        let time = rng.below(8) as f64;
+                        let phase = PHASES[rng.below(3) as usize];
+                        let observed_clone = Rc::clone(&observed);
+                        let callback = if rng.below(2) == 0 {
+                            callback(insertion_order, observed_clone)
+                        } else {
+                            // Too large to store inline.
+                            let padding = [insertion_order; 12];
+                            SmallCallback::new(move |_| {
+                                observed_clone.borrow_mut().push(padding[11]);
+                            })
+                        };
+                        let plan_id = plan_queue.add_plan(time, callback, phase, false);
+                        model.push(ModelPlan {
+                            time,
+                            phase,
+                            insertion_order,
+                            plan_id,
+                        });
+                        insertion_order += 1;
+                    }
+                    3 => {
+                        if !model.is_empty() {
+                            let index = rng.below(model.len() as u64) as usize;
+                            let canceled = model.swap_remove(index);
+                            assert!(plan_queue.cancel_plan(&canceled.plan_id).is_some());
+                            assert!(plan_queue.cancel_plan(&canceled.plan_id).is_none());
+                        }
+                    }
+                    _ => {
+                        sort_model(&mut model);
+                        if model.is_empty() {
+                            assert!(plan_queue.pop_next_if_active().is_none());
+                        } else {
+                            let next = model.remove(0);
+                            assert_eq!(plan_queue.next_time(), Some(next.time));
+                            let plan = plan_queue.pop_next_if_active().unwrap();
+                            assert_eq!(plan.time, next.time);
+                            run_plan(plan, &mut context);
+                            expected.push(next.insertion_order);
+                        }
+                    }
+                }
+            }
+
+            sort_model(&mut model);
+            for next in model {
+                let plan = plan_queue.pop_next_if_active().unwrap();
+                assert_eq!(plan.time, next.time);
+                run_plan(plan, &mut context);
+                expected.push(next.insertion_order);
+            }
+            assert!(plan_queue.pop_next_if_active().is_none());
+            assert_eq!(*observed.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn using_up_the_sequence_renumbers_plans_and_keeps_their_order() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut context = Context::new();
+        let mut plan_queue = PlanQueue::new();
+        let add = |plan_queue: &mut PlanQueue, time: f64, value: u32| {
+            let callback = callback(value, Rc::clone(&observed));
+            plan_queue.add_plan(time, callback, ExecutionPhase::Normal, false)
+        };
+
+        // Sequences 0 to 3, with one canceled entry left in the heap.
+        add(&mut plan_queue, 2.0, 1);
+        let canceled_before = add(&mut plan_queue, 1.0, 99);
+        let canceled_after = add(&mut plan_queue, 2.0, 98);
+        plan_queue.add_shutdown_plan(callback(100, Rc::clone(&observed)), ExecutionPhase::Normal);
+        plan_queue.cancel_plan(&canceled_before);
+
+        // The last two sequences before the renumbering.
+        plan_queue.next_sequence = u32::MAX - 2;
+        add(&mut plan_queue, 2.0, 2);
+        add(&mut plan_queue, 1.0, 3);
+        assert_eq!(plan_queue.next_sequence, u32::MAX);
+
+        // These would sort ahead of the earlier ties if the sequence wrapped.
+        add(&mut plan_queue, 2.0, 4);
+        plan_queue.add_shutdown_plan(callback(101, Rc::clone(&observed)), ExecutionPhase::Normal);
+        add(&mut plan_queue, 1.0, 5);
+        // Five live plans were renumbered 0 to 4, then three were added.
+        assert_eq!(plan_queue.next_sequence, 8);
+        assert_eq!(plan_queue.queue.as_slice().len(), 6);
+
+        // An id issued before the renumbering still names its plan.
+        assert!(plan_queue.cancel_plan(&canceled_after).is_some());
+        assert!(plan_queue.cancel_plan(&canceled_before).is_none());
+
+        while let Some(plan) = plan_queue.pop_next_if_active() {
+            run_plan(plan, &mut context);
+        }
+        while let Some(plan) = plan_queue.pop_next_shutdown() {
+            run_plan(plan, &mut context);
+        }
+        assert_eq!(*observed.borrow(), vec![3, 5, 1, 2, 4, 100, 101]);
+    }
+
+    #[test]
+    fn a_slot_on_its_last_generation_is_not_reused() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut plan_queue = PlanQueue::new();
+        let first_id = plan_queue.add_plan(
+            1.0,
+            callback(1, Rc::clone(&observed)),
+            ExecutionPhase::Normal,
+            false,
+        );
+        plan_queue.pop_next_if_active().unwrap();
+
+        // Stand in for the 2^31 - 2 reuses it takes to reach the last generation.
+        plan_queue.slab.slots[0] = PlanSlot::Vacant {
+            generation: GENERATION_MASK,
+            next_free: u32::MAX,
+        };
+        let last_id = plan_queue.add_plan(
+            1.0,
+            callback(2, Rc::clone(&observed)),
+            ExecutionPhase::Normal,
+            false,
+        );
+        assert_eq!(last_id.slot_index(), 0);
+        assert_eq!(last_id.generation(), GENERATION_MASK);
+        plan_queue.pop_next_if_active().unwrap();
+
+        let next_id = plan_queue.add_plan(
+            1.0,
+            callback(3, Rc::clone(&observed)),
+            ExecutionPhase::Normal,
+            false,
+        );
+        assert_eq!(next_id.slot_index(), 1);
+        assert!(plan_queue.cancel_plan(&first_id).is_none());
+        assert!(plan_queue.cancel_plan(&last_id).is_none());
+        assert!(plan_queue.cancel_plan(&next_id).is_some());
+    }
+
+    #[test]
+    fn small_callback_is_neither_send_nor_sync() {
+        // `check` is ambiguous, and this fails to compile, if the type has the trait.
+        trait AmbiguousIfSend<Marker> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+        trait AmbiguousIfSync<Marker> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+        <SmallCallback as AmbiguousIfSend<_>>::check();
+        <SmallCallback as AmbiguousIfSync<_>>::check();
     }
 }

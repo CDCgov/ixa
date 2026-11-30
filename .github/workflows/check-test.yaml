@@ -32,6 +32,18 @@ jobs:
       - name: Unit tests
         run: mise run test:unit
 
+  miri:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup environment
+        uses: ./.github/actions/setup-env
+
+      - name: Miri tests
+        timeout-minutes: 20
+        run: mise run test:miri
+
   wasm-tests:
     runs-on: ubuntu-latest
 
@@ -98,6 +110,7 @@ jobs:
     needs:
       - lint
       - unit-tests
+      - miri
       - wasm-tests
       - hyperfine-smoke
       - examples
@@ -113,6 +126,7 @@ jobs:
           results=(
             lint:${{ needs.lint.result }}
             unit-tests:${{ needs.unit-tests.result }}
+            miri:${{ needs.miri.result }}
             wasm-tests:${{ needs.wasm-tests.result }}
             hyperfine-smoke:${{ needs.hyperfine-smoke.result }}
             examples:${{ needs.examples.result }}
