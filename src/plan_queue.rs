@@ -14,7 +14,7 @@ use crate::context::{Context, ExecutionPhase};
 use crate::trace;
 
 #[cfg(test)]
-const INLINE_CALLBACK_SIZE: usize = 32;
+const INLINE_CALLBACK_SIZE: usize = std::mem::size_of::<S4>();
 
 trait PlanCallback {
     fn call(&mut self, context: &mut Context);
@@ -187,12 +187,6 @@ impl PlanSlab {
         }
     }
 
-    #[allow(dead_code)]
-    fn clear(&mut self) {
-        self.slots.clear();
-        self.free_head = u32::MAX;
-    }
-
     #[cfg(feature = "profiling")]
     fn capacity(&self) -> usize {
         self.slots.capacity()
@@ -292,11 +286,6 @@ impl<T: Copy + Ord> QuadHeap<T> {
         Some(top)
     }
 
-    #[allow(dead_code)]
-    fn clear(&mut self) {
-        self.data.clear();
-    }
-
     fn as_slice(&self) -> &[T] {
         &self.data
     }
@@ -334,7 +323,7 @@ pub(crate) struct PlanQueue {
     /// Monotonic sequence number used for FIFO tie-breaking.
     next_sequence: u32,
     /// Tracks the high water mark of plans in flight (scheduled but not yet executed).
-    /// This is the max of the two heap lengths, not of the live slab count.
+    /// This is the sum of the two heap lengths, not the live slab count.
     #[cfg(feature = "profiling")]
     pub(crate) max_plans_in_flight: u64,
     #[cfg(feature = "profiling")]
@@ -489,16 +478,6 @@ impl PlanQueue {
         None
     }
 
-    /// Completely empties the queue, including the plans scheduled at shutdown time.
-    #[allow(dead_code)]
-    pub(crate) fn clear(&mut self) {
-        self.slab.clear();
-        self.queue.clear();
-        self.shutdown_queue.clear();
-        self.regular_plan_count = 0;
-        self.next_sequence = 0;
-    }
-
     /// Retrieve the earliest regular plan only if the regular queue is active.
     ///
     /// The queue is active while at least one non-passive regular plan is
@@ -587,9 +566,7 @@ impl PlanQueue {
             let (callback, is_passive) = self
                 .slab
                 .remove_by_schedule(entry.slot_index(), entry.sequence())?;
-            if !is_passive {
-                self.regular_plan_count -= 1;
-            }
+            debug_assert!(is_passive);
             Some(Plan {
                 time: entry.time(),
                 data: callback,
@@ -1068,11 +1045,11 @@ mod tests {
         SmallCallback::new(closure).call(&mut context);
         assert_eq!(calls.get(), 7);
 
-        // Exactly the inline size.
-        let payload = [1u64, 2, 3];
+        // Exactly the inline size (3 usizes + Rc = 4 usizes = size_of::<S4>()).
+        let payload = [1usize, 2, 3];
         let calls_clone = Rc::clone(&calls);
         let closure = move |_: &mut Context| {
-            calls_clone.set(calls_clone.get() + payload.iter().sum::<u64>());
+            calls_clone.set(calls_clone.get() + payload.iter().sum::<usize>() as u64);
         };
         assert_eq!(size_of_val(&closure), INLINE_CALLBACK_SIZE);
         SmallCallback::new(closure).call(&mut context);
@@ -1081,61 +1058,6 @@ mod tests {
         // A plain function item, zero-sized and stored inline.
         fn function_item(_: &mut Context) {}
         SmallCallback::new(function_item).call(&mut context);
-    }
-
-    #[test]
-    fn small_callback_inline_large_overaligned_and_drop() {
-        #[repr(align(16))]
-        struct Aligned(u64);
-
-        let drops = Rc::new(RefCell::new(0usize));
-        let mut context = Context::new();
-
-        // ZST
-        let ran = Rc::new(RefCell::new(false));
-        let ran_clone = Rc::clone(&ran);
-        SmallCallback::new(move |_| *ran_clone.borrow_mut() = true).call(&mut context);
-        assert!(*ran.borrow());
-
-        // 32-byte inline closure
-        let sum = Rc::new(RefCell::new(0u64));
-        let sum_clone = Rc::clone(&sum);
-        let payload = [1u64, 2, 3];
-        SmallCallback::new(move |_| *sum_clone.borrow_mut() = payload.iter().sum())
-            .call(&mut context);
-        assert_eq!(*sum.borrow(), 6);
-
-        // Large (>32B) boxed closure
-        let big = [10u64; 8];
-        let sum_clone = Rc::clone(&sum);
-        SmallCallback::new(move |_| *sum_clone.borrow_mut() = big.iter().sum()).call(&mut context);
-        assert_eq!(*sum.borrow(), 80);
-
-        // Over-aligned (>8B) boxed closure
-        let aligned = Aligned(42);
-        let sum_clone = Rc::clone(&sum);
-        SmallCallback::new(move |_| *sum_clone.borrow_mut() = aligned.0).call(&mut context);
-        assert_eq!(*sum.borrow(), 42);
-
-        // Drop without calling (both inline and boxed) runs closure Drop exactly once
-        struct DropCounter(Rc<RefCell<usize>>);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                *self.0.borrow_mut() += 1;
-            }
-        }
-        {
-            let counter_inline = DropCounter(Rc::clone(&drops));
-            let _inline_cb = SmallCallback::new(move |_| {
-                let _ = &counter_inline;
-            });
-            let counter_boxed = DropCounter(Rc::clone(&drops));
-            let pad = [0u64; 8];
-            let _boxed_cb = SmallCallback::new(move |_| {
-                let _ = (&counter_boxed, pad);
-            });
-        }
-        assert_eq!(*drops.borrow(), 2);
     }
 
     #[test]

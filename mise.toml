@@ -99,7 +99,7 @@ depends = ["wasm:pnpm", "wasm:check-features", "wasm:compile"]
 run = "pnpm exec playwright test"
 
 [tasks.'test:miri']
-description = "Run the tests of the modules with unsafe code, and of Context, under Miri"
+description = "Run the plan_queue, value_vec, and Context tests under Miri"
 env.MIRIFLAGS = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
 run = [
   "rustup component add --toolchain nightly miri rust-src",
