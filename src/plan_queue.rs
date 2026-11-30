@@ -560,18 +560,20 @@ impl PlanQueue {
     /// shutdown-time queue is empty.
     pub(crate) fn pop_next_shutdown(&mut self) -> Option<Plan> {
         trace!("getting next shutdown-time plan");
-        std::iter::from_fn(|| self.shutdown_queue.pop()).find_map(|entry| {
-            // If there's no live slab entry, the plan has been canceled, so discard
-            // and pop another plan.
-            let (callback, is_passive) = self
+        while let Some(entry) = self.shutdown_queue.pop() {
+            // A canceled plan has no live slab entry: discard it and pop another.
+            if let Some((callback, is_passive)) = self
                 .slab
-                .remove_by_schedule(entry.slot_index(), entry.sequence())?;
-            debug_assert!(is_passive);
-            Some(Plan {
-                time: entry.time(),
-                data: callback,
-            })
-        })
+                .remove_by_schedule(entry.slot_index(), entry.sequence())
+            {
+                debug_assert!(is_passive);
+                return Some(Plan {
+                    time: entry.time(),
+                    data: callback,
+                });
+            }
+        }
+        None
     }
 
     fn update_profiling_high_water_marks(&mut self) {
@@ -620,6 +622,17 @@ const SLOT_INDEX_BITS: u32 = 30;
 const PHASE_SHIFT: u32 = 62;
 const SIGN_BIT: u64 = 1 << 63;
 
+/// The phase as its two bits of the key. The match is exhaustive, so a new
+/// phase cannot be added without deciding how it fits.
+#[inline]
+const fn phase_bits(phase: ExecutionPhase) -> u64 {
+    match phase {
+        ExecutionPhase::First => 0,
+        ExecutionPhase::Normal => 1,
+        ExecutionPhase::Last => 2,
+    }
+}
+
 impl PlanSchedule {
     #[inline]
     fn new(sequence: u32, slot_index: u32, time: f64, phase: ExecutionPhase) -> Self {
@@ -633,7 +646,7 @@ impl PlanSchedule {
         } else {
             !bits
         };
-        let low = ((phase as u64) << PHASE_SHIFT)
+        let low = (phase_bits(phase) << PHASE_SHIFT)
             | (u64::from(sequence) << SLOT_INDEX_BITS)
             | u64::from(slot_index);
         let ascending = (u128::from(ordered_time) << 64) | u128::from(low);
@@ -966,15 +979,17 @@ mod tests {
                 let _held = (&counter, padding);
                 assert!(!panics, "callback panicked on purpose");
             };
-            assert!(size_of_val(&closure) > INLINE_CALLBACK_SIZE);
-            SmallCallback::new(closure)
+            let callback = SmallCallback::new(closure);
+            assert!(callback.0.is_heap());
+            callback
         } else {
             let closure = move |_: &mut Context| {
                 let _held = &counter;
                 assert!(!panics, "callback panicked on purpose");
             };
-            assert!(size_of_val(&closure) <= INLINE_CALLBACK_SIZE);
-            SmallCallback::new(closure)
+            let callback = SmallCallback::new(closure);
+            assert!(!callback.0.is_heap());
+            callback
         }
     }
 
@@ -1042,22 +1057,47 @@ mod tests {
             assert_eq!(std::ptr::from_ref(&wide).align_offset(64), 0);
             calls_clone.set(calls_clone.get() + u64::from(wide.0));
         };
-        SmallCallback::new(closure).call(&mut context);
+        let callback = SmallCallback::new(closure);
+        assert!(callback.0.is_heap());
+        callback.call(&mut context);
         assert_eq!(calls.get(), 7);
 
         // Exactly the inline size (3 usizes + Rc = 4 usizes = size_of::<S4>()).
+        // The `Rc` cannot be null, so `Option` of the closure is no larger.
         let payload = [1usize, 2, 3];
         let calls_clone = Rc::clone(&calls);
         let closure = move |_: &mut Context| {
             calls_clone.set(calls_clone.get() + payload.iter().sum::<usize>() as u64);
         };
         assert_eq!(size_of_val(&closure), INLINE_CALLBACK_SIZE);
-        SmallCallback::new(closure).call(&mut context);
+        let callback = SmallCallback::new(closure);
+        assert!(!callback.0.is_heap());
+        callback.call(&mut context);
         assert_eq!(calls.get(), 13);
+
+        // The same size with no spare bit pattern: `Option` adds a word, so
+        // the limit for such a closure is one word less.
+        let payload = [1usize, 2, 3, 4];
+        let closure = move |_: &mut Context| {
+            std::hint::black_box(payload);
+        };
+        assert_eq!(size_of_val(&closure), INLINE_CALLBACK_SIZE);
+        let callback = SmallCallback::new(closure);
+        assert!(callback.0.is_heap());
+        callback.call(&mut context);
+
+        let payload = [1usize, 2, 3];
+        let callback = SmallCallback::new(move |_: &mut Context| {
+            std::hint::black_box(payload);
+        });
+        assert!(!callback.0.is_heap());
+        callback.call(&mut context);
 
         // A plain function item, zero-sized and stored inline.
         fn function_item(_: &mut Context) {}
-        SmallCallback::new(function_item).call(&mut context);
+        let callback = SmallCallback::new(function_item);
+        assert!(!callback.0.is_heap());
+        callback.call(&mut context);
     }
 
     #[test]
@@ -1246,14 +1286,9 @@ mod tests {
     #[test]
     fn schedule_key_orders_by_time_then_phase_then_sequence() {
         let times = [-3.0, -1e-9, -0.0, 0.0, 1e-9, 1.0, 1.0 + f64::EPSILON, 7.5];
-        let phases = [
-            ExecutionPhase::First,
-            ExecutionPhase::Normal,
-            ExecutionPhase::Last,
-        ];
         let mut schedules = Vec::new();
         for (time_index, &time) in times.iter().enumerate() {
-            for &phase in &phases {
+            for &phase in &PHASES {
                 for sequence in [time_index as u32, 100 + time_index as u32] {
                     schedules.push((time, phase, sequence));
                 }
