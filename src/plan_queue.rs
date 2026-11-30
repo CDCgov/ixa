@@ -4,119 +4,47 @@
 //! time-ordered plans and shutdown-time plans, sharing a single generational
 //! slab and monotonic tie-breaking sequence.
 
-use std::marker::PhantomData;
-use std::mem::{align_of, size_of, ManuallyDrop, MaybeUninit};
+#[cfg(feature = "profiling")]
+use std::mem::size_of;
+
+use smallbox::space::S4;
+use smallbox::{smallbox, SmallBox};
 
 use crate::context::{Context, ExecutionPhase};
 use crate::trace;
 
-type Callback = dyn FnOnce(&mut Context);
-
+#[cfg(test)]
 const INLINE_CALLBACK_SIZE: usize = 32;
-// Read from the storage type, so the inline check cannot drift from it.
-const INLINE_CALLBACK_ALIGN: usize = align_of::<InlineCallbackStorage>();
-const _: () = assert!(size_of::<InlineCallbackStorage>() == INLINE_CALLBACK_SIZE);
 
-#[repr(C, align(8))]
-struct InlineCallbackStorage([MaybeUninit<u8>; INLINE_CALLBACK_SIZE]);
-
-struct SmallCallbackVTable {
-    call: unsafe fn(*mut u8, &mut Context),
-    drop: unsafe fn(*mut u8),
+trait PlanCallback {
+    fn call(&mut self, context: &mut Context);
 }
 
-/// Inline-first `FnOnce(&mut Context)` storage.
+impl<F: FnOnce(&mut Context)> PlanCallback for Option<F> {
+    #[inline]
+    fn call(&mut self, context: &mut Context) {
+        if let Some(callback) = self.take() {
+            callback(context);
+        }
+    }
+}
+
+/// Inline-first `FnOnce(&mut Context)` storage backed by [`SmallBox`].
 ///
-/// Closures up to 32 bytes with alignment <= 8 bytes are stored inline without
-/// heap allocation; larger or more strictly aligned closures spill to `Box<F>`.
-pub(crate) struct SmallCallback {
-    storage: InlineCallbackStorage,
-    vtable: &'static SmallCallbackVTable,
-    /// The closure may not be `Send` or `Sync`, so neither is this.
-    _closure: PhantomData<Box<Callback>>,
-}
+/// Closures whose `Option<F>` representation fits in 32 bytes (`S4`) with
+/// alignment <= pointer alignment are stored inline without heap allocation;
+/// larger or more strictly aligned closures spill to the heap.
+pub(crate) struct SmallCallback(SmallBox<dyn PlanCallback, S4>);
 
 impl SmallCallback {
     #[inline]
     pub(crate) fn new<F: FnOnce(&mut Context) + 'static>(callback: F) -> Self {
-        let mut storage = InlineCallbackStorage([MaybeUninit::uninit(); INLINE_CALLBACK_SIZE]);
-        if size_of::<F>() <= INLINE_CALLBACK_SIZE && align_of::<F>() <= INLINE_CALLBACK_ALIGN {
-            // SAFETY: `storage` is `INLINE_CALLBACK_SIZE` bytes wide and
-            // `INLINE_CALLBACK_ALIGN` aligned, which the check above shows is
-            // enough for `F`.
-            unsafe {
-                storage.0.as_mut_ptr().cast::<F>().write(callback);
-            }
-            Self {
-                storage,
-                vtable: &SmallCallbackVTable {
-                    call: Self::call_inline::<F>,
-                    drop: Self::drop_inline::<F>,
-                },
-                _closure: PhantomData,
-            }
-        } else {
-            const {
-                assert!(size_of::<Box<F>>() <= INLINE_CALLBACK_SIZE);
-                assert!(align_of::<Box<F>>() <= INLINE_CALLBACK_ALIGN);
-            }
-            // SAFETY: `Box<F>` fits in `storage` with valid alignment.
-            unsafe {
-                storage
-                    .0
-                    .as_mut_ptr()
-                    .cast::<Box<F>>()
-                    .write(Box::new(callback));
-            }
-            Self {
-                storage,
-                vtable: &SmallCallbackVTable {
-                    call: Self::call_boxed::<F>,
-                    drop: Self::drop_boxed::<F>,
-                },
-                _closure: PhantomData,
-            }
-        }
+        Self(smallbox!(Some(callback)))
     }
 
     #[inline]
-    pub(crate) fn call(self, context: &mut Context) {
-        let mut this = ManuallyDrop::new(self);
-        // SAFETY: `this.storage` holds the initialized closure (or `Box<F>`)
-        // matching `this.vtable`, and `ManuallyDrop` prevents `Drop` from
-        // running after `call` moves the value out.
-        unsafe { (this.vtable.call)(this.storage.0.as_mut_ptr().cast::<u8>(), context) }
-    }
-
-    unsafe fn call_inline<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8, context: &mut Context) {
-        // SAFETY: `ptr` points to an initialized `F` in `InlineCallbackStorage`.
-        let callback = unsafe { ptr.cast::<F>().read() };
-        callback(context);
-    }
-
-    unsafe fn drop_inline<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8) {
-        // SAFETY: `ptr` points to an initialized `F` that was never invoked.
-        unsafe { ptr.cast::<F>().drop_in_place() };
-    }
-
-    unsafe fn call_boxed<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8, context: &mut Context) {
-        // SAFETY: `ptr` points to an initialized `Box<F>` in `InlineCallbackStorage`.
-        let callback = unsafe { ptr.cast::<Box<F>>().read() };
-        (*callback)(context);
-    }
-
-    unsafe fn drop_boxed<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8) {
-        // SAFETY: `ptr` points to an initialized `Box<F>` that was never invoked.
-        unsafe { ptr.cast::<Box<F>>().drop_in_place() };
-    }
-}
-
-impl Drop for SmallCallback {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: `self.storage` is still initialized because `call` wraps
-        // `self` in `ManuallyDrop`.
-        unsafe { (self.vtable.drop)(self.storage.0.as_mut_ptr().cast::<u8>()) }
+    pub(crate) fn call(mut self, context: &mut Context) {
+        self.0.call(context);
     }
 }
 
