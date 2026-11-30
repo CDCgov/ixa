@@ -9,21 +9,27 @@ in its entirety.
 {{#rustdoc_include ../../models/disease_model/src/main.rs}}
 ```
 
+The order matters in two places: the parameters are loaded first because every
+other module reads them, and the incidence report is initialized before the
+disease module so that it is already listening when the first people are
+infected.
+
 ## Exercises
 
-1. Currently the simulation runs until `MAX_TIME` even if every single person
-   has been infected and has recovered. Add a check somewhere that calls
-   `context.shutdown()` if there is no more work for the simulation to do. Where
-   should this check live? _Hint: Use `context.query_entity_count`._
-2. Analyze the data output by the incident reporter. Plot the number of people
+1. Analyze the data output by the incidence report. Plot the number of people
    with each `InfectionStatus` on the same axis to see how they change over the
-   course of the simulation. Are the curves what we expect to see given our
-   abstract model? _Hint: Remember this model has a fixed force of infection,
-   unlike a typical SIR model._
-3. Add another property that moderates the risk of infection of the individual.
+   course of the simulation. Are the curves what we expect to see from an SIR
+   model?
+2. Change `infectiousness` in `parameters.toml` so that the basic reproduction number is 1.5, then 4.
+   How do the peak and the final number of people infected change? What happens
+   when it is below 1?
+3. The outbreak is random: run the model with a different seed
+   (`cargo run -- --random-seed 7`) and compare. With only one initial
+   infection, how often does the outbreak die out after a handful of cases?
+4. Add another property that moderates the risk of infection of the individual.
    (Imagine, for example, that some people wash their hands more frequently.)
-   Give a randomly sampled subpopulation that intervention and add a check to
-   the transmission module to see if the person that we are attempting to infect
-   has that property. Change the probability of infection accordingly.
-   _Hint: You will probably need some new constants, a new person property, a new
-   random number generator, and the `Bernoulli` distribution._
+   Give a randomly sampled subpopulation that intervention and make those people
+   half as likely to be infected by an attempt. _Hint: You will need a new
+   parameter, a new person property, and an override of `base_susceptibility()`
+   in the `InfectionManager` implementation. See
+   [Infections](../topics/core-epi/infections.md)._

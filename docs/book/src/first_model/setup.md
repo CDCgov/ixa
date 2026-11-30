@@ -76,7 +76,7 @@ We will depend on a few external libraries in addition to Ixa. The `cargo add`
 command makes this easy.
 
 ```bash
-cargo add csv rand_distr serde
+cargo add csv rand_distr serde toml
 ```
 
 ### `Cargo.toml`
@@ -195,8 +195,8 @@ cargo run -- --log-level disease_model=trace
 > - Enable only messages with a specified priority (for example, only warnings
 >   or higher).
 > - Filter messages to show only those emitted from a specific module, like the
->   `people` module we write in the next section.
+>   `people` module we write later in this chapter.
 >
 > See the logging documentation for more details.
 
-In the next section we will add people to our model.
+In the next section we will give our model a file of parameters.

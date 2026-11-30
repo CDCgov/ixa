@@ -1,13 +1,5 @@
 # The People Module
 
-In Ixa we organize our models into _modules_ each of which is responsible for a
-single aspect of the model.
-
-> [!INFO] Modules
->
-> In fact, the code of Ixa itself is organized into modules in just the same way
-> models are.
-
 Ixa is a framework for developing _agent_-based models. In most of our models,
 the agents will represent people. So let's create a module that is responsible
 for people and their properties—the data that is attached to each person. Create
@@ -41,25 +33,12 @@ health status in our simulation.
 
 ## The module's `init()` function
 
-While not strictly enforced by Ixa, the general formula for an Ixa module is:
-
-1. "public" data types and functions
-2. "private" data types and functions
-
-The `init()` function is how your module will insert any data into the context
-and set up whatever initial conditions it requires before the simulation begins.
-For our `people` module, the `init()` function just inserts people into the
-`Context`.
+As in the parameters module, the `init()` function sets up whatever the module
+needs before the simulation begins. For our `people` module, it inserts people
+into the `Context`, as many as the `population` parameter says.
 
 ```rust
-// Populates the "world" with people.
-pub fn init(context: &mut Context) {
-   trace!("Initializing people");
-
-   for _ in 0..100 {
-      let _ = context.add_entity(Person).expect("failed to add person");
-   }
-}
+{{#rustdoc_include ../../models/disease_model/src/people.rs:init}}
 ```
 
 We use `Person` here to represent a new entity with all default property values–
@@ -77,40 +56,12 @@ this newly created person. Since we don't need it, we assign the value to the
 special "don't care" variable `_` (underscore), which just throws the value
 away.
 
-## Constants
-
-Having "magic numbers" embedded in your code, such as the constant `100` here
-representing the total number of people in our model, is **_bad practice_**.
-What if we want to change this value later? Will we even be able to find it in
-all of our source code? Ixa has a formal mechanism for managing these kinds of
-model parameters, but for now we will just define a "static constant" near the
-top of `src/main.rs` named `POPULATION` and replace the literal `100` with
-`POPULATION`:
-
-```rust
-{{#rustdoc_include ../../models/disease_model/src/people.rs:init}}
-```
-
-Let's revisit `src/main.rs`:
-
-```rust
-{{#rustdoc_include ../../models/disease_model/src/main.rs}}
-```
-
-1. Your IDE might have added the `mod people;` line for you. If not, add it now.
-   It tells the compiler that the `people` module is attached to the `main`
-   module (that is, `main.rs`).
-2. We also need to declare our static constant for the total number of people.
-3. We need to initialize the people module.
+In `src/main.rs`, add `mod people;` next to `mod parameters;`, and
+`people::init(context);` after the parameters are initialized.
 
 ## Imports
 
-Turning back to `src/people.rs`, your IDE might have been complaining to you
-about not being able to find things "in this scope"—or, if you are lucky, your
-IDE was smart enough to import the symbols you need at the top of the file
-automatically. The issue is that the compiler needs to know where externally
-defined items are coming from, so we need to have `use` statements at the top of
-the file to import those items. Here is the complete `src/people.rs` file:
+Here is the complete `src/people.rs` file, with its imports:
 
 ```rust
 {{#rustdoc_include ../../models/disease_model/src/people.rs}}
