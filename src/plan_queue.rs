@@ -1,37 +1,388 @@
 //! Implementation details for Ixa's plan queues.
 //!
 //! [`PlanId`] is the only public item in this module. The queues store regular
-//! time-ordered plans and shutdown-time plans, sharing a single `PlanId`
-//! allocator and cancellation map.
+//! time-ordered plans and shutdown-time plans, sharing a single generational
+//! slab and monotonic tie-breaking sequence.
 
-use std::collections::BinaryHeap;
+use std::mem::{align_of, size_of, ManuallyDrop, MaybeUninit};
 
 use crate::context::{Context, ExecutionPhase};
-use crate::{trace, HashMap, HashMapExt};
+use crate::trace;
 
-type Callback = dyn FnOnce(&mut Context);
-type BoxedCallback = Box<Callback>;
+const INLINE_CALLBACK_SIZE: usize = 32;
+const INLINE_CALLBACK_ALIGN: usize = align_of::<u64>();
 
-struct QueuedPlan {
-    callback: BoxedCallback,
-    is_passive: bool,
+#[repr(C, align(8))]
+struct InlineCallbackStorage([MaybeUninit<u8>; INLINE_CALLBACK_SIZE]);
+
+struct SmallCallbackVTable {
+    call: unsafe fn(*mut u8, &mut Context),
+    drop: unsafe fn(*mut u8),
+}
+
+/// Inline-first `FnOnce(&mut Context)` storage.
+///
+/// Closures up to 32 bytes with alignment <= 8 bytes are stored inline without
+/// heap allocation; larger or more strictly aligned closures spill to `Box<F>`.
+pub(crate) struct SmallCallback {
+    storage: InlineCallbackStorage,
+    vtable: &'static SmallCallbackVTable,
+}
+
+impl SmallCallback {
+    #[inline]
+    pub(crate) fn new<F: FnOnce(&mut Context) + 'static>(callback: F) -> Self {
+        let mut storage = InlineCallbackStorage([MaybeUninit::uninit(); INLINE_CALLBACK_SIZE]);
+        if size_of::<F>() <= INLINE_CALLBACK_SIZE && align_of::<F>() <= INLINE_CALLBACK_ALIGN {
+            // SAFETY: `storage` is 8-byte aligned and 32 bytes wide, which satisfies
+            // `F`'s size and alignment requirements checked above.
+            unsafe {
+                storage.0.as_mut_ptr().cast::<F>().write(callback);
+            }
+            Self {
+                storage,
+                vtable: &SmallCallbackVTable {
+                    call: Self::call_inline::<F>,
+                    drop: Self::drop_inline::<F>,
+                },
+            }
+        } else {
+            const {
+                assert!(size_of::<Box<F>>() <= INLINE_CALLBACK_SIZE);
+                assert!(align_of::<Box<F>>() <= INLINE_CALLBACK_ALIGN);
+            }
+            // SAFETY: `Box<F>` fits in `storage` with valid alignment.
+            unsafe {
+                storage
+                    .0
+                    .as_mut_ptr()
+                    .cast::<Box<F>>()
+                    .write(Box::new(callback));
+            }
+            Self {
+                storage,
+                vtable: &SmallCallbackVTable {
+                    call: Self::call_boxed::<F>,
+                    drop: Self::drop_boxed::<F>,
+                },
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn call(self, context: &mut Context) {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this.storage` holds the initialized closure (or `Box<F>`)
+        // matching `this.vtable`, and `ManuallyDrop` prevents `Drop` from
+        // running after `call` moves the value out.
+        unsafe { (this.vtable.call)(this.storage.0.as_mut_ptr().cast::<u8>(), context) }
+    }
+
+    unsafe fn call_inline<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8, context: &mut Context) {
+        // SAFETY: `ptr` points to an initialized `F` in `InlineCallbackStorage`.
+        let callback = unsafe { ptr.cast::<F>().read() };
+        callback(context);
+    }
+
+    unsafe fn drop_inline<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8) {
+        // SAFETY: `ptr` points to an initialized `F` that was never invoked.
+        unsafe { ptr.cast::<F>().drop_in_place() };
+    }
+
+    unsafe fn call_boxed<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8, context: &mut Context) {
+        // SAFETY: `ptr` points to an initialized `Box<F>` in `InlineCallbackStorage`.
+        let callback = unsafe { ptr.cast::<Box<F>>().read() };
+        (*callback)(context);
+    }
+
+    unsafe fn drop_boxed<F: FnOnce(&mut Context) + 'static>(ptr: *mut u8) {
+        // SAFETY: `ptr` points to an initialized `Box<F>` that was never invoked.
+        unsafe { ptr.cast::<Box<F>>().drop_in_place() };
+    }
+}
+
+impl Drop for SmallCallback {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.storage` is still initialized because `call` wraps
+        // `self` in `ManuallyDrop`.
+        unsafe { (self.vtable.drop)(self.storage.0.as_mut_ptr().cast::<u8>()) }
+    }
+}
+
+const PASSIVE_FLAG: u32 = 1 << 31;
+const GENERATION_MASK: u32 = !PASSIVE_FLAG;
+const MAX_SLOT_INDEX: u32 = (1 << 30) - 1;
+
+enum PlanSlot {
+    Occupied {
+        /// Low 31 bits store the slot generation; high bit stores `is_passive`.
+        generation_and_flags: u32,
+        sequence: u32,
+        callback: SmallCallback,
+    },
+    Vacant {
+        generation: u32,
+        next_free: u32,
+    },
+}
+
+struct PlanSlab {
+    slots: Vec<PlanSlot>,
+    free_head: u32,
+}
+
+impl PlanSlab {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free_head: u32::MAX,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, callback: SmallCallback, sequence: u32, is_passive: bool) -> PlanId {
+        let passive_bit = if is_passive { PASSIVE_FLAG } else { 0 };
+        if self.free_head != u32::MAX {
+            let index = self.free_head as usize;
+            let (generation, next_free) = match self.slots[index] {
+                PlanSlot::Vacant {
+                    generation,
+                    next_free,
+                } => (generation, next_free),
+                PlanSlot::Occupied { .. } => {
+                    unreachable!("Ixa internal error: free list pointed to occupied plan slot")
+                }
+            };
+            self.free_head = next_free;
+            self.slots[index] = PlanSlot::Occupied {
+                generation_and_flags: generation | passive_bit,
+                sequence,
+                callback,
+            };
+            PlanId::from_parts(index as u32, generation)
+        } else {
+            let index = u32::try_from(self.slots.len())
+                .expect("Ixa internal error: plan slab capacity exceeded u32::MAX");
+            assert!(
+                index < MAX_SLOT_INDEX,
+                "Ixa internal error: plan slab capacity exceeded 2^30 - 1"
+            );
+            self.slots.push(PlanSlot::Occupied {
+                generation_and_flags: passive_bit,
+                sequence,
+                callback,
+            });
+            PlanId::from_parts(index, 0)
+        }
+    }
+
+    #[inline]
+    fn contains_schedule(&self, slot_index: u32, expected_sequence: u32) -> bool {
+        matches!(
+            self.slots.get(slot_index as usize),
+            Some(PlanSlot::Occupied { sequence, .. }) if *sequence == expected_sequence
+        )
+    }
+
+    #[inline]
+    fn remove_by_schedule(
+        &mut self,
+        slot_index: u32,
+        expected_sequence: u32,
+    ) -> Option<(SmallCallback, bool)> {
+        let slot = self.slots.get_mut(slot_index as usize)?;
+        match slot {
+            PlanSlot::Occupied {
+                generation_and_flags,
+                sequence,
+                ..
+            } if *sequence == expected_sequence => {
+                let is_passive = (*generation_and_flags & PASSIVE_FLAG) != 0;
+                let next_generation = (*generation_and_flags + 1) & GENERATION_MASK;
+                let previous = std::mem::replace(
+                    slot,
+                    PlanSlot::Vacant {
+                        generation: next_generation,
+                        next_free: self.free_head,
+                    },
+                );
+                self.free_head = slot_index;
+                match previous {
+                    PlanSlot::Occupied { callback, .. } => Some((callback, is_passive)),
+                    PlanSlot::Vacant { .. } => unreachable!(),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn remove_by_id(&mut self, plan_id: PlanId) -> Option<(SmallCallback, bool)> {
+        let slot_index = plan_id.slot_index();
+        let expected_generation = plan_id.generation();
+        let slot = self.slots.get_mut(slot_index as usize)?;
+        match slot {
+            PlanSlot::Occupied {
+                generation_and_flags,
+                ..
+            } if (*generation_and_flags & GENERATION_MASK) == expected_generation => {
+                let is_passive = (*generation_and_flags & PASSIVE_FLAG) != 0;
+                let next_generation = (expected_generation + 1) & GENERATION_MASK;
+                let previous = std::mem::replace(
+                    slot,
+                    PlanSlot::Vacant {
+                        generation: next_generation,
+                        next_free: self.free_head,
+                    },
+                );
+                self.free_head = slot_index;
+                match previous {
+                    PlanSlot::Occupied { callback, .. } => Some((callback, is_passive)),
+                    PlanSlot::Vacant { .. } => unreachable!(),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.free_head = u32::MAX;
+    }
+
+    #[cfg(feature = "profiling")]
+    fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+}
+
+/// A 4-ary max-heap with better cache locality than `BinaryHeap` for large queues.
+struct QuadHeap<T: Copy + Ord> {
+    data: Vec<T>,
+}
+
+impl<T: Copy + Ord> QuadHeap<T> {
+    fn new() -> Self {
+        Self { data: Vec::new() }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<&T> {
+        self.data.first()
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        let mut index = self.data.len();
+        self.data.push(value);
+        let data = self.data.as_mut_slice();
+        while index > 0 {
+            let parent = (index - 1) >> 2;
+            let parent_value = data[parent];
+            if value > parent_value {
+                data[index] = parent_value;
+                index = parent;
+            } else {
+                break;
+            }
+        }
+        data[index] = value;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        let last = self.data.pop()?;
+        if self.data.is_empty() {
+            return Some(last);
+        }
+        let data = self.data.as_mut_slice();
+        let top = data[0];
+        let len = data.len();
+        let mut index = 0;
+
+        // Fast path: all 4 children exist (one 64-byte cache line for 16-byte keys).
+        while (index << 2) + 4 < len {
+            let first = (index << 2) + 1;
+            let children = &data[first..first + 4];
+            let (best_01, val_01) = if children[1] > children[0] {
+                (first + 1, children[1])
+            } else {
+                (first, children[0])
+            };
+            let (best_23, val_23) = if children[3] > children[2] {
+                (first + 3, children[3])
+            } else {
+                (first + 2, children[2])
+            };
+            let (best_child, best_value) = if val_23 > val_01 {
+                (best_23, val_23)
+            } else {
+                (best_01, val_01)
+            };
+            if best_value > last {
+                data[index] = best_value;
+                index = best_child;
+            } else {
+                data[index] = last;
+                return Some(top);
+            }
+        }
+
+        // Tail: fewer than 4 children at the bottom level.
+        let first = (index << 2) + 1;
+        if first < len {
+            let mut best_child = first;
+            let mut best_value = data[first];
+            for (offset, &candidate) in data[first + 1..len].iter().enumerate() {
+                if candidate > best_value {
+                    best_value = candidate;
+                    best_child = first + 1 + offset;
+                }
+            }
+            if best_value > last {
+                data[index] = best_value;
+                index = best_child;
+            }
+        }
+
+        data[index] = last;
+        Some(top)
+    }
+
+    #[allow(dead_code)]
+    fn clear(&mut self) {
+        self.data.clear();
+    }
+
+    #[cfg(feature = "profiling")]
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[cfg(feature = "profiling")]
+    fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
 }
 
 /// A priority queue that stores scheduled plans.
 ///
-/// Regular plans are ordered by simulation time, execution phase, and plan ID.
-/// Shutdown-time plans are ordered by execution phase and plan ID; their stored
-/// time is only an internal constant and has no simulation-time meaning.
+/// Regular plans are ordered by simulation time, execution phase, and insertion
+/// order. Shutdown-time plans are ordered by execution phase and insertion
+/// order; their stored time is only an internal constant and has no
+/// simulation-time meaning.
 pub(crate) struct PlanQueue {
-    queue: BinaryHeap<PlanSchedule>,
-    shutdown_queue: BinaryHeap<PlanSchedule>,
-    data_map: HashMap<u64, QueuedPlan>,
+    queue: QuadHeap<PlanSchedule>,
+    shutdown_queue: QuadHeap<PlanSchedule>,
+    slab: PlanSlab,
     /// Count of scheduled plans excluding passive and shutdown-time plans.
     regular_plan_count: usize,
-    /// The next plan ID that will be issued.
-    next_plan_id: u64,
+    /// Monotonic sequence number used for FIFO tie-breaking.
+    next_sequence: u32,
     /// Tracks the high water mark of plans in flight (scheduled but not yet executed).
-    /// This is the max of the two heap lengths, not of `self.data_map.len()`.
+    /// This is the max of the two heap lengths, not of the live slab count.
     #[cfg(feature = "profiling")]
     pub(crate) max_plans_in_flight: u64,
     #[cfg(feature = "profiling")]
@@ -43,11 +394,11 @@ impl PlanQueue {
     #[must_use]
     pub(crate) fn new() -> PlanQueue {
         PlanQueue {
-            queue: BinaryHeap::new(),
-            shutdown_queue: BinaryHeap::new(),
-            data_map: HashMap::new(),
+            queue: QuadHeap::new(),
+            shutdown_queue: QuadHeap::new(),
+            slab: PlanSlab::new(),
             regular_plan_count: 0,
-            next_plan_id: 0,
+            next_sequence: 0,
             #[cfg(feature = "profiling")]
             max_plans_in_flight: 0,
             #[cfg(feature = "profiling")]
@@ -62,74 +413,82 @@ impl PlanQueue {
     pub(crate) fn add_plan(
         &mut self,
         time: f64,
-        callback: BoxedCallback,
+        callback: SmallCallback,
         phase: ExecutionPhase,
         is_passive: bool,
     ) -> PlanId {
         trace!("adding plan at {time}");
-        let plan_id = self.next_plan_id;
-        self.queue.push(PlanSchedule::new(plan_id, time, phase));
-        self.data_map.insert(
-            plan_id,
-            QueuedPlan {
-                callback,
-                is_passive,
-            },
-        );
+        let sequence = self.next_sequence;
+        let plan_id = self.slab.insert(callback, sequence, is_passive);
+        self.queue.push(PlanSchedule::new(
+            sequence,
+            plan_id.slot_index(),
+            time,
+            phase,
+        ));
         if !is_passive {
             self.regular_plan_count += 1;
         }
-        self.next_plan_id += 1;
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .expect("Ixa internal error: plan sequence overflow");
         self.update_profiling_high_water_marks();
 
-        PlanId(plan_id)
+        plan_id
     }
 
     /// Add a shutdown-time plan.
     ///
     /// Shutdown-time plans have no simulation time. They are ordered by phase and
-    /// plan ID.
+    /// insertion order.
     pub(crate) fn add_shutdown_plan(
         &mut self,
-        callback: BoxedCallback,
+        callback: SmallCallback,
         phase: ExecutionPhase,
     ) -> PlanId {
         trace!("adding shutdown-time plan");
-        let plan_id = self.next_plan_id;
-        self.shutdown_queue
-            .push(PlanSchedule::new(plan_id, 0.0, phase));
-        self.data_map.insert(
-            plan_id,
-            QueuedPlan {
-                callback,
-                is_passive: true,
-            },
-        );
-        self.next_plan_id += 1;
+        let sequence = self.next_sequence;
+        let plan_id = self.slab.insert(callback, sequence, true);
+        self.shutdown_queue.push(PlanSchedule::new(
+            sequence,
+            plan_id.slot_index(),
+            0.0,
+            phase,
+        ));
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .expect("Ixa internal error: plan sequence overflow");
         self.update_profiling_high_water_marks();
 
-        PlanId(plan_id)
+        plan_id
     }
 
     /// Cancel a plan that has been added to either queue.
-    pub(crate) fn cancel_plan(&mut self, plan_id: &PlanId) -> Option<BoxedCallback> {
+    pub(crate) fn cancel_plan(&mut self, plan_id: &PlanId) -> Option<SmallCallback> {
         trace!("cancel plan {plan_id:?}");
-        // Delete the plan from the map, but leave in the heap. It will be skipped
-        // when its heap entry reaches the root.
-        self.data_map.remove(&plan_id.0).map(|queued_plan| {
-            if !queued_plan.is_passive {
-                self.regular_plan_count -= 1;
-            }
-            queued_plan.callback
-        })
+        // Remove the plan from the slab, leaving its heap entry to be skipped
+        // when it reaches the root.
+        self.slab
+            .remove_by_id(*plan_id)
+            .map(|(callback, is_passive)| {
+                if !is_passive {
+                    self.regular_plan_count -= 1;
+                }
+                callback
+            })
     }
 
     /// Return the time the next plan is scheduled for, if there is one.
     #[must_use]
     pub(crate) fn next_time(&mut self) -> Option<f64> {
         while let Some(entry) = self.queue.peek() {
-            // We only want to report the time if the plan has not been canceled.
-            if self.data_map.contains_key(&entry.plan_id()) {
+            // Only report the time if the plan has not been canceled.
+            if self
+                .slab
+                .contains_schedule(entry.slot_index(), entry.sequence())
+            {
                 return Some(entry.time());
             }
             // Trim the canceled plan.
@@ -141,20 +500,20 @@ impl PlanQueue {
     /// Completely empties the queue, including the plans scheduled at shutdown time.
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
-        self.data_map.clear();
+        self.slab.clear();
         self.queue.clear();
         self.shutdown_queue.clear();
         self.regular_plan_count = 0;
-        self.next_plan_id = 0;
+        self.next_sequence = 0;
     }
 
     /// Retrieve the earliest regular plan only if the regular queue is active.
     ///
     /// The queue is active while at least one non-passive regular plan is
     /// scheduled. The returned plan is simply the next regular plan by time,
-    /// phase, and plan ID; it may be passive. If no live non-passive regular
-    /// plan is scheduled, this returns `None` without removing passive plans
-    /// from the regular queue.
+    /// phase, and insertion order; it may be passive. If no live non-passive
+    /// regular plan is scheduled, this returns `None` without removing passive
+    /// plans from the regular queue.
     pub(crate) fn pop_next_if_active(&mut self) -> Option<Plan> {
         if self.regular_plan_count == 0 {
             return None;
@@ -170,13 +529,16 @@ impl PlanQueue {
                 .expect("Ixa internal error: plan count was positive but no plan was available");
 
             // Discard any cancelled plans we encounter.
-            if let Some(queued_plan) = self.data_map.remove(&entry.plan_id()) {
-                if !queued_plan.is_passive {
+            if let Some((callback, is_passive)) = self
+                .slab
+                .remove_by_schedule(entry.slot_index(), entry.sequence())
+            {
+                if !is_passive {
                     self.regular_plan_count -= 1;
                 }
                 return Some(Plan {
                     time: entry.time(),
-                    data: queued_plan.callback,
+                    data: callback,
                 });
             }
         }
@@ -190,7 +552,11 @@ impl PlanQueue {
         loop {
             match self.queue.peek() {
                 // Trim any cancelled plans
-                Some(entry) if !self.data_map.contains_key(&entry.plan_id()) => {
+                Some(entry)
+                    if !self
+                        .slab
+                        .contains_schedule(entry.slot_index(), entry.sequence()) =>
+                {
                     self.queue.pop();
                 }
 
@@ -198,16 +564,16 @@ impl PlanQueue {
                 Some(entry) if entry.time() == time => {
                     // The preceding `peek` proves that `pop` will return an entry.
                     let entry = self.queue.pop().unwrap();
-                    let queued_plan = self
-                        .data_map
-                        .remove(&entry.plan_id())
+                    let (callback, is_passive) = self
+                        .slab
+                        .remove_by_schedule(entry.slot_index(), entry.sequence())
                         .expect("Ixa internal error: live plan has no callback");
-                    if !queued_plan.is_passive {
+                    if !is_passive {
                         self.regular_plan_count -= 1;
                     }
                     return Some(Plan {
                         time,
-                        data: queued_plan.callback,
+                        data: callback,
                     });
                 }
 
@@ -224,15 +590,17 @@ impl PlanQueue {
     pub(crate) fn pop_next_shutdown(&mut self) -> Option<Plan> {
         trace!("getting next shutdown-time plan");
         std::iter::from_fn(|| self.shutdown_queue.pop()).find_map(|entry| {
-            // If there's no `data_map` entry, the plan has been canceled, so discard
+            // If there's no live slab entry, the plan has been canceled, so discard
             // and pop another plan.
-            let queued_plan = self.data_map.remove(&entry.plan_id())?;
-            if !queued_plan.is_passive {
+            let (callback, is_passive) = self
+                .slab
+                .remove_by_schedule(entry.slot_index(), entry.sequence())?;
+            if !is_passive {
                 self.regular_plan_count -= 1;
             }
             Some(Plan {
                 time: entry.time(),
-                data: queued_plan.callback,
+                data: callback,
             })
         })
     }
@@ -253,9 +621,9 @@ impl PlanQueue {
         let queue_bytes =
             (self.queue.capacity() + self.shutdown_queue.capacity()) * size_of::<PlanSchedule>();
 
-        let map_entry_bytes = self.data_map.capacity() * size_of::<(u64, QueuedPlan)>();
+        let slab_bytes = self.slab.capacity() * size_of::<PlanSlot>();
 
-        queue_bytes + map_entry_bytes
+        queue_bytes + slab_bytes
     }
 }
 
@@ -265,24 +633,29 @@ impl Default for PlanQueue {
     }
 }
 
-/// A time, id, and phase object used to order plans in a [`PlanQueue`].
+/// A time, phase, sequence, and slab slot packed into a single `u128` for
+/// ordering plans in a [`PlanQueue`].
 ///
 /// Regular [`PlanSchedule`] objects are sorted in increasing order of time,
-/// phase, and then plan id. Shutdown-time schedules all have the same internal
-/// time and are therefore sorted by phase and then plan id.
+/// phase, and then insertion sequence. Shutdown-time schedules all have the same
+/// internal time and are therefore sorted by phase and then insertion sequence.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 pub(crate) struct PlanSchedule {
-    /// Time, phase and plan id packed so that the earliest plan has the
-    /// largest key: one integer comparison per heap step.
+    /// Packed as `!(ordered_time:64 | phase:2 | sequence:32 | slot_index:30)`
+    /// so that the earliest plan has the largest key: one integer comparison
+    /// per heap step, and four 16-byte children fit in one 64-byte cache line.
     key: u128,
 }
 
-const PLAN_ID_BITS: u32 = 62;
+const SLOT_INDEX_BITS: u32 = 30;
+const PHASE_SHIFT: u32 = 62;
 const SIGN_BIT: u64 = 1 << 63;
 
 impl PlanSchedule {
-    fn new(plan_id: u64, time: f64, phase: ExecutionPhase) -> Self {
+    #[inline]
+    fn new(sequence: u32, slot_index: u32, time: f64, phase: ExecutionPhase) -> Self {
         debug_assert!(!time.is_nan(), "Ixa internal error: plan time is NaN");
+        debug_assert!(slot_index <= MAX_SLOT_INDEX);
         // Adding zero turns -0.0 into 0.0, so the two sort as equal times.
         let bits = (time + 0.0).to_bits();
         // Order-preserving map from non-NaN floats to unsigned integers.
@@ -291,16 +664,24 @@ impl PlanSchedule {
         } else {
             !bits
         };
-        let ascending = (u128::from(ordered_time) << 64)
-            | ((phase as u128) << PLAN_ID_BITS)
-            | u128::from(plan_id);
+        let low = ((phase as u64) << PHASE_SHIFT)
+            | (u64::from(sequence) << SLOT_INDEX_BITS)
+            | u64::from(slot_index);
+        let ascending = (u128::from(ordered_time) << 64) | u128::from(low);
         Self { key: !ascending }
     }
 
-    fn plan_id(self) -> u64 {
-        (!self.key as u64) & ((1 << PLAN_ID_BITS) - 1)
+    #[inline]
+    fn slot_index(self) -> u32 {
+        (!self.key as u32) & MAX_SLOT_INDEX
     }
 
+    #[inline]
+    fn sequence(self) -> u32 {
+        ((!self.key as u64) >> SLOT_INDEX_BITS) as u32
+    }
+
+    #[inline]
     fn time(self) -> f64 {
         let ordered_time = (!self.key >> 64) as u64;
         let bits = if ordered_time & SIGN_BIT == 0 {
@@ -329,10 +710,27 @@ impl PlanSchedule {
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub struct PlanId(pub(crate) u64);
 
+impl PlanId {
+    #[inline]
+    fn from_parts(slot_index: u32, generation: u32) -> Self {
+        Self((u64::from(generation) << 32) | u64::from(slot_index))
+    }
+
+    #[inline]
+    fn slot_index(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline]
+    fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+}
+
 /// A plan that holds a callback intended to be executed at the specified time.
 pub(crate) struct Plan {
     pub time: f64,
-    pub data: BoxedCallback,
+    pub data: SmallCallback,
 }
 
 #[cfg(test)]
@@ -341,15 +739,15 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use super::{PlanQueue, PlanSchedule};
+    use super::{PlanQueue, PlanSchedule, SmallCallback};
     use crate::context::{Context, ExecutionPhase};
 
-    fn callback(value: u32, observed: Rc<RefCell<Vec<u32>>>) -> Box<dyn FnOnce(&mut Context)> {
-        Box::new(move |_| observed.borrow_mut().push(value))
+    fn callback(value: u32, observed: Rc<RefCell<Vec<u32>>>) -> SmallCallback {
+        SmallCallback::new(move |_| observed.borrow_mut().push(value))
     }
 
     fn run_plan(plan: super::Plan, context: &mut Context) {
-        (plan.data)(context);
+        plan.data.call(context);
     }
 
     #[test]
@@ -494,6 +892,95 @@ mod tests {
 
         assert!(plan_queue.pop_next_if_active().is_none());
         assert_eq!(*observed.borrow(), vec![1, 3]);
+    }
+
+    #[test]
+    fn canceling_stale_plan_id_after_slot_reuse_is_a_noop() {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut context = Context::new();
+        let mut plan_queue = PlanQueue::new();
+
+        let first_id = plan_queue.add_plan(
+            1.0,
+            callback(1, Rc::clone(&observed)),
+            ExecutionPhase::Normal,
+            false,
+        );
+        let first_plan = plan_queue.pop_next_if_active().unwrap();
+        run_plan(first_plan, &mut context);
+
+        // Reuses slot 0 with generation 1.
+        let second_id = plan_queue.add_plan(
+            2.0,
+            callback(2, Rc::clone(&observed)),
+            ExecutionPhase::Normal,
+            false,
+        );
+        assert_eq!(first_id.slot_index(), second_id.slot_index());
+        assert_ne!(first_id, second_id);
+
+        // Canceling the old ID must not cancel the new plan in the same slot.
+        assert!(plan_queue.cancel_plan(&first_id).is_none());
+
+        let second_plan = plan_queue.pop_next_if_active().unwrap();
+        assert_eq!(second_plan.time, 2.0);
+        run_plan(second_plan, &mut context);
+        assert_eq!(*observed.borrow(), vec![1, 2]);
+    }
+
+    #[test]
+    fn small_callback_inline_large_overaligned_and_drop() {
+        #[repr(align(16))]
+        struct Aligned(u64);
+
+        let drops = Rc::new(RefCell::new(0usize));
+        let mut context = Context::new();
+
+        // ZST
+        let ran = Rc::new(RefCell::new(false));
+        let ran_clone = Rc::clone(&ran);
+        SmallCallback::new(move |_| *ran_clone.borrow_mut() = true).call(&mut context);
+        assert!(*ran.borrow());
+
+        // 32-byte inline closure
+        let sum = Rc::new(RefCell::new(0u64));
+        let sum_clone = Rc::clone(&sum);
+        let payload = [1u64, 2, 3];
+        SmallCallback::new(move |_| *sum_clone.borrow_mut() = payload.iter().sum())
+            .call(&mut context);
+        assert_eq!(*sum.borrow(), 6);
+
+        // Large (>32B) boxed closure
+        let big = [10u64; 8];
+        let sum_clone = Rc::clone(&sum);
+        SmallCallback::new(move |_| *sum_clone.borrow_mut() = big.iter().sum()).call(&mut context);
+        assert_eq!(*sum.borrow(), 80);
+
+        // Over-aligned (>8B) boxed closure
+        let aligned = Aligned(42);
+        let sum_clone = Rc::clone(&sum);
+        SmallCallback::new(move |_| *sum_clone.borrow_mut() = aligned.0).call(&mut context);
+        assert_eq!(*sum.borrow(), 42);
+
+        // Drop without calling (both inline and boxed) runs closure Drop exactly once
+        struct DropCounter(Rc<RefCell<usize>>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                *self.0.borrow_mut() += 1;
+            }
+        }
+        {
+            let counter_inline = DropCounter(Rc::clone(&drops));
+            let _inline_cb = SmallCallback::new(move |_| {
+                let _ = &counter_inline;
+            });
+            let counter_boxed = DropCounter(Rc::clone(&drops));
+            let pad = [0u64; 8];
+            let _boxed_cb = SmallCallback::new(move |_| {
+                let _ = (&counter_boxed, pad);
+            });
+        }
+        assert_eq!(*drops.borrow(), 2);
     }
 
     #[test]
@@ -659,23 +1146,28 @@ mod tests {
         assert_eq!(regular_id.0, 0);
         assert_eq!(shutdown_id.0, 1);
     }
+
     #[test]
-    fn schedule_key_round_trips_time_and_id() {
+    fn schedule_key_round_trips_time_and_sequence() {
         let times = [0.0, 1.5, 1e-300, 1e300, -2.5, -1e-300, f64::MIN, f64::MAX];
         for time in times {
-            for plan_id in [0, 1, 12_345, (1 << 62) - 1] {
-                let schedule = PlanSchedule::new(plan_id, time, ExecutionPhase::Last);
-                assert_eq!(schedule.time(), time);
-                assert_eq!(schedule.plan_id(), plan_id);
+            for sequence in [0u32, 1, 12_345, u32::MAX] {
+                for slot_index in [0u32, 42, (1 << 30) - 1] {
+                    let schedule =
+                        PlanSchedule::new(sequence, slot_index, time, ExecutionPhase::Last);
+                    assert_eq!(schedule.time(), time);
+                    assert_eq!(schedule.sequence(), sequence);
+                    assert_eq!(schedule.slot_index(), slot_index);
+                }
             }
         }
         // Negative zero is the same time as zero.
-        let schedule = PlanSchedule::new(3, -0.0, ExecutionPhase::Normal);
+        let schedule = PlanSchedule::new(3, 7, -0.0, ExecutionPhase::Normal);
         assert_eq!(schedule.time().to_bits(), 0.0_f64.to_bits());
     }
 
     #[test]
-    fn schedule_key_orders_by_time_then_phase_then_id() {
+    fn schedule_key_orders_by_time_then_phase_then_sequence() {
         let times = [-3.0, -1e-9, -0.0, 0.0, 1e-9, 1.0, 1.0 + f64::EPSILON, 7.5];
         let phases = [
             ExecutionPhase::First,
@@ -685,25 +1177,25 @@ mod tests {
         let mut schedules = Vec::new();
         for (time_index, &time) in times.iter().enumerate() {
             for &phase in &phases {
-                for plan_id in [time_index as u64, 100 + time_index as u64] {
-                    schedules.push((time, phase, plan_id));
+                for sequence in [time_index as u32, 100 + time_index as u32] {
+                    schedules.push((time, phase, sequence));
                 }
             }
         }
-        for &(time_a, phase_a, id_a) in &schedules {
-            for &(time_b, phase_b, id_b) in &schedules {
+        for &(time_a, phase_a, seq_a) in &schedules {
+            for &(time_b, phase_b, seq_b) in &schedules {
                 // The earlier plan is the greater heap entry.
                 let expected = time_b
                     .partial_cmp(&time_a)
                     .unwrap()
                     .then(phase_b.cmp(&phase_a))
-                    .then(id_b.cmp(&id_a));
-                let a = PlanSchedule::new(id_a, time_a, phase_a);
-                let b = PlanSchedule::new(id_b, time_b, phase_b);
+                    .then(seq_b.cmp(&seq_a));
+                let a = PlanSchedule::new(seq_a, 0, time_a, phase_a);
+                let b = PlanSchedule::new(seq_b, 0, time_b, phase_b);
                 assert_eq!(
                     a.cmp(&b),
                     expected,
-                    "{time_a} {phase_a:?} {id_a} vs {time_b} {phase_b:?} {id_b}"
+                    "{time_a} {phase_a:?} {seq_a} vs {time_b} {phase_b:?} {seq_b}"
                 );
             }
         }
