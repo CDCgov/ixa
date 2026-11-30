@@ -159,6 +159,14 @@ allocating; weights must be finite and non-negative. A weight of 0 excludes a
 neighbor, and if every weight is 0 the result is `None`, with no random number
 drawn.
 
+## Random networks
+
+`ixa::network` has generators for random graphs (Erdős–Rényi, Watts–Strogatz
+and Barabási–Albert) and `add_simple_graph` to load one into a layer. See the
+[Rust documentation](https://docs.rs/ixa/latest/ixa/network/index.html) for the
+generators and `ContextNetworkExt::add_simple_graph`, and
+`examples/network-random` for a worked example.
+
 ## Hierarchy: counties and households
 
 A network has one entity type, so a hierarchy of places is built from two

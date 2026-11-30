@@ -43,6 +43,9 @@ pub enum IxaError {
     #[error("property {name} is not set")]
     PropertyNotSet { name: String },
 
+    #[error("invalid probability: {probability}")]
+    InvalidProbability { probability: f64 },
+
     #[error("illegal value for global property `{name}`: {source}")]
     IllegalGlobalPropertyValue {
         name: String,
@@ -76,6 +79,9 @@ pub enum IxaError {
     EdgeAlreadyExists,
     #[error("invalid edge data {data} in network {network}")]
     InvalidEdgeData { network: String, data: String },
+
+    #[error("invalid simple graph: {message}")]
+    InvalidSimpleGraph { message: String },
 
     #[error("initialization list is missing required properties")]
     MissingRequiredInitializationProperties,

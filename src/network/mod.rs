@@ -38,6 +38,7 @@
 //! ```
 
 pub mod edge;
+pub mod generators;
 mod network_store;
 mod registry;
 mod storage;
@@ -330,6 +331,60 @@ pub trait ContextNetworkExt: ContextBase + ContextRandomExt + ContextEntitiesExt
     ) -> Result<(), IxaError> {
         self.get_data_mut(NetworkPlugin::<N>::KEY)
             .add_edges_bidi(layer, edges)
+    }
+
+    /// Add bidirectional edges corresponding to a simple graph `graph` among `entities` in
+    /// `layer`. Each edge receives a copy of the same edge `data`.
+    ///
+    /// `SimpleGraph`s refer to vertices as integers from 0 to n-1, where n is the size of
+    /// the graph (and the length of `entities`). Those integers map to the indices in
+    /// `entities`: graph vertex `0` maps to `entities[0]`, etc.
+    ///
+    /// # Errors
+    /// [`IxaError::InvalidEdgeData`] if `entities.len()` differs from the graph's size, or
+    /// as [`add_edge_bidi`](Self::add_edge_bidi). Edges added before a failure are kept.
+    ///
+    /// # Example
+    /// ```
+    /// use ixa::network::generators::erdos_renyi_gnp;
+    /// use ixa::prelude::*;
+    ///
+    /// define_entity!(Person);
+    /// define_network!(Contact, Person);
+    /// define_rng!(GraphRng);
+    ///
+    /// let mut context = Context::new();
+    /// context.init_random(1);
+    /// let people: Vec<_> = (0..100)
+    ///     .map(|_| context.add_entity(with!(Person)).unwrap())
+    ///     .collect();
+    ///
+    /// let graph = context.sample(GraphRng, |rng| erdos_renyi_gnp(people.len(), 0.05, rng).unwrap());
+    /// context.add_simple_graph(Contact, &graph, &people, ()).unwrap();
+    ///
+    /// // Each undirected edge is stored once in each direction.
+    /// assert_eq!(context.get_edge_count(Contact), 2 * graph.edges().len());
+    /// ```
+    fn add_simple_graph<N: Network>(
+        &mut self,
+        layer: N,
+        graph: &generators::SimpleGraph,
+        entities: &[EntityId<N::Entity>],
+        data: N::Data,
+    ) -> Result<(), IxaError> {
+        if entities.len() != graph.n() {
+            Err(IxaError::InvalidEdgeData {
+                network: format!("{}::{layer:?}", N::name()),
+                data: "mismatched simple graph size and entity list".into(),
+            })
+        } else {
+            let edges = graph
+                .edges()
+                .iter()
+                .map(|&(i, j)| (entities[i], entities[j], data.clone()));
+            self.add_edges_bidi(layer, edges)?;
+            Ok(())
+        }
     }
 
     /// Removes and returns the edge in `layer` from `from` to `to`, or `None` if there is
@@ -767,6 +822,8 @@ mod test_inner {
 // Tests for the API.
 mod test_api {
     use crate::context::Context;
+    use crate::network::generators::SimpleGraph;
+    use crate::network::test_api::Contact::Household;
     use crate::network::{ContextNetworkExt, Network};
     use crate::prelude::*;
     use crate::random::ContextRandomExt;
@@ -1223,6 +1280,25 @@ mod test_api {
             .unwrap());
         assert!(!called);
         assert!(context.get_edge(Tagged, person2, person1).is_none());
+    }
+
+    #[test]
+    fn add_simple_graph() {
+        let mut ctx = Context::new();
+        let layer = Contact::Household;
+        let n = 4;
+        let people: Vec<PersonId> = (0..n)
+            .map(|_| ctx.add_entity(with!(Person, Age(0))).unwrap())
+            .collect();
+        let graph = SimpleGraph::new(n, vec![(0, 1), (0, 2)]).unwrap();
+
+        let data = 0.0;
+        ctx.add_simple_graph(layer, &graph, &people, data).unwrap();
+        assert_eq!(ctx.get_edge_count::<Contact>(Household), n);
+        assert_eq!(ctx.get_degree::<Contact>(Household, people[0]), 2);
+        assert_eq!(ctx.get_degree::<Contact>(Household, people[1]), 1);
+        assert_eq!(ctx.get_degree::<Contact>(Household, people[2]), 1);
+        assert_eq!(ctx.get_degree::<Contact>(Household, people[3]), 0);
     }
 
     #[test]

@@ -73,6 +73,16 @@ with different transmission rates by edge type.
 cargo run --example network-hhmodel
 ```
 
+### `network-random`
+
+A minimal SI model on a random contact network. It connects 100 people with an
+Erdős–Rényi graph from `ixa::network` and spreads infection along its edges
+from one index case, so the epidemic reaches everyone connected to it.
+
+```sh
+cargo run --example network-random
+```
+
 ### `core-epi`
 
 A minimal `core_epi` model using homogeneous mixing with all
