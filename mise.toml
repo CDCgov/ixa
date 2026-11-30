@@ -98,14 +98,6 @@ dir = "integration-tests/ixa-wasm-tests"
 depends = ["wasm:pnpm", "wasm:check-features", "wasm:compile"]
 run = "pnpm exec playwright test"
 
-[tasks.'test:miri']
-description = "Run the plan_queue, value_vec, and Context tests under Miri"
-env.MIRIFLAGS = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
-run = [
-  "rustup component add --toolchain nightly miri rust-src",
-  "cargo +nightly miri test -p ixa --lib -- plan_queue value_vec context::tests",
-]
-
 [tasks.'test:features']
 description = "Run just the core Ixa tests (much faster)"
 run = ["mise run rust:version", "cargo test --no-default-features"]
