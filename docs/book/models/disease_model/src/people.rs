@@ -1,7 +1,7 @@
 use ixa::prelude::*;
 use ixa::trace;
 
-use crate::POPULATION;
+use crate::parameters::ParametersExt;
 
 // ANCHOR: define_property
 define_entity!(Person);
@@ -20,10 +20,11 @@ define_property!(
 // ANCHOR_END: define_property
 
 // ANCHOR: init
-/// Populates the "world" with the `POPULATION` number of people.
+/// Populates the "world" with people.
 pub fn init(context: &mut Context) {
     trace!("Initializing people");
-    for _ in 0..POPULATION {
+    let population = context.get_parameters().population;
+    for _ in 0..population {
         let _ = context.add_entity(Person).expect("failed to add person");
     }
 }

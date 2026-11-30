@@ -1,0 +1,10 @@
+# Number of people in the simulation
+population = 1000
+# Number of people infected at the start
+initial_infections = 5
+# Infection attempts an infectious person makes per day
+infectiousness = 0.4
+# Mean number of days a person is infectious
+infectious_period = 5.0
+# Day on which the simulation stops if it is still running
+max_time = 200.0
