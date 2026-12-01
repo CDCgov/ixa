@@ -1,25 +1,20 @@
-// ANCHOR: header
+mod disease;
 mod incidence_report;
-mod infection_manager;
+mod parameters;
 mod people;
-mod transmission_manager;
 
 use ixa::{error, info, run_with_args, Context};
 
-static POPULATION: u64 = 100;
-static FORCE_OF_INFECTION: f64 = 0.1;
-static INFECTION_DURATION: f64 = 10.0;
-static MAX_TIME: f64 = 200.0;
-// ANCHOR_END: header
+use crate::parameters::ParametersExt;
 
 fn main() {
     let result = run_with_args(|context: &mut Context, _args, _| {
+        parameters::init(context).expect("Failed to load parameters");
         // Cap the run without keeping an otherwise completed simulation alive.
-        context.schedule_shutdown(MAX_TIME);
+        context.schedule_shutdown(context.get_parameters().max_time);
         people::init(context);
-        transmission_manager::init(context);
-        infection_manager::init(context);
         incidence_report::init(context).expect("Failed to init incidence report");
+        disease::init(context);
         Ok(())
     });
 

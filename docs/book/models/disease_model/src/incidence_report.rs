@@ -5,8 +5,7 @@ use ixa::prelude::*;
 use ixa::trace;
 use serde::Serialize;
 
-use crate::infection_manager::InfectionStatusEvent;
-use crate::people::{InfectionStatus, PersonId};
+use crate::people::{InfectionStatus, Person, PersonId};
 //ANCHOR_END: imports
 
 //ANCHOR: IncidenceReportItem
@@ -17,6 +16,10 @@ struct IncidenceReportItem {
     infection_status: InfectionStatus,
 }
 //ANCHOR_END: IncidenceReportItem
+
+// ANCHOR: infection_status_event
+type InfectionStatusEvent = PropertyChangeEvent<Person, InfectionStatus>;
+// ANCHOR_END: infection_status_event
 
 //ANCHOR: define_report
 define_report!(IncidenceReportItem);
