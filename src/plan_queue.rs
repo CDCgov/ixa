@@ -4,17 +4,15 @@
 //! time-ordered plans and shutdown-time plans, sharing a single generational
 //! slab and monotonic tie-breaking sequence.
 
-#[cfg(feature = "profiling")]
-use std::mem::size_of;
-
-use smallbox::space::S4;
 use smallbox::{smallbox, SmallBox};
 
 use crate::context::{Context, ExecutionPhase};
 use crate::trace;
 
-#[cfg(test)]
-const INLINE_CALLBACK_SIZE: usize = std::mem::size_of::<S4>();
+/// Inline storage of a [`SmallCallback`]: 32 bytes with the alignment of
+/// `u64` on every target, where `smallbox::space::S4` is four pointers (16
+/// bytes on wasm32).
+type InlineCallbackSpace = [u64; 4];
 
 trait PlanCallback {
     fn call(&mut self, context: &mut Context);
@@ -31,10 +29,10 @@ impl<F: FnOnce(&mut Context)> PlanCallback for Option<F> {
 
 /// Inline-first `FnOnce(&mut Context)` storage backed by [`SmallBox`].
 ///
-/// Closures whose `Option<F>` representation fits in 32 bytes (`S4`) with
-/// alignment <= pointer alignment are stored inline without heap allocation;
-/// larger or more strictly aligned closures spill to the heap.
-pub(crate) struct SmallCallback(SmallBox<dyn PlanCallback, S4>);
+/// Closures whose `Option<F>` representation fits in 32 bytes with at most the
+/// alignment of `u64` are stored inline without heap allocation; larger or
+/// more strictly aligned closures spill to the heap.
+pub(crate) struct SmallCallback(SmallBox<dyn PlanCallback, InlineCallbackSpace>);
 
 impl SmallCallback {
     #[inline]
@@ -731,10 +729,12 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        PlanId, PlanQueue, PlanSchedule, PlanSlot, QuadHeap, SmallCallback, GENERATION_MASK,
-        INLINE_CALLBACK_SIZE,
+        InlineCallbackSpace, PlanId, PlanQueue, PlanSchedule, PlanSlot, QuadHeap, SmallCallback,
+        GENERATION_MASK,
     };
     use crate::context::{Context, ExecutionPhase};
+
+    const INLINE_CALLBACK_SIZE: usize = size_of::<InlineCallbackSpace>();
 
     const PHASES: [ExecutionPhase; 3] = [
         ExecutionPhase::First,
@@ -1040,14 +1040,17 @@ mod tests {
         let mut context = Context::new();
         let calls = Rc::new(Cell::new(0));
 
-        // Zero-sized and over-aligned: boxed without an allocation.
+        // Zero-sized and over-aligned: `Option` of it is not zero-sized, so it
+        // is boxed, and the box keeps the alignment.
         let wide = WideZeroSized;
         let closure = move |_: &mut Context| {
             let held = wide;
             assert_eq!(std::ptr::from_ref(&held).align_offset(64), 0);
         };
         assert_eq!(size_of_val(&closure), 0);
-        SmallCallback::new(closure).call(&mut context);
+        let callback = SmallCallback::new(closure);
+        assert!(callback.0.is_heap());
+        callback.call(&mut context);
         drop(SmallCallback::new(closure));
 
         // Over-aligned with data: the box keeps the alignment.
@@ -1062,12 +1065,13 @@ mod tests {
         callback.call(&mut context);
         assert_eq!(calls.get(), 7);
 
-        // Exactly the inline size (3 usizes + Rc = 4 usizes = size_of::<S4>()).
-        // The `Rc` cannot be null, so `Option` of the closure is no larger.
-        let payload = [1usize, 2, 3];
+        // Exactly the inline size (three `u64`s and an `Rc`, padded to 32 bytes
+        // where pointers are 4). The `Rc` cannot be null, so `Option` of the
+        // closure is no larger.
+        let payload = [1u64, 2, 3];
         let calls_clone = Rc::clone(&calls);
         let closure = move |_: &mut Context| {
-            calls_clone.set(calls_clone.get() + payload.iter().sum::<usize>() as u64);
+            calls_clone.set(calls_clone.get() + payload.iter().sum::<u64>());
         };
         assert_eq!(size_of_val(&closure), INLINE_CALLBACK_SIZE);
         let callback = SmallCallback::new(closure);
@@ -1075,9 +1079,9 @@ mod tests {
         callback.call(&mut context);
         assert_eq!(calls.get(), 13);
 
-        // The same size with no spare bit pattern: `Option` adds a word, so
-        // the limit for such a closure is one word less.
-        let payload = [1usize, 2, 3, 4];
+        // Four plain integers are also 32 bytes, but `Option` of them needs 8
+        // more bytes to record `Some` or `None`, so the closure is boxed.
+        let payload = [1u64, 2, 3, 4];
         let closure = move |_: &mut Context| {
             std::hint::black_box(payload);
         };
@@ -1086,7 +1090,8 @@ mod tests {
         assert!(callback.0.is_heap());
         callback.call(&mut context);
 
-        let payload = [1usize, 2, 3];
+        // Three plain integers leave room for those 8 bytes.
+        let payload = [1u64, 2, 3];
         let callback = SmallCallback::new(move |_: &mut Context| {
             std::hint::black_box(payload);
         });
