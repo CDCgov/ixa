@@ -1,15 +1,14 @@
-use std::any::TypeId;
 use std::cell::RefMut;
 use std::hash::Hasher;
 
 use log::trace;
 
-use crate::hashing::{hash_str, DeterministicHasher};
-use crate::rand::distr::uniform::{SampleRange, SampleUniform};
-use crate::rand::distr::weighted::{Weight, WeightedIndex};
+use crate::hashing::DeterministicHasher;
+use crate::rand::distr::uniform::{SampleRange, SampleUniform, Uniform};
+use crate::rand::distr::weighted::Weight;
 use crate::rand::distr::Distribution;
-use crate::rand::{Rng, RngExt, SeedableRng};
-use crate::random::{RngHolder, RngPlugin};
+use crate::rand::{Rng, RngExt};
+use crate::random::{RngPlugin, RngSlotPlugin};
 use crate::{Context, ContextBase, RngId};
 
 /// Gets a mutable reference to the random number generator associated with the given
@@ -17,58 +16,24 @@ use crate::{Context, ContextBase, RngId};
 /// generator is initialized from the current base seed. The base seed is `0` unless it
 /// has been set with [`ContextRandomExt::init_random`].
 ///
-/// Panics if RNG state is already borrowed by an active sampler callback.
-fn get_rng<R: RngId + 'static>(context: &impl ContextBase) -> RefMut<R::RngType> {
-    let data_container = context.get_data(RngPlugin);
-
-    let rng_holders = data_container
-        .rng_holders
+/// Panics if this RNG is already borrowed by an active sampler callback.
+#[inline]
+fn get_rng<R: RngId>(context: &impl ContextBase) -> RefMut<'_, R::RngType> {
+    context
+        .get_data(RngSlotPlugin::<R>::KEY)
         .try_borrow_mut()
-        .expect("RNG state is already borrowed; sampler callbacks must not recursively sample");
-    RefMut::map(rng_holders, |holders| {
-        holders
-            .entry(TypeId::of::<R>())
-            // Create a new rng holder if it doesn't exist yet
-            .or_insert_with(|| {
-                trace!(
-                    "creating new RNG (seed={}) for type id {:?}",
-                    data_container.base_seed,
-                    TypeId::of::<R>()
-                );
-                let base_seed = data_container.base_seed;
-                let seed_offset = hash_str(R::get_name());
-                RngHolder {
-                    rng: Box::new(R::RngType::seed_from_u64(
-                        base_seed.wrapping_add(seed_offset),
-                    )),
-                }
-            })
-            .rng
-            .downcast_mut::<R::RngType>()
-            .expect("Ixa internal error: RngId resolved to the wrong RNG type")
-    })
+        .expect("RNG state is already borrowed; sampler callbacks must not recursively sample")
 }
 
 // This is a trait extension on Context for
 // random number generation functionality.
 pub trait ContextRandomExt: ContextBase {
-    /// Initializes the `RngPlugin` data container to store rngs as well as a base
-    /// seed. Note that rngs are created lazily when `get_rng` is called.
-    ///
-    /// # Panics
-    ///
-    /// Panics if RNG state is currently borrowed by an active sampler callback.
+    /// Initializes the `RngPlugin` data container to store the base seed and clears
+    /// any existing RNGs so they are re-seeded lazily on next use.
     fn init_random(&mut self, base_seed: u64) {
         trace!("initializing random module");
-        let data_container = self.get_data_mut(RngPlugin);
-        data_container.base_seed = base_seed;
-
-        // Clear any existing Rngs to ensure they get re-seeded when `get_rng` is called
-        let mut rng_map = data_container
-            .rng_holders
-            .try_borrow_mut()
-            .expect("RNG state cannot be reinitialized while it is borrowed");
-        rng_map.clear();
+        self.get_data_mut(RngPlugin).base_seed = base_seed;
+        self.reset_rngs();
     }
 
     /// Gets a random sample from the random number generator associated with the given
@@ -207,14 +172,49 @@ pub trait ContextRandomExt: ContextBase {
             + PartialOrd
             + Weight,
     {
-        let index = WeightedIndex::new(weights)
-            .expect("weights must be nonnegative numbers with at least one positive weight");
-        let mut rng = get_rng::<R>(self);
-        index.sample(&mut *rng)
+        const INVALID_WEIGHTS_MSG: &str =
+            "weights must be nonnegative numbers with at least one positive weight";
+
+        let zero = T::ZERO;
+        let mut total_weight = zero.clone();
+        for weight in weights {
+            assert!(*weight >= zero, "{INVALID_WEIGHTS_MSG}");
+            if total_weight.checked_add_assign(weight).is_err() {
+                panic!("{INVALID_WEIGHTS_MSG}");
+            }
+        }
+
+        // An empty or all-zero list has a total of zero, which is an empty range.
+        let Ok(distribution) = Uniform::new(zero.clone(), total_weight) else {
+            panic!("{INVALID_WEIGHTS_MSG}");
+        };
+        let chosen_weight = {
+            let mut rng = get_rng::<R>(self);
+            distribution.sample(&mut *rng)
+        };
+
+        let mut cumulative = zero;
+        for (index, weight) in weights.iter().enumerate() {
+            cumulative += weight;
+            if chosen_weight < cumulative {
+                return index;
+            }
+        }
+        unreachable!("the sampled weight is below the total weight")
     }
 }
 
 impl ContextRandomExt for Context {}
+
+impl Context {
+    /// Drops every RNG created so far, so each is seeded again on its next use.
+    pub(crate) fn reset_rngs(&mut self) {
+        let rng_indices = std::mem::take(self.get_data_mut(RngPlugin).initialized_rngs.get_mut());
+        for index in rng_indices {
+            self.reset_data_plugin_by_index(index);
+        }
+    }
+}
 
 #[cfg(test)]
 mod test {
@@ -490,5 +490,88 @@ mod test {
     fn sample_weighted_panics_for_nan_weight() {
         let context = Context::new();
         let _ = context.sample_weighted(FooRng, &[1.0, f64::NAN]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "weights must be nonnegative numbers with at least one positive weight"
+    )]
+    fn sample_weighted_panics_for_infinite_weight() {
+        let context = Context::new();
+        let _ = context.sample_weighted(FooRng, &[1.0, f64::INFINITY]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "weights must be nonnegative numbers with at least one positive weight"
+    )]
+    fn sample_weighted_panics_for_overflowing_integer_weights() {
+        let context = Context::new();
+        let _ = context.sample_weighted(FooRng, &[u32::MAX, 1]);
+    }
+
+    #[test]
+    fn sample_weighted_never_selects_zero_weight_entries() {
+        let mut context = Context::new();
+        context.init_random(42);
+        let weights = [0.0, 1.0, 0.0, 2.0, 0.0];
+        let mut counts = [0usize; 5];
+        for _ in 0..3000 {
+            let index = context.sample_weighted(FooRng, &weights);
+            counts[index] += 1;
+        }
+        assert_eq!(counts[0], 0);
+        assert_eq!(counts[2], 0);
+        assert_eq!(counts[4], 0);
+        // Expected: ~1000 for index 1 and ~2000 for index 3.
+        assert!((counts[1] as i32 - 1000).abs() < 100);
+        assert!((counts[3] as i32 - 2000).abs() < 100);
+    }
+
+    #[test]
+    fn sample_weighted_matches_weighted_index_for_integers_and_floats() {
+        let mut context_two_pass = Context::new();
+        context_two_pass.init_random(123);
+        let mut context_weighted_index = Context::new();
+        context_weighted_index.init_random(123);
+
+        let float_weights = [0.0, 0.1, 0.3, 0.0, 0.6];
+        let float_distr = WeightedIndex::new(float_weights).unwrap();
+        for _ in 0..200 {
+            assert_eq!(
+                context_two_pass.sample_weighted(FooRng, &float_weights),
+                context_weighted_index.sample_distr(FooRng, &float_distr)
+            );
+        }
+
+        let int_weights = [0u32, 3, 0, 7, 10];
+        let int_distr = WeightedIndex::new(int_weights).unwrap();
+        for _ in 0..200 {
+            assert_eq!(
+                context_two_pass.sample_weighted(BarRng, &int_weights),
+                context_weighted_index.sample_distr(BarRng, &int_distr)
+            );
+        }
+    }
+
+    #[test]
+    fn reset_seed_resets_multiple_rngs() {
+        let mut context = Context::new();
+        context.init_random(42);
+
+        let foo_first = context.sample(FooRng, Rng::next_u64);
+        let bar_first = context.sample(BarRng, Rng::next_u64);
+
+        context.init_random(42);
+        assert_eq!(foo_first, context.sample(FooRng, Rng::next_u64));
+        assert_eq!(bar_first, context.sample(BarRng, Rng::next_u64));
+    }
+
+    #[test]
+    #[should_panic(expected = "RNG state is already borrowed")]
+    fn recursive_sample_same_rng_panics() {
+        let mut context = Context::new();
+        context.init_random(42);
+        let _ = context.sample(FooRng, |_| context.sample(FooRng, Rng::next_u64));
     }
 }

@@ -55,26 +55,29 @@ where
 {
     let mut iter = iterable.into_iter();
     let mut weight: f64 = rng.random(); // controls skip distance distribution
-    let mut log_one_minus_weight = (-weight).ln_1p();
     let mut chosen_item: T = iter.next()?; // the currently selected element
 
-    // Number of elements to skip before the next candidate to consider for the reservoir.
     // `iter.nth(skip)` skips `skip` elements and returns the next one.
-    let mut skip = (rng.random::<f64>().ln() / log_one_minus_weight).floor() as usize;
-    weight *= rng.random::<f64>();
-    log_one_minus_weight = (-weight).ln_1p();
+    let mut skip = next_single_skip(rng, &mut weight);
 
     loop {
         match iter.nth(skip) {
             Some(item) => {
                 chosen_item = item;
-                skip = (rng.random::<f64>().ln() / log_one_minus_weight).floor() as usize;
-                weight *= rng.random::<f64>();
-                log_one_minus_weight = (-weight).ln_1p();
+                skip = next_single_skip(rng, &mut weight);
             }
             None => return Some(chosen_item),
         }
     }
+}
+
+/// One step of single-item Algorithm L: the number of elements to skip before the next
+/// one that replaces the chosen item. Advances `weight` for the step after.
+#[inline]
+fn next_single_skip<R: Rng>(rng: &mut R, weight: &mut f64) -> usize {
+    let skip = (rng.random::<f64>().ln() / (-*weight).ln_1p()).floor() as usize;
+    *weight *= rng.random::<f64>();
+    skip
 }
 
 /// Count elements and sample one element uniformly from an iterator of unknown
@@ -83,24 +86,34 @@ where
 /// Returns `(count, sample)` where `count` is the total number of items observed
 /// and `sample` is `None` iff `count == 0`.
 ///
-/// This uses single-item reservoir sampling while tracking total count.
+/// This uses single-item Algorithm L reservoir sampling while tracking total count,
+/// reducing RNG draws from O(N) to O(1 + log N).
 #[must_use]
 pub fn count_and_sample_single_l_reservoir<I, R, T>(rng: &mut R, iterable: I) -> (usize, Option<T>)
 where
     R: Rng,
     I: IntoIterator<Item = T>,
 {
-    let mut count = 0usize;
-    let mut chosen_item: Option<T> = None;
+    let mut iter = iterable.into_iter();
+    let Some(mut chosen_item) = iter.next() else {
+        return (0, None);
+    };
+    let mut count = 1usize;
 
-    for item in iterable {
+    let mut weight: f64 = rng.random();
+    let mut skip = next_single_skip(rng, &mut weight);
+
+    for item in iter {
         count += 1;
-        if rng.random_range(0..count as u64) == 0 {
-            chosen_item = Some(item);
+        if skip == 0 {
+            chosen_item = item;
+            skip = next_single_skip(rng, &mut weight);
+        } else {
+            skip -= 1;
         }
     }
 
-    (count, chosen_item)
+    (count, Some(chosen_item))
 }
 
 /// Samples `requested` elements uniformly at random without replacement from an iterator
@@ -450,6 +463,86 @@ mod tests {
         let (count, sample) = count_and_sample_single_l_reservoir(&mut rng, data);
         assert_eq!(count, 1);
         assert_eq!(sample, Some(7));
+    }
+
+    #[test]
+    fn test_count_and_sample_single_l_reservoir_uniformity() {
+        let population: u32 = 1000;
+        let data: Vec<u32> = (0..population).collect();
+        let num_runs = 10_000;
+        let num_bins = 10;
+        let mut counts = vec![0usize; num_bins];
+
+        for run in 0..num_runs {
+            let mut rng = StdRng::seed_from_u64(42 + run as u64);
+            let (count, sample) =
+                count_and_sample_single_l_reservoir(&mut rng, data.iter().copied());
+            assert_eq!(count, population as usize);
+
+            if let Some(value) = sample {
+                let bin = (value as usize) / (population as usize / num_bins);
+                counts[bin] += 1;
+            }
+        }
+
+        let expected = num_runs as f64 / num_bins as f64;
+        let chi_square: f64 = counts
+            .iter()
+            .map(|&obs| {
+                let diff = (obs as f64) - expected;
+                diff * diff / expected
+            })
+            .sum();
+
+        // Degrees of freedom = num_bins - 1 = 9; critical χ²₀.₉₉₉ is 27.877.
+        assert!(
+            chi_square < 27.877,
+            "count_and_sample_single_l_reservoir fails uniformity test: χ² = {chi_square}, counts = {counts:?}"
+        );
+    }
+
+    #[test]
+    fn test_count_and_sample_single_l_reservoir_uses_logarithmic_rng_draws() {
+        use rand::TryRng;
+
+        struct CountingRng {
+            inner: StdRng,
+            draws: usize,
+        }
+
+        impl TryRng for CountingRng {
+            type Error = std::convert::Infallible;
+
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                self.draws += 1;
+                Ok(self.inner.next_u32())
+            }
+
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                self.draws += 1;
+                Ok(self.inner.next_u64())
+            }
+
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+                self.draws += 1;
+                self.inner.fill_bytes(dest);
+                Ok(())
+            }
+        }
+
+        let mut rng = CountingRng {
+            inner: StdRng::seed_from_u64(42),
+            draws: 0,
+        };
+        let (count, sample) = count_and_sample_single_l_reservoir(&mut rng, 0..100_000u32);
+        assert_eq!(count, 100_000);
+        assert!(sample.is_some());
+        // Algorithm L uses O(1 + log N) draws (~30-60 for N = 100_000), far below O(N).
+        assert!(
+            rng.draws < 500,
+            "expected O(1 + log N) RNG draws, got {}",
+            rng.draws
+        );
     }
 
     #[test]

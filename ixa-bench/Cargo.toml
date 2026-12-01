@@ -128,3 +128,8 @@ harness = false
 name = "core_epi"
 path = "criterion/core_epi.rs"
 harness = false
+
+[[bench]]
+name = "random"
+path = "criterion/random.rs"
+harness = false
