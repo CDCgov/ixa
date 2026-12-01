@@ -22,15 +22,12 @@ use crate::execution_stats::{
     print_execution_statistics, ExecutionProfilingCollector, ExecutionStatistics,
 };
 use crate::global_properties::get_global_property_count;
-use crate::plan_queue::{PlanId, PlanQueue};
+use crate::plan_queue::{PlanId, PlanQueue, SmallCallback};
 #[cfg(feature = "profiling")]
 use crate::profiling::{
     print_profiling_data, print_query_timings, QueryProfileHandle, QueryProfilingData,
 };
 use crate::{get_data_plugin_count, trace, warn, HashMap, HashMapExt, IxaError};
-
-/// The common callback used by multiple [`Context`] methods for future events
-type Callback = dyn FnOnce(&mut Context);
 
 /// A handler for an event type `E`
 type EventHandler<E> = dyn Fn(&mut Context, E);
@@ -148,7 +145,7 @@ enum ShutdownStatus {
 ///
 pub struct Context {
     plan_queue: PlanQueue,
-    callback_queue: VecDeque<Box<Callback>>,
+    callback_queue: VecDeque<SmallCallback>,
     event_handlers: HashMap<TypeId, Box<dyn Any>>,
     next_event_listener_id: usize,
     pub(crate) entity_store: EntityStore,
@@ -345,7 +342,9 @@ impl Context {
                 .expect("Ixa internal error: event handler registry type mismatch");
             for registration in handler_vec {
                 let handler_clone = Rc::clone(&registration.handler);
-                callback_queue.push_back(Box::new(move |context| handler_clone(context, event)));
+                callback_queue.push_back(SmallCallback::new(move |context| {
+                    handler_clone(context, event)
+                }));
             }
         }
     }
@@ -499,7 +498,7 @@ impl Context {
             current
         );
         self.plan_queue
-            .add_plan(time, Box::new(callback), phase, is_passive)
+            .add_plan(time, SmallCallback::new(callback), phase, is_passive)
     }
 
     /// Add a plan to execute during shutdown-time in the normal phase.
@@ -526,7 +525,8 @@ impl Context {
         callback: impl FnOnce(&mut Context) + 'static,
         phase: ExecutionPhase,
     ) -> PlanId {
-        self.plan_queue.add_shutdown_plan(Box::new(callback), phase)
+        self.plan_queue
+            .add_shutdown_plan(SmallCallback::new(callback), phase)
     }
 
     pub(crate) fn evaluate_periodic_and_schedule_next(
@@ -604,7 +604,7 @@ impl Context {
     /// Add a `Callback` to the queue to be executed before the next plan
     pub fn queue_callback(&mut self, callback: impl FnOnce(&mut Context) + 'static) {
         trace!("queuing callback");
-        self.callback_queue.push_back(Box::new(callback));
+        self.callback_queue.push_back(SmallCallback::new(callback));
     }
 
     /// Retrieve a mutable reference to the data container associated with a
@@ -796,7 +796,7 @@ impl Context {
         // `execute` loop, not the ability to explicitly step callbacks manually.
         if let Some(callback) = self.callback_queue.pop_front() {
             trace!("calling callback");
-            callback(self);
+            callback.call(self);
             return;
         }
 
@@ -811,7 +811,7 @@ impl Context {
                 if let Some(plan) = self.plan_queue.pop_next_if_active() {
                     trace!("calling plan at {:.6}", plan.time);
                     self.current_time = Some(plan.time);
-                    (plan.data)(self);
+                    plan.data.call(self);
                 } else {
                     self.shutdown_status = ShutdownStatus::Normal;
                 }
@@ -822,7 +822,7 @@ impl Context {
                 // the queue so a later `execute` call can run them.
                 if let Some(plan) = self.plan_queue.pop_next_at(self.get_current_time()) {
                     trace!("calling plan at {:.6}", plan.time);
-                    (plan.data)(self);
+                    plan.data.call(self);
                 } else {
                     self.shutdown_status = ShutdownStatus::ShutdownTimePlans;
                 }
@@ -832,7 +832,7 @@ impl Context {
                 // regular plan queue during this execution pass.
                 if let Some(plan) = self.plan_queue.pop_next_shutdown() {
                     trace!("calling shutdown-time plan");
-                    (plan.data)(self);
+                    plan.data.call(self);
                 } else {
                     self.shutdown_status = ShutdownStatus::Stopped;
                 }
