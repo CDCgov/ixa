@@ -112,24 +112,17 @@ impl IxaArgs {
         <Self as Parser>::parse()
     }
 
-    /// The global log level these arguments ask for: the most verbose of `--log-level`,
-    /// `-v` and the shortcut flags. Per-module levels in `--log-level` are installed here.
-    fn apply_log_levels(&self) -> Result<LevelFilter, IxaError> {
-        let mut level = crate::log::DEFAULT_LOG_LEVEL;
+    /// The log levels these arguments ask for, without installing them. The global level is
+    /// the most verbose of `--log-level`, `-v` and the shortcut flags.
+    fn log_levels(&self) -> Result<LogLevels, IxaError> {
+        let mut global = crate::log::DEFAULT_LOG_LEVEL;
+        let mut modules = Vec::new();
 
-        if let Some(log_level) = self.log_level.as_ref() {
-            if let Ok(global_level) = LevelFilter::from_str(log_level) {
-                level = global_level;
+        if let Some(log_level) = self.log_level.as_deref() {
+            if log_level.contains('=') {
+                modules = parse_module_log_levels(log_level)?;
             } else {
-                let module_levels = parse_module_log_levels(log_level)?;
-                let module_filters: Vec<(&String, LevelFilter)> = module_levels
-                    .iter()
-                    .map(|(module, module_level)| (module, *module_level))
-                    .collect();
-                set_module_filters(module_filters.as_slice());
-                for (module, module_level) in &module_levels {
-                    println!("Logging enabled for {module} at level {module_level}");
-                }
+                global = parse_level(log_level)?;
             }
         }
 
@@ -139,39 +132,75 @@ impl IxaArgs {
                 2 => LevelFilter::Debug,
                 _ => LevelFilter::Trace,
             };
-            level = level.max(verbose_level);
+            global = global.max(verbose_level);
         }
         if self.warn {
-            level = level.max(LevelFilter::Warn);
+            global = global.max(LevelFilter::Warn);
         }
         if self.debug {
-            level = level.max(LevelFilter::Debug);
+            global = global.max(LevelFilter::Debug);
         }
         if self.trace {
-            level = LevelFilter::Trace;
+            global = LevelFilter::Trace;
         }
-        Ok(level)
+        Ok(LogLevels { global, modules })
     }
 }
 
-/// Parses `module=level` pairs separated by commas.
+#[derive(Debug, PartialEq)]
+struct LogLevels {
+    global: LevelFilter,
+    modules: Vec<(String, LevelFilter)>,
+}
+
+impl LogLevels {
+    /// Installs the levels for the whole process. The global level is always set, so the
+    /// logger is in place (and errors are logged) when no logging argument was given.
+    fn install(&self) {
+        if !self.modules.is_empty() {
+            let module_filters: Vec<(&String, LevelFilter)> = self
+                .modules
+                .iter()
+                .map(|(module, module_level)| (module, *module_level))
+                .collect();
+            set_module_filters(module_filters.as_slice());
+            for (module, module_level) in &self.modules {
+                println!("Logging enabled for {module} at level {module_level}");
+            }
+        }
+        println!(
+            "Current log levels enabled: {}",
+            level_to_string_list(self.global)
+        );
+        println!("Run {} --help -v to see more options", binary_name());
+        set_log_level(self.global);
+    }
+}
+
+fn parse_level(level_name: &str) -> Result<LevelFilter, IxaError> {
+    let level_name = level_name.trim();
+    LevelFilter::from_str(level_name).map_err(|_| IxaError::InvalidLogLevel {
+        level: level_name.to_string(),
+    })
+}
+
+/// Parses `module=level` pairs separated by commas. Spaces around a module or a level are
+/// ignored.
 fn parse_module_log_levels(pairs: &str) -> Result<Vec<(String, LevelFilter)>, IxaError> {
     let mut module_levels = Vec::new();
     for pair in pairs.split(',') {
         let Some((module, level_name)) = pair.split_once('=') else {
             return Err(IxaError::InvalidLogLevelValue {
-                pair: pair.to_string(),
+                pair: pair.trim().to_string(),
             });
         };
+        let module = module.trim();
         if module.is_empty() {
             return Err(IxaError::InvalidLogLevelKey {
-                pair: pair.to_string(),
+                pair: pair.trim().to_string(),
             });
         }
-        let level = LevelFilter::from_str(level_name).map_err(|_| IxaError::InvalidLogLevel {
-            level: level_name.to_string(),
-        })?;
-        module_levels.push((module.to_string(), level));
+        module_levels.push((module.to_string(), parse_level(level_name)?));
     }
     Ok(module_levels)
 }
@@ -204,54 +233,52 @@ fn binary_name() -> String {
         .to_string()
 }
 
+/// Everything `Context::from_args` does except logging, which belongs to the process: the
+/// unit tests use this so they do not change the log level under other tests.
+fn configure_context(args: &IxaArgs) -> Result<Context, IxaError> {
+    let mut context = Context::new();
+
+    if let Some(config_path) = args.config.as_deref() {
+        load_config(&mut context, config_path)?;
+    }
+
+    let report_options = context.report_options();
+    if let Some(output_dir) = args.output_dir.as_ref() {
+        report_options.directory(output_dir.clone());
+    }
+    if let Some(file_prefix) = args.file_prefix.as_ref() {
+        report_options.file_prefix(file_prefix.clone());
+    }
+    if args.force_overwrite {
+        report_options.overwrite(true);
+    }
+
+    context.init_random(args.random_seed);
+    context.print_execution_statistics = !args.no_stats;
+    Ok(context)
+}
+
 impl Context {
     /// Creates a context configured from command line arguments: global properties loaded
     /// from `--config`, report options, log levels, the random seed and whether execution
     /// statistics are printed. The model then sets itself up and calls
     /// [`execute`](Context::execute). Takes the arguments by value or by reference.
     ///
-    /// Log levels belong to the process, not the context: a level raised by one call stays
-    /// until something lowers it.
+    /// Log levels belong to the process, not the context, and every call sets them: errors
+    /// only when no logging argument is given.
     ///
     /// # Errors
     /// If the config file cannot be read or does not match the model's global properties,
     /// or if `--log-level` is not a level or a list of `module=level` pairs.
     pub fn from_args(args: impl Borrow<IxaArgs>) -> Result<Context, IxaError> {
         let args = args.borrow();
-        let mut context = Context::new();
+        let log_levels = args.log_levels()?;
+        let context = configure_context(args)?;
+        log_levels.install();
 
-        if let Some(config_path) = args.config.as_deref() {
-            load_config(&mut context, config_path)?;
-        }
-
-        let report_options = context.report_options();
-        if let Some(output_dir) = args.output_dir.as_ref() {
-            report_options.directory(output_dir.clone());
-        }
-        if let Some(file_prefix) = args.file_prefix.as_ref() {
-            report_options.file_prefix(file_prefix.clone());
-        }
-        if args.force_overwrite {
-            report_options.overwrite(true);
-        }
-
-        let log_level = args.apply_log_levels()?;
-        println!(
-            "Current log levels enabled: {}",
-            level_to_string_list(log_level)
-        );
-        println!("Run {} --help -v to see more options", binary_name());
-        if log_level != crate::log::DEFAULT_LOG_LEVEL {
-            set_log_level(log_level);
-        }
-
-        context.init_random(args.random_seed);
-
-        context.print_execution_statistics = !args.no_stats;
         if context.print_execution_statistics && cfg!(target_family = "wasm") {
             info!("the print-stats option is enabled; some statistics are not supported for the wasm target family");
         }
-
         Ok(context)
     }
 }
@@ -326,20 +353,8 @@ mod tests {
     }
 
     #[test]
-    fn args_are_taken_by_value_or_by_reference() {
-        let args = IxaArgs {
-            no_stats: true,
-            ..Default::default()
-        };
-        let from_reference = Context::from_args(&args).unwrap();
-        let from_value = Context::from_args(args).unwrap();
-        assert!(!from_reference.print_execution_statistics);
-        assert!(!from_value.print_execution_statistics);
-    }
-
-    #[test]
     fn default_args_give_a_usable_context() {
-        let mut context = Context::from_args(IxaArgs::default()).unwrap();
+        let mut context = configure_context(&IxaArgs::default()).unwrap();
         assert!(context.print_execution_statistics);
         context.execute();
     }
@@ -351,7 +366,7 @@ mod tests {
             random_seed: 42,
             ..Default::default()
         };
-        let context = Context::from_args(&args).unwrap();
+        let context = configure_context(&args).unwrap();
 
         let mut expected = Context::new();
         expected.init_random(42);
@@ -373,7 +388,7 @@ mod tests {
             config: Some(fixture_path("global_properties_runner.json")),
             ..Default::default()
         };
-        let context = Context::from_args(&args).unwrap();
+        let context = configure_context(&args).unwrap();
         let property = context.get_global_property_value(RunnerProperty).unwrap();
         assert_eq!(property.field_int, 0);
     }
@@ -392,7 +407,7 @@ mod tests {
             config: Some(config_path),
             ..Default::default()
         };
-        let error = Context::from_args(&args).err().unwrap();
+        let error = configure_context(&args).err().unwrap();
         assert!(matches!(
             &error,
             IxaError::InvalidRunnerConfig { section, .. } if section == "args"
@@ -406,7 +421,7 @@ mod tests {
             config: Some(PathBuf::from("no/such/config.json")),
             ..Default::default()
         };
-        assert!(Context::from_args(&args).is_err());
+        assert!(configure_context(&args).is_err());
     }
 
     #[test]
@@ -417,7 +432,7 @@ mod tests {
             force_overwrite: true,
             ..Default::default()
         };
-        let mut context = Context::from_args(&args).unwrap();
+        let mut context = configure_context(&args).unwrap();
         let options = context.report_options();
         assert_eq!(options.output_dir, PathBuf::from("data"));
         assert_eq!(options.file_prefix, "test".to_string());
@@ -430,20 +445,20 @@ mod tests {
             no_stats: true,
             ..Default::default()
         };
-        let context = Context::from_args(&args).unwrap();
+        let context = configure_context(&args).unwrap();
         assert!(!context.print_execution_statistics);
     }
 
-    // These read the requested level without installing it: the log level is global to the
-    // test process.
+    // `log_levels` installs nothing: the log level is global to the test process.
     #[test]
     fn the_most_verbose_logging_flag_wins() {
         let level_for = |argv: &[&str]| {
             let mut full_argv = vec!["model"];
             full_argv.extend_from_slice(argv);
             <IxaArgs as Parser>::parse_from(full_argv)
-                .apply_log_levels()
+                .log_levels()
                 .unwrap()
+                .global
         };
         assert_eq!(level_for(&[]), crate::log::DEFAULT_LOG_LEVEL);
         assert_eq!(level_for(&["--log-level", "info"]), LevelFilter::Info);
@@ -469,7 +484,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            args.apply_log_levels(),
+            args.log_levels(),
             Err(IxaError::InvalidLogLevel { level }) if level == "loud"
         ));
 
@@ -478,8 +493,17 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            args.apply_log_levels(),
-            Err(IxaError::InvalidLogLevelValue { .. })
+            args.log_levels(),
+            Err(IxaError::InvalidLogLevel { level }) if level == "loud"
+        ));
+
+        let args = IxaArgs {
+            log_level: Some("ixa=debug,info".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            args.log_levels(),
+            Err(IxaError::InvalidLogLevelValue { pair }) if pair == "info"
         ));
 
         // An empty module name used to reach the logger and panic there.
@@ -488,7 +512,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            args.apply_log_levels(),
+            args.log_levels(),
             Err(IxaError::InvalidLogLevelKey { .. })
         ));
 
@@ -497,9 +521,27 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            args.apply_log_levels(),
+            args.log_levels(),
             Err(IxaError::InvalidLogLevel { level }) if level == "error=bogus"
         ));
+    }
+
+    #[test]
+    fn module_log_levels_ignore_spaces() {
+        let args = IxaArgs {
+            log_level: Some("ixa=debug, my_model = Info".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            args.log_levels().unwrap(),
+            LogLevels {
+                global: crate::log::DEFAULT_LOG_LEVEL,
+                modules: vec![
+                    ("ixa".to_string(), LevelFilter::Debug),
+                    ("my_model".to_string(), LevelFilter::Info),
+                ],
+            }
+        );
     }
 
     /// `docs/book/src/cli-usage.md` is generated from the help text, and is part of the
@@ -517,7 +559,7 @@ mod tests {
 
         let page_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/book/src/cli-usage.md");
-        if std::env::var_os("IXA_WRITE_CLI_USAGE").is_some() {
+        if std::env::var_os("IXA_WRITE_CLI_USAGE").is_some_and(|value| value == "1") {
             fs::write(&page_path, generated).unwrap();
             return;
         }

@@ -1,21 +1,18 @@
-// Kept on the deprecated `run_with_custom_args` to check that it still works.
-#![allow(deprecated)]
+use clap::Parser;
+use ixa::prelude::*;
 
-use clap::Args;
-use ixa::runner::run_with_custom_args;
-
-#[derive(Args, Debug)]
-struct Extra {
+#[derive(Parser, Debug)]
+struct Cli {
+    #[command(flatten)]
+    ixa: IxaArgs,
     #[arg(short, long)]
     a: u32,
 }
 
-fn main() {
-    run_with_custom_args(|_context, _args, extra: Option<Extra>| {
-        if let Some(extra) = extra {
-            println!("{}", extra.a);
-        }
-        Ok(())
-    })
-    .unwrap();
+fn main() -> Result<(), IxaError> {
+    let cli = Cli::parse();
+    let mut context = Context::from_args(&cli.ixa)?;
+    println!("{}", cli.a);
+    context.execute();
+    Ok(())
 }

@@ -126,9 +126,6 @@ pub use report::{ConfigReportOptions, ContextReportExt, Report};
 
 pub mod args;
 pub use args::IxaArgs;
-pub mod runner;
-#[allow(deprecated)]
-pub use runner::{run_with_args, run_with_custom_args, BaseArgs};
 
 pub mod log;
 pub use log::{

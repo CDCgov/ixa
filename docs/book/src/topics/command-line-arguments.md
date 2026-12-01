@@ -124,14 +124,16 @@ fn arguments_do_not_clash() {
 }
 ```
 
-Log levels belong to the whole process, not to one `Context`, so a test that
-passes `verbose` or `log_level` changes logging for the tests that run after it.
+Log levels belong to the whole process, not to one `Context`, and every call to
+`Context::from_args()` sets them (to errors only, unless the arguments ask for
+more). A test that passes `verbose` or `log_level` therefore changes logging for
+tests running at the same time.
 
 ## Moving from `run_with_args()`
 
 Earlier versions of Ixa parsed the command line inside `run_with_args()` or
-`run_with_custom_args()`, which took the model's setup as a closure. Both are
-deprecated. A model that calls
+`run_with_custom_args()`, which took the model's setup as a closure. Both have
+been removed. A model that calls
 
 ```rust
 run_with_args(|context, _args, _| {
@@ -156,5 +158,4 @@ into a parser struct as shown above, deriving `Parser` where it derived `Args`.
 The `args` section of a configuration file, which the runner functions merged
 with the command line, is gone. A configuration file passed with `--config`
 holds only global properties, and one that still has an `args` section is an
-error, with the deprecated functions too: move those values to the command line
-and remove the section.
+error: move those values to the command line and remove the section.

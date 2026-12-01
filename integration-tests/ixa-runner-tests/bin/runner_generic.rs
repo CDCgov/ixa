@@ -1,5 +1,5 @@
 use ixa::prelude::*;
-use ixa::{debug, info, trace};
+use ixa::{debug, error, info, trace};
 
 define_entity!(Person);
 
@@ -13,6 +13,7 @@ fn main() -> Result<(), IxaError> {
     trace!("A TRACE message");
     debug!("A DEBUG message");
     info!("An INFO message");
+    error!("An ERROR message");
 
     context.execute();
     Ok(())

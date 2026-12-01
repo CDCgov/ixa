@@ -128,6 +128,18 @@ seed=42 a=9\n",
     }
 
     #[test]
+    fn errors_are_logged_without_any_logging_argument() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_generic")
+            .arg("--no-stats")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Current log levels enabled: ERROR\n"));
+        assert!(stdout.contains("An ERROR message"));
+        assert!(!stdout.contains("An INFO message"));
+    }
+
+    #[test]
     fn explicit_execution_statistics_logging_remains_filtered() {
         let filtered_output = assert_cmd::cargo::cargo_bin_cmd!("runner_log_statistics")
             .arg("--no-stats")
