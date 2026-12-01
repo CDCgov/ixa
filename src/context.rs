@@ -913,9 +913,7 @@ pub trait ContextBase: Sized {
     #[must_use]
     fn get_data<T: DataPlugin>(&self, plugin: T) -> &T::DataContainer;
     #[doc(hidden)]
-    fn reset_data_plugin_by_index(&mut self, _index: usize) {
-        unimplemented!("ContextBase::reset_data_plugin_by_index must be implemented");
-    }
+    fn reset_rngs(&mut self);
     #[must_use]
     fn get_current_time(&self) -> f64;
     #[must_use]
@@ -945,7 +943,7 @@ impl ContextBase for Context {
             fn queue_callback(&mut self, callback: impl FnOnce(&mut Context) + 'static);
             fn get_data_mut<T: DataPlugin>(&mut self, plugin: T) -> &mut T::DataContainer;
             fn get_data<T: DataPlugin>(&self, plugin: T) -> &T::DataContainer;
-            fn reset_data_plugin_by_index(&mut self, index: usize);
+            fn reset_rngs(&mut self);
             fn get_current_time(&self) -> f64;
             fn get_execution_statistics(&mut self) -> ExecutionStatistics;
             fn abort(&mut self);

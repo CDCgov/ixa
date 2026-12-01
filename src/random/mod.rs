@@ -22,12 +22,14 @@ use crate::{
     PluginContext,
 };
 
+/// Names a random number generator. Do not implement this trait manually; define RNGs
+/// with [`define_rng!`](crate::define_rng).
 pub trait RngId: Copy + Clone + 'static {
     type RngType: SeedableRng;
     fn get_name() -> &'static str;
 
-    /// Returns the index of this RNG's data plugin in `Context`.
-    /// Defined automatically by [`define_rng!`](crate::define_rng).
+    /// The index of this RNG's data plugin in `Context`.
+    #[doc(hidden)]
     #[must_use]
     fn id() -> usize;
 }

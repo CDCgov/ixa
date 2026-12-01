@@ -55,26 +55,29 @@ where
 {
     let mut iter = iterable.into_iter();
     let mut weight: f64 = rng.random(); // controls skip distance distribution
-    let mut log_one_minus_weight = (-weight).ln_1p();
     let mut chosen_item: T = iter.next()?; // the currently selected element
 
-    // Number of elements to skip before the next candidate to consider for the reservoir.
     // `iter.nth(skip)` skips `skip` elements and returns the next one.
-    let mut skip = (rng.random::<f64>().ln() / log_one_minus_weight).floor() as usize;
-    weight *= rng.random::<f64>();
-    log_one_minus_weight = (-weight).ln_1p();
+    let mut skip = next_single_skip(rng, &mut weight);
 
     loop {
         match iter.nth(skip) {
             Some(item) => {
                 chosen_item = item;
-                skip = (rng.random::<f64>().ln() / log_one_minus_weight).floor() as usize;
-                weight *= rng.random::<f64>();
-                log_one_minus_weight = (-weight).ln_1p();
+                skip = next_single_skip(rng, &mut weight);
             }
             None => return Some(chosen_item),
         }
     }
+}
+
+/// One step of single-item Algorithm L: the number of elements to skip before the next
+/// one that replaces the chosen item. Advances `weight` for the step after.
+#[inline]
+fn next_single_skip<R: Rng>(rng: &mut R, weight: &mut f64) -> usize {
+    let skip = (rng.random::<f64>().ln() / (-*weight).ln_1p()).floor() as usize;
+    *weight *= rng.random::<f64>();
+    skip
 }
 
 /// Count elements and sample one element uniformly from an iterator of unknown
@@ -98,18 +101,13 @@ where
     let mut count = 1usize;
 
     let mut weight: f64 = rng.random();
-    let mut log_one_minus_weight = (-weight).ln_1p();
-    let mut skip = (rng.random::<f64>().ln() / log_one_minus_weight).floor() as usize;
-    weight *= rng.random::<f64>();
-    log_one_minus_weight = (-weight).ln_1p();
+    let mut skip = next_single_skip(rng, &mut weight);
 
     for item in iter {
         count += 1;
         if skip == 0 {
             chosen_item = item;
-            skip = (rng.random::<f64>().ln() / log_one_minus_weight).floor() as usize;
-            weight *= rng.random::<f64>();
-            log_one_minus_weight = (-weight).ln_1p();
+            skip = next_single_skip(rng, &mut weight);
         } else {
             skip -= 1;
         }

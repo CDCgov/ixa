@@ -26,6 +26,8 @@ fn bench_random(c: &mut Criterion) {
         });
     });
 
+    // Not comparable with `single_rng_1000`: the CPU overlaps draws from two separate
+    // generators, so this is about twice as fast whatever the lookup costs.
     rng_group.bench_function("alternating_two_rngs_1000", |b| {
         b.iter(|| {
             let mut acc = 0u64;
@@ -43,12 +45,16 @@ fn bench_random(c: &mut Criterion) {
     for size in [4usize, 16, 100] {
         let weights: Vec<f64> = (1..=size).map(|i| i as f64).collect();
 
-        weighted_group.bench_with_input(BenchmarkId::new("two_pass", size), &weights, |b, w| {
-            b.iter(|| black_box(context.sample_weighted(BenchRngA, black_box(w))));
-        });
+        weighted_group.bench_with_input(
+            BenchmarkId::new("sample_weighted", size),
+            &weights,
+            |b, w| {
+                b.iter(|| black_box(context.sample_weighted(BenchRngA, black_box(w))));
+            },
+        );
 
         weighted_group.bench_with_input(
-            BenchmarkId::new("weighted_index_new", size),
+            BenchmarkId::new("weighted_index", size),
             &weights,
             |b, w| {
                 b.iter(|| {

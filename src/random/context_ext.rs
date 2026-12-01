@@ -32,14 +32,8 @@ pub trait ContextRandomExt: ContextBase {
     /// any existing RNGs so they are re-seeded lazily on next use.
     fn init_random(&mut self, base_seed: u64) {
         trace!("initializing random module");
-        let indices = {
-            let data_container = self.get_data_mut(RngPlugin);
-            data_container.base_seed = base_seed;
-            std::mem::take(data_container.initialized_rngs.get_mut())
-        };
-        for index in indices {
-            self.reset_data_plugin_by_index(index);
-        }
+        self.get_data_mut(RngPlugin).base_seed = base_seed;
+        self.reset_rngs();
     }
 
     /// Gets a random sample from the random number generator associated with the given
@@ -183,19 +177,17 @@ pub trait ContextRandomExt: ContextBase {
 
         let zero = T::ZERO;
         let mut total_weight = zero.clone();
-        let mut last_positive = None;
-        for (index, weight) in weights.iter().enumerate() {
+        for weight in weights {
             assert!(*weight >= zero, "{INVALID_WEIGHTS_MSG}");
-            if *weight > zero {
-                last_positive = Some(index);
+            if total_weight.checked_add_assign(weight).is_err() {
+                panic!("{INVALID_WEIGHTS_MSG}");
             }
-            total_weight
-                .checked_add_assign(weight)
-                .expect(INVALID_WEIGHTS_MSG);
         }
-        let last_positive = last_positive.expect(INVALID_WEIGHTS_MSG);
 
-        let distribution = Uniform::new(zero.clone(), total_weight).expect(INVALID_WEIGHTS_MSG);
+        // An empty or all-zero list has a total of zero, which is an empty range.
+        let Ok(distribution) = Uniform::new(zero.clone(), total_weight) else {
+            panic!("{INVALID_WEIGHTS_MSG}");
+        };
         let chosen_weight = {
             let mut rng = get_rng::<R>(self);
             distribution.sample(&mut *rng)
@@ -208,11 +200,21 @@ pub trait ContextRandomExt: ContextBase {
                 return index;
             }
         }
-        last_positive
+        unreachable!("the sampled weight is below the total weight")
     }
 }
 
 impl ContextRandomExt for Context {}
+
+impl Context {
+    /// Drops every RNG created so far, so each is seeded again on its next use.
+    pub(crate) fn reset_rngs(&mut self) {
+        let rng_indices = std::mem::take(self.get_data_mut(RngPlugin).initialized_rngs.get_mut());
+        for index in rng_indices {
+            self.reset_data_plugin_by_index(index);
+        }
+    }
+}
 
 #[cfg(test)]
 mod test {
