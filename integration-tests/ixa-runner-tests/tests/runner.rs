@@ -43,9 +43,31 @@ Run runner_test_custom_args --help -v to see more options
             .assert()
             .success()
             .stdout(format!(
-                "Loading global properties from: {:?}\nCurrent log levels enabled: ERROR\nRun ixa-runner-tests --help -v to see more options\n7\n",
+                "Current log levels enabled: ERROR\nRun ixa-runner-tests --help -v to see more options\nLoading global properties from: {:?}\n7\n",
                 temp_dir.path().join("config.json")
             ));
+    }
+
+    #[test]
+    fn standalone_help_shows_description() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_generic")
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("The standard command line arguments of an Ixa model"));
+    }
+
+    #[test]
+    fn trace_logging_is_active_during_context_setup() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_generic")
+            .args(["--log-level", "trace", "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("initializing random module"));
     }
 
     #[test]

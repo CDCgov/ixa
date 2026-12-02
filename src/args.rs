@@ -32,7 +32,7 @@ use std::borrow::Borrow;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Command, CommandFactory, FromArgMatches, Parser};
 
 use crate::context::Context;
 use crate::error::IxaError;
@@ -45,7 +45,7 @@ use crate::{info, set_log_level, set_module_filters, LevelFilter};
 /// The standard command line arguments of an Ixa model.
 // `about = None` keeps the doc comment above from becoming the description of a parser
 // this is flattened into.
-#[derive(Parser, Debug, Clone, Default)]
+#[derive(Parser, Debug, Clone, Default, PartialEq, Eq)]
 #[command(about = None)]
 pub struct IxaArgs {
     /// Random seed
@@ -109,7 +109,15 @@ impl IxaArgs {
     /// invalid arguments, as `clap::Parser::parse` does.
     #[must_use]
     pub fn parse() -> Self {
-        <Self as Parser>::parse()
+        let mut command = Self::standalone_command();
+        let mut matches = command.get_matches_mut();
+        <Self as FromArgMatches>::from_arg_matches_mut(&mut matches)
+            .unwrap_or_else(|error| error.format(&mut command).exit())
+    }
+
+    fn standalone_command() -> Command {
+        <Self as CommandFactory>::command()
+            .about("The standard command line arguments of an Ixa model")
     }
 
     /// The log levels these arguments ask for, without installing them. The global level is
@@ -212,7 +220,7 @@ fn load_config(context: &mut Context, config_path: &Path) -> Result<(), IxaError
     let config: serde_json::Map<String, serde_json::Value> = serde_json::from_reader(reader)?;
     // Until 5.x this key held arguments merged with the command line.
     if config.contains_key("args") {
-        return Err(IxaError::InvalidRunnerConfig {
+        return Err(IxaError::InvalidConfigSection {
             section: "args".to_string(),
             message: "arguments are no longer read from the config file; \
                       pass them on the command line and remove `args`"
@@ -273,8 +281,8 @@ impl Context {
     pub fn from_args(args: impl Borrow<IxaArgs>) -> Result<Context, IxaError> {
         let args = args.borrow();
         let log_levels = args.log_levels()?;
-        let context = configure_context(args)?;
         log_levels.install();
+        let context = configure_context(args)?;
 
         if context.print_execution_statistics && cfg!(target_family = "wasm") {
             info!("the print-stats option is enabled; some statistics are not supported for the wasm target family");
@@ -287,7 +295,6 @@ impl Context {
 mod tests {
     use std::fs;
 
-    use clap::CommandFactory;
     use clap_markdown::{help_markdown_command_custom, MarkdownOptions};
     use serde::{Deserialize, Serialize};
     use tempfile::tempdir;
@@ -314,7 +321,7 @@ mod tests {
     #[test]
     fn default_args_match_an_empty_command_line() {
         let parsed = <IxaArgs as Parser>::parse_from(["model"]);
-        assert_eq!(format!("{parsed:?}"), format!("{:?}", IxaArgs::default()));
+        assert_eq!(parsed, IxaArgs::default());
     }
 
     #[test]
@@ -410,7 +417,7 @@ mod tests {
         let error = configure_context(&args).err().unwrap();
         assert!(matches!(
             &error,
-            IxaError::InvalidRunnerConfig { section, .. } if section == "args"
+            IxaError::InvalidConfigSection { section, .. } if section == "args"
         ));
         assert!(error.to_string().contains("no longer read"));
     }
@@ -553,8 +560,7 @@ mod tests {
             .show_aliases(true)
             .show_table_of_contents(false)
             .title("Command Line Usage".to_string());
-        let command =
-            IxaArgs::command().about("The standard command line arguments of an Ixa model");
+        let command = IxaArgs::standalone_command();
         let generated = help_markdown_command_custom(&command, &options);
 
         let page_path =
