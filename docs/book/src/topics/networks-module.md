@@ -82,6 +82,10 @@ The `network` module will need several methods to handle a variety of functional
   - transitivity
   - modularity or community structure
 
+- Calibration tools to tune a generator to match target statistics
+  - connections to ABC-SMC, MCMC methods
+  - ability to turn on/off network calibration during transmission simulation - some dynamic gneration methods require MCMC like methods to run to choose the next edge
+
 - Something robust for synthetic population generators, though this may live in Python at first
   - construction of households and living quarters
   - workplaces
