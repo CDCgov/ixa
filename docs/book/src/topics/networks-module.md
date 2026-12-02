@@ -138,4 +138,29 @@ The `network` module will need several methods to handle a variety of functional
 
 ## Interventions on networks
 
-- Masking or making edges inactive so that transmission is only possible when edges are active.
+- per layer intervention parameters
+- timed interventions altering networks
+  - isolation and quarantine changes contacts temporarily
+  - Poisson thinning or other methods to alter transmission events during these periods, and return rates after completion
+  - imperfect interventions, school closure means highly reduced contact between children at school but often compensated by children going to shared daycare or other ways to spend that time together
+- Masking or making edges inactive so that transmission is only possible when edges are active
+- Contact tracing as a module that runs on network entities
+  - forward and backward tracing (start with forward)
+  - recall limits
+  - tracing delays
+  - capacity caps
+  - traditional tracing with public health staff vs app based that may work on a different network (phone generated vs human recall)
+  - isolation, quarantine, vaccination (pre and post exposure)
+- trigger based interventions that alter contact networks
+  - interventions triggered by observed prevalence
+    - temporarily closing settings like workplaces or schools based on hospitalizations
+    - isolating settings like a wing in a hospital or congregate living facility
+  - when to lift interventions and restore networks
+- behavioral response coupled to epidemic state
+  - social contact bubbles
+  - cohorting in schools and workplaces
+  - social distancing (limits on number of people per setting)
+  - self reduction in partnership seeking due to awareness campaigns and high prevalence rates (observed in MSM networks during 2022 monkeypox outbreak)
+- changing contact networks based on risk profiles
+  - altering work schedules so unvaccinated staff are not exposed to living quarters with an outbreak
+  - altering work schedules so vulnerable residents not exposed to unvaccinated staff during a circulating outbreak
