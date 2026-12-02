@@ -93,6 +93,9 @@ The `network` module will need several methods to handle a variety of functional
     - schools
     - community spaces
     - informed by a combination of census data and other contact data, including co-location and mobility patterns, contact matrices by age
+    - modeled with timed itineraries or weights per setting
+    - day of week changes in contact patterns
+    - mobility models with mobility flow data or co-location data
   - data agnostic - able to switch between data sources including educated estimates from SMEs
   - methods to auto document data sources for each synthetic population and network
   - in practice this means using a combination of mathematical network generators to help construct different networks for each contact setting
@@ -164,3 +167,36 @@ The `network` module will need several methods to handle a variety of functional
 - changing contact networks based on risk profiles
   - altering work schedules so unvaccinated staff are not exposed to living quarters with an outbreak
   - altering work schedules so vulnerable residents not exposed to unvaccinated staff during a circulating outbreak
+
+## Outputs, analysis, and diagnostics
+
+- Full transmission tree capture with edge, layer, and setting attached to every infection
+  - secondary case distribution, over dispersion, generation interval, serial interval, and cluster sizes are computed
+- recorded network statistics for analysis and diagnosis of generation methods
+  - if dynamic, recorded over time with formation and dissolution timing
+- number and fraction of transmission events attributable per layer, number of successes and rejections
+- hooks to an interactive workbench for diagnostics through visuals
+  - a common example benchwork to pull methods from for network visualization and diagnosis
+  - network visuals by layer
+  - filtering by agent attributes, including person properties or network properties (visualize connections for high degree nodes)
+  - temporal network statistics
+  - temporal transmission dynamics
+  - temporal intervention events (number of people being contact traced, vaccinations delivered, etc. - not network module specific)
+  - MCMC chains for calibrating network generating parameters for methods like ERGMs or stochastic block models, etc.
+
+## Observation and inference
+
+- specific to inference using network information an outbreak data, maybe extended to joint inference
+- an observation layer that separates the true network from the observed one, with sampling bias, recall error, and missing edges, so tracing and surveillance data can be simulated realistically (or as scenarios)
+- hooks between fitting methods and observation layer
+
+## Scale and provenance
+
+- reproducibility with networks
+  - network snapshotting and versioning, hash recorded with each run so any result can be tied to the exact network that produced it
+  - edge formation and dissolution for reproducing simulations on dynamic networks
+- spatial partitioning of larger networks
+  - might be useful for parallel execution in very large networks
+- metapopulation coupling, where travel edges connect separate local networks and return agents over time (if necessary), but otherwise patches are modeled independently
+  - independent parameters for transmission, interventions, and network patterns
+  - zero coupling should reproduce independent single patch results
