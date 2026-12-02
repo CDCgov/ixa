@@ -13,12 +13,20 @@ The `network` module will need several methods to handle a variety of functional
 
 ## Network representation
 
-- The network module should allow users to create a network entity with strict rules about the kinds of edges permissible. Typically network packages allow users to specify between networks that allow for:
-  - undirected / bidirectional vs. directed edges
-  - single vs. multiple / parallel edges
-  - unweighted vs. weighted edges
-  - self loops allowed vs. no self loops
+- Graph type
+  - The network module should allow users to create a network entity with strict rules about the kinds of edges permissible. Typically network packages allow users to specify between networks that allow for:
+    - undirected / bidirectional vs. directed edges
+    - single vs. multiple / parallel edges
+    - unweighted vs. weighted edges
+    - self loops allowed vs. no self loops
   - a mixture of edge types in a network makes it more challenging to verify that network generators and rewiring algorithms work appropriately as many expect certain kinds of edges to not be accepted
+
+- Edge attributes
+  - duration
+  - intensity or weight, i.e. to differentiate between being in proximity vs. skin-to-skin contact, different kinds of partnerships have different transmission risks
+    - in sexual networks different sex acts carry different transmission potential
+  - contact setting
+  - multiple or parallel edges
   > While related, multiple or parallel edges are different from weighted edges. In particular, consider the scenario where we have a multilayer network where nodes are in contact in multiple layers or (sub)networks. We may want to collapse this information into a single network layer for efficiency. In this case, it will be important to know and keep track of the different layers in which nodes are currently in contact. One approach would be to allow for multiple edges to exist in the graph, with each edge containing information about the specific layer the edge belongs to. This way, interventions and network analytics can be performed on a specific network layer directly. Weighted edges on the other hand are useful if we want to model heterogeneous contact rates between different pairs of nodes.
 
 - Layered networks
@@ -31,9 +39,23 @@ The `network` module will need several methods to handle a variety of functional
   - Generated from event plans that are forecasted. For many dynamic network algorithms like ERGMs, an MCMC-like of process is run for each edge or group of edges forecasted to fit the target network statistics as the network changes over time.
 
 - Hypergraphs or group based contacts
-  - The settings module likely already covers this functionality. We need to work through
-  - For gatherings, classrooms, households, etc.
-  - The settings module
+  - For gatherings, classrooms, households, etc., where contact patterns reflect homogeneous mixing
+  - The settings module likely already covers this functionality. We need to work through examples that where some contact settings model transmission events with the settings module and other contact settings use the networks. It's possible that we want a mixture of this even within a contact setting. For example, we model some smaller schools as a homogeneously mixed setting with the settings module, but other larger schools are implemented as networks with non-homogeneous mixing. These patterns may be dynamic to interventions.
+
+- Bipartite networks for person-location structure
+  - locations as nodes that carry their own state
+    - parameters for shared air, fomite contamination, ventilation, occupancy
+  - the concept of occupancy in a particular setting or location is highly relevant for realistic models exploring strategies of limited resources
+    - e.g., only so many beds in a given hospital, how this affects staffing needs; using empty rooms for quarantine and having to arrange transportation across facilities when no space is available. Global measures of resources like this vs local measures produce different estimates of needs.
+
+- Lazy or implicit contact generation
+  - rather than starting with a network, contacts drawn on demand from a contact process and added to a network
+    - limited use and can be challenging to use while fitting to realistic contact data - naive contact generation creates implicit network structure that has ordering and sometimes clustering effects
+    - Poisson rate per agent edge-Markovian on/off instead of being kept in memory to keep memory flat at large population sizes
+
+## Network generation and calibration
+
+-
 
 ## Interventions on networks
 
