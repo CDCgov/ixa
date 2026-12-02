@@ -55,7 +55,7 @@ The `network` module will need several methods to handle a variety of functional
 
 ## Network generation and calibration
 
-- Native generators or connections to generators for
+- Native generators or connections to generators for mathematical network models
   - random networks, including
     - Erdos-Renyi
     - Regular lattice networks
@@ -86,16 +86,21 @@ The `network` module will need several methods to handle a variety of functional
   - connections to ABC-SMC, MCMC methods
   - ability to turn on/off network calibration during transmission simulation - some dynamic gneration methods require MCMC like methods to run to choose the next edge
 
-- Something robust for synthetic population generators, though this may live in Python at first
-  - construction of households and living quarters
-  - workplaces
-  - schools
-  - community spaces
-  - informed by a combination of census data and other contact data, including co-location and mobility patterns
-  - can use contact matrices by age
-  - data agnostic - able to switch between data sources, data sources documented when used
-  - advanced generator methods
-    - Matrix re-weighting and proportional fitting
+- Robust methods for synthetic population generators, though this may live in Python instead if easier (speed in Rust is an advantage)
+  - synthetic populations modeling where people live and their contact networks
+    - households and living quarters, including congregate settings
+    - workplaces
+    - schools
+    - community spaces
+    - informed by a combination of census data and other contact data, including co-location and mobility patterns, contact matrices by age
+  - data agnostic - able to switch between data sources including educated estimates from SMEs
+  - methods to auto document data sources for each synthetic population and network
+  - in practice this means using a combination of mathematical network generators to help construct different networks for each contact setting
+    - agents are created outside of the network and then rules are determined for which networks they participate in and how
+    - e.g., schools are primarily for children, young adults, and staff so methods to determine who participates in them and then a stochastic block model, ER graph, or contact matrix method to create edges within each school
+    - adults in workplaces with random mixing during one time period, altered network patterns during another period like contact restrictions for unvaccinated staff in nursing or congregate settings
+  - advanced generator methods in combination with mathematical models
+    - Matrix re-weighting and proportional fitting (first to implement)
       - Iterative proportional fitting (used by FRED)
       - Generalized Regression Estimator
       - Maximum Entropy / Cross Entropy
@@ -110,6 +115,26 @@ The `network` module will need several methods to handle a variety of functional
       - Generative Adversarial Networks (GANs)
       - Variational Autoencoders (VAEs)
       - Normalizing Flows
+
+## Loading, storing, hydration
+
+- reading in populations and networks from agent lists and edge lists (or other compact forms) to generate agents with pre-defined contact networks
+- reading in agent lists with group memberships and connecting them to network generators to explore counterfactual contact scenarios and network target statistics per group
+- storing generated networks for multiple scenario simulation
+- storing generated networks for running batch trials of the same scenario (e.g. different seed for transmission dynamics, but same networks) to cut down on loading / generating the same networks
+- storing generated networks for calibration to data in one phase and then forward simulation of multiple scenarios
+
+## Event engine mechanics
+
+- strategic approaches to forecasting, rescheduling, and Poisson thinning to account for isolation, quarantine, and other interventions that alter who is available as a contact for potential transmission
+  - when to reassess majoring rates for events that increase contact
+- per edge hazard rates
+- edge formation and deletion as forecasted events (not necessarily transmission events) for dynamic networks
+  - some dynamic network models, including ERGMs utilize a fitting process like MCMC to ensure that as each new edge is added, network target statistics continue to match, generating, a list of candidate edges and selecting the best fit (costly in time)
+  - other dynamic network models generate network changes through rewiring of multiple edges, often swapping endpoints of edges (can avoid need of MCMC, still can take a long time depending on target statistics and acceptance rates)
+  - methods to avoid multiple or parallel edges for the same network layer
+  - methods to avoid reforming the same edge after deletion event - this can be common for high degree nodes or if the pool available agents is small; sometimes it makes sense to repeat the edge, but often it just means the method needs information about history to reject recent edges
+    - observed in sexual network models with one time partnerships, more repeated one time partnerships in methods that don't have information about past edges
 
 ## Interventions on networks
 
