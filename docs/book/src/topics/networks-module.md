@@ -55,7 +55,57 @@ The `network` module will need several methods to handle a variety of functional
 
 ## Network generation and calibration
 
--
+- Native generators or connections to generators for
+  - random networks, including
+    - Erdos-Renyi
+    - Regular lattice networks
+    - small world networks (1D, maybe 2D)
+    - scale-free networks
+    - Exponential random graph models
+    - configuration model methods (uses a specified degree distribution)
+  - degree-corrected methods
+  - spatial and gravity models
+  - co-location models (see bipartite networks)
+  - k nearest neighbors with thres)holding
+  - clustered networks and methods to cluster existing networks
+  - activity driven networks
+  - attribute assortative networks for homophily
+
+- Native or connections to common network statistics
+  - degree distribution
+  - mean and variance of degree distribution (first moment)
+  - mean and variance of second moment of degree distribution
+  - giant connected component
+  - number of components
+  - network assortativity
+  - clustering measures (global, local)
+  - transitivity
+  - modularity or community structure
+
+- Something robust for synthetic population generators, though this may live in Python at first
+  - construction of households and living quarters
+  - workplaces
+  - schools
+  - community spaces
+  - informed by a combination of census data and other contact data, including co-location and mobility patterns
+  - can use contact matrices by age
+  - data agnostic - able to switch between data sources, data sources documented when used
+  - advanced generator methods
+    - Matrix re-weighting and proportional fitting
+      - Iterative proportional fitting (used by FRED)
+      - Generalized Regression Estimator
+      - Maximum Entropy / Cross Entropy
+    - Combinatorial Optimization
+      - Simulated annealing
+      - Greedy search / hill climbing
+    - Sequential Conditional Methods / Probabilistic
+      - Classification and regression trees (CART)
+      - Predictive Mean Matching
+      - Bayesian Networks
+    - Deep Generative Machine Learning
+      - Generative Adversarial Networks (GANs)
+      - Variational Autoencoders (VAEs)
+      - Normalizing Flows
 
 ## Interventions on networks
 
