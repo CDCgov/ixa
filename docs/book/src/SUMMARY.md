@@ -14,6 +14,7 @@
   - [Properties](topics/properties.md)
   - [Population Persistence](topics/population-persistence.md)
   - [Calendar Dates](topics/calendar-dates.md)
+  - [Command Line Arguments](topics/command-line-arguments.md)
   - [Indexing](topics/indexing.md)
   - [Networks](topics/networks.md)
   - [Burn-in Periods and Negative Time](topics/burn-in-and-negative-time.md)

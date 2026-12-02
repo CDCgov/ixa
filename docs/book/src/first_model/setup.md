@@ -104,11 +104,13 @@ this:
 
 Don't let this code intimidate you—it's really quite simple. The first line says
 we want to use symbols from the `ixa` library in the code that follows. In
-`main()`, the first thing we do is call `run_with_args()`. The `run_with_args()`
-function takes as an argument a closure inside which we can do additional setup
-before the simulation is kicked off if necessary. The only setup we do is
-schedule a plan at time 1.0. The plan is itself another closure that prints the
-current simulation time.
+`main()`, the first thing we do is create a `Context`. A `Context` keeps track
+of the state of the world for our model and is the primary way code interacts
+with anything in the running model. It is declared `mut` because setting up the
+model changes it. We give the random number generators a seed with
+`init_random()`, so that every run of the model makes the same random choices.
+The only other setup we do is schedule a plan at time 1.0. The plan is a closure
+that prints the current simulation time.
 
 > [!INFO] Closures
 >
@@ -118,24 +120,9 @@ current simulation time.
 > or any situation where you want to define some logic on the fly and run it at
 > a later time. In simple terms, a closure is like a mini anonymous function.
 
-The `run_with_args()` function does the following:
-
-1. It sets up a `Context` object for us, parsing and applying any command line
-   arguments and initializing subsystems accordingly. A `Context` keeps track of
-   the state of the world for our model and is the primary way code interacts
-   with anything in the running model.
-2. It executes our closure, passing it a _mutable reference_ to `context` so we
-   can do any additional setup.
-
-3. Finally, it kicks off the simulation by executing `context.execute()`. Of
-   course, our model doesn't actually do anything or even contain any data, so
-   `context.execute()` checks that there is no work to do and immediately
-   returns.
-
-If there is an error at any stage, `run_with_args()` will return an error
-result. The Rust compiler will complain if we do not handle the returned result,
-either by checking for the error or explicitly opting out of the check, which
-encourages us to do the responsible thing: `match result` checks for the error.
+Finally, we kick off the simulation by calling `context.execute()`. Our model
+has a single plan, so `context.execute()` runs it, sees that there is no more
+work to do, and returns.
 
 We can build and run our model from the command line using Cargo:
 
@@ -143,19 +130,56 @@ We can build and run our model from the command line using Cargo:
 cargo run
 ```
 
+## Command Line Arguments
+
+Ixa has a standard set of command line arguments that affect what is output
+and where, how much is logged, configuration input, and so forth. They are
+listed in [Command Line Usage](../cli-usage.md). Our model will use several of
+them, so let's have it accept them. Change `main()` to create the `Context`
+from the arguments:
+
+```rust
+// main.rs
+use ixa::prelude::*;
+
+fn main() -> Result<(), IxaError> {
+    let mut context = Context::from_args(IxaArgs::parse())?;
+
+    context.add_plan(1.0, |context| {
+        println!("The current time is {}", context.get_current_time());
+    });
+
+    context.execute();
+    Ok(())
+}
+```
+
+`IxaArgs::parse()` reads the arguments from the command line, and
+`Context::from_args()` creates a `Context` with them applied. One of them is
+the random seed (`--random-seed`, 0 if not given), so the call to
+`init_random()` is gone.
+
+`Context::from_args()` returns an error if, for example, a configuration file
+named on the command line cannot be read. The `?` passes such an error on to the
+caller, which is why `main()` now returns a `Result`: if there is an error, the
+program prints it and exits, and otherwise `main()` ends with `Ok(())`.
+
+A model can add arguments to the standard ones as well: see
+[Command Line Arguments](../topics/command-line-arguments.md).
+
 ## Enabling Logging
 
-The model doesn't do anything yet—it doesn't even emit the log messages we
-included. We can turn those on to see what is happening inside our model during
-development with the following command line argument:
+The model doesn't do much yet, and it has no log messages. Ixa itself emits
+them as it runs, and we can turn those on to see what is happening inside our
+model during development with the following command line argument:
 
 ```bash
 cargo run -- --log-level trace
 ```
 
-This turns on messages emitted by Ixa itself, too. If you only want to see
-messages emitted by `disease_model`, you can specify the module in addition to
-the log level:
+Later we will add log messages to the model. If you only want to see messages
+emitted by `disease_model`, you can specify the module in addition to the log
+level:
 
 ```bash
 cargo run -- --log-level disease_model=trace
@@ -174,16 +198,5 @@ cargo run -- --log-level disease_model=trace
 >   `people` module we write in the next section.
 >
 > See the logging documentation for more details.
-
-<!-- markdownlint-disable-next-line MD028 -->
-
-> [!INFO] Command Line Arguments
->
-> The `run_with_args()` function takes care of handling any command line
-> arguments for us, which is why we don't just create a `Context` object and
-> call `context.execute()` ourselves. There are many arguments we can pass to
-> our model that affect what is output and where, debugging options,
-> configuration input, and so forth. See the command line documentation for more
-> details.
 
 In the next section we will add people to our model.

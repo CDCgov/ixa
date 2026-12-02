@@ -1,17 +1,16 @@
 use std::path::PathBuf;
 
-use ixa::runner::run_with_args;
+use ixa::prelude::*;
 use ixa_example_births_deaths::initialize;
 
-fn main() {
+fn main() -> Result<(), IxaError> {
     let output_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("examples")
         .join("births-deaths")
         .join("output");
 
-    run_with_args(|context, _, _| {
-        initialize(context, &output_path);
-        Ok(())
-    })
-    .unwrap();
+    let mut context = Context::from_args(IxaArgs::parse())?;
+    initialize(&mut context, &output_path);
+    context.execute();
+    Ok(())
 }

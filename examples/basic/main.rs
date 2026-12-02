@@ -1,11 +1,12 @@
-use ixa::run_with_args;
+use ixa::prelude::*;
 
 fn main() {
-    run_with_args(|context, _, _| {
-        context.add_plan(1.0, |context| {
-            println!("The current time is {}", context.get_current_time());
-        });
-        Ok(())
-    })
-    .unwrap();
+    let mut context = Context::new();
+    context.init_random(42);
+
+    context.add_plan(1.0, |context| {
+        println!("The current time is {}", context.get_current_time());
+    });
+
+    context.execute();
 }

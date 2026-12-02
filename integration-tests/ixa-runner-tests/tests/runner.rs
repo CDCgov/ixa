@@ -43,62 +43,83 @@ Run runner_test_custom_args --help -v to see more options
             .assert()
             .success()
             .stdout(format!(
-                "Loading global properties from: {:?}\nCurrent log levels enabled: ERROR\nRun ixa-runner-tests --help -v to see more options\n7\n",
+                "Current log levels enabled: ERROR\nRun ixa-runner-tests --help -v to see more options\nLoading global properties from: {:?}\n7\n",
                 temp_dir.path().join("config.json")
             ));
     }
 
     #[test]
-    fn test_merged_args_help_exits_zero() {
-        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_merged_args")
+    fn standalone_help_shows_description() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_generic")
             .arg("--help")
             .output()
             .unwrap();
         assert!(output.status.success());
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("Usage:"));
-        assert!(stdout.contains("--random-seed"));
+        assert!(stdout.contains("The standard command line arguments of an Ixa model"));
     }
 
     #[test]
-    fn test_merged_args_config_with_cli_override() {
+    fn trace_logging_is_active_during_context_setup() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_generic")
+            .args(["--log-level", "trace", "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("initializing random module"));
+    }
+
+    #[test]
+    fn model_parser_help_lists_ixa_and_model_options() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("model_args")
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("A model that adds an option"));
+        assert!(stdout.contains("Usage: model_args"));
+        assert!(stdout.contains("--random-seed"));
+        assert!(stdout.contains("The option the model adds"));
+    }
+
+    #[test]
+    fn model_parser_reads_ixa_and_model_options() {
+        assert_cmd::cargo::cargo_bin_cmd!("model_args")
+            .args(["--no-stats", "--random-seed", "42", "-a", "9"])
+            .assert()
+            .success()
+            .stdout(
+                "Current log levels enabled: ERROR
+Run model_args --help -v to see more options
+seed=42 a=9\n",
+            );
+    }
+
+    #[test]
+    fn model_parser_rejects_unknown_options() {
+        assert_cmd::cargo::cargo_bin_cmd!("model_args")
+            .arg("--no-such-option")
+            .assert()
+            .failure()
+            .code(2);
+    }
+
+    #[test]
+    fn config_args_section_is_an_error() {
         let temp_dir = tempdir().unwrap();
         let config_path = temp_dir.path().join("config.json");
-        fs::write(
-            &config_path,
-            r#"{
-  "args": {
-    "random_seed": 42,
-    "custom": { "a": 7 }
-  }
-}
-"#,
-        )
-        .unwrap();
+        fs::write(&config_path, r#"{ "args": { "random_seed": 42 } }"#).unwrap();
 
-        assert_cmd::cargo::cargo_bin_cmd!("runner_merged_args")
+        let output = assert_cmd::cargo::cargo_bin_cmd!("model_args")
             .arg("--config")
             .arg(&config_path)
-            .arg("--no-stats")
-            .assert()
-            .success()
-            .stdout(format!(
-                "Loading global properties from: {:?}\nCurrent log levels enabled: ERROR\nRun runner_merged_args --help -v to see more options\nseed=42 a=7\n",
-                config_path
-            ));
-
-        assert_cmd::cargo::cargo_bin_cmd!("runner_merged_args")
-            .arg("--config")
-            .arg(&config_path)
-            .arg("--no-stats")
-            .arg("-a")
-            .arg("9")
-            .assert()
-            .success()
-            .stdout(format!(
-                "Loading global properties from: {:?}\nCurrent log levels enabled: ERROR\nRun runner_merged_args --help -v to see more options\nseed=42 a=9\n",
-                config_path
-            ));
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("no longer read from the config file"));
     }
 
     #[test]
@@ -126,6 +147,18 @@ Run runner_test_custom_args --help -v to see more options
         assert!(verbose_stdout.contains("An INFO message"));
         assert!(!verbose_stdout.contains("Execution Summary"));
         assert!(!verbose_stdout.contains("Wall time:"));
+    }
+
+    #[test]
+    fn errors_are_logged_without_any_logging_argument() {
+        let output = assert_cmd::cargo::cargo_bin_cmd!("runner_generic")
+            .arg("--no-stats")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Current log levels enabled: ERROR\n"));
+        assert!(stdout.contains("An ERROR message"));
+        assert!(!stdout.contains("An INFO message"));
     }
 
     #[test]

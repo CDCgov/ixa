@@ -32,7 +32,26 @@ cargo run
 # The current time is 1
 ```
 
-To run with logging enabled globally:
+The model takes no command line arguments yet. To accept Ixa's standard ones,
+such as `--log-level` and `--random-seed` (which replaces the call to
+`init_random()`), create the `Context` from them:
+
+```rust
+use ixa::prelude::*;
+
+fn main() -> Result<(), IxaError> {
+    let mut context = Context::from_args(IxaArgs::parse())?;
+
+    context.add_plan(1.0, |context| {
+        println!("The current time is {}", context.get_current_time());
+    });
+
+    context.execute();
+    Ok(())
+}
+```
+
+Then, to run with logging enabled globally:
 
 ```bash
 cargo run -- --log-level=trace
@@ -43,3 +62,6 @@ To run with logging enabled for just `ixa_model`:
 ```bash
 cargo run -- --log-level ixa_model=trace
 ```
+
+See [Command Line Arguments](topics/command-line-arguments.md) for more,
+including how to add arguments to a model.

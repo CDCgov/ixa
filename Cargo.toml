@@ -83,9 +83,6 @@ profiling = ["dep:sysinfo", "dep:bytesize"]
 
 core_epi = ["dep:rand_distr"]
 
-# Only used to write `cli-usage.md` from clap-generated docs.
-write_cli_usage = ["clap-markdown"]
-
 [dependencies]
 approx.workspace = true
 clap.workspace = true
@@ -111,9 +108,6 @@ smallvec.workspace = true
 smallbox.workspace = true
 tempfile.workspace = true
 bincode-next.workspace = true
-
-# Building docs
-clap-markdown = { workspace = true, optional = true }
 ouroboros.workspace = true
 indexmap = "2.13.0"
 
@@ -132,6 +126,7 @@ web-sys = { workspace = true, features = ["console"] }
 anyhow.workspace = true
 assert_approx_eq.workspace = true
 assert_cmd.workspace = true
+clap-markdown.workspace = true
 criterion.workspace = true
 rand_distr.workspace = true
 toml.workspace = true
