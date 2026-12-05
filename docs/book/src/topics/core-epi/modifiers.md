@@ -538,9 +538,18 @@ context.set_itinerary_modifier_for(
 
 Active itinerary modifiers are applied automatically whenever `itinerary`,
 `sample_setting`, `sample_setting_by_rate` or `current_setting_multiplier` is
-read. Because `max_setting_multiplier` bounds across all of a person's settings
-regardless of itinerary, changing or activating itinerary modifiers needs no
-reforecast.
+read. Settings a person does not belong to are masked out before redirecting so
+global itineraries do not shift phantom weights into active settings. Because
+`max_setting_multiplier` bounds across all of a person's settings regardless of
+itinerary, changing or activating itinerary modifiers needs no reforecast.
+
+To also remove compliant people from active group membership (so they do not
+receive incoming contacts there or count toward group size `n`), pair itinerary
+modifiers with `deactivate_setting_member_for(person, setting, kind)` and
+`activate_setting_member_for(person, setting, kind)`, using
+`setting_groups_in_region` and `setting_group_members` to find the affected
+members. Keying deactivation by `ModifierKind` keeps overlapping interventions
+independent.
 
 - **Precedence**: within the same `(kind, property list)` table, the most
   specific active scope wins (`where_setting_in` innermost-first per setting,

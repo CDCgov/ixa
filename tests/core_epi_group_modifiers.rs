@@ -921,6 +921,9 @@ fn itinerary_modifiers_redirect_weights_by_property_region_and_setting_place() {
         let home = context.setting_group_for_key(Setting::Home, person);
         context.set_setting_group_region(home, counties[0]);
         context.add_setting_member(home, person);
+        let work = context.setting_group_for_key(Setting::Work, person);
+        context.set_setting_group_region(work, counties[0]);
+        context.add_setting_member(work, person);
     }
     let in_state_school = context.create_setting_group(Setting::School);
     context.set_setting_group_region(in_state_school, counties[1]);
@@ -1037,4 +1040,78 @@ fn itinerary_modifier_residents_and_setting_place_panic() {
         .redirect(Setting::School, Setting::Home, 1.0)
         .for_residents_of([state])
         .where_setting_in(Setting::School, [state]);
+}
+
+#[test]
+fn itinerary_modifiers_mask_out_non_member_settings_before_redirecting() {
+    let (mut context, [adult, student, _]) = three_people();
+    let (state, counties) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::School, 0.5);
+    context.set_setting_alpha(Setting::Work, 0.5);
+    context.set_itinerary_assignment(Itinerary::new([
+        (Setting::Home, 0.25),
+        (Setting::School, 0.25),
+        (Setting::Work, 0.50),
+    ]));
+
+    // Both live in county 0 and belong to Home and Work; only `student` has a School group.
+    for person in [adult, student] {
+        context.set_region(person, counties[0]);
+        let home = context.setting_group_for_key(Setting::Home, person);
+        context.add_setting_member(home, person);
+        let work = context.setting_group_for_key(Setting::Work, person);
+        context.add_setting_member(work, person);
+    }
+    let school = context.create_setting_group(Setting::School);
+    context.add_setting_member(school, student);
+
+    // Statewide School -> Home redirect must not shift phantom School weight for `adult`.
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Mandate,
+        ItineraryModifier::new()
+            .redirect(Setting::School, Setting::Home, 1.0)
+            .for_residents_of([state]),
+    );
+
+    let adult_it = context.itinerary::<Setting>(adult).unwrap();
+    // Adult only has Home (0.25) and Work (0.50), renormalized to 1/3 and 2/3.
+    assert!((adult_it.ratio(Setting::Home) - (1.0 / 3.0)).abs() < 1e-12);
+    assert_eq!(adult_it.ratio(Setting::School), 0.0);
+    assert!((adult_it.ratio(Setting::Work) - (2.0 / 3.0)).abs() < 1e-12);
+
+    let student_it = context.itinerary::<Setting>(student).unwrap();
+    assert!((student_it.ratio(Setting::Home) - 0.50).abs() < 1e-12);
+    assert_eq!(student_it.ratio(Setting::School), 0.0);
+    assert!((student_it.ratio(Setting::Work) - 0.50).abs() < 1e-12);
+}
+
+#[test]
+fn keyed_deactivation_handles_overlapping_interventions_independently() {
+    let (mut context, [person, coworker, _]) = three_people();
+    context.set_setting_alpha(Setting::Work, 1.0);
+    let work = context.create_setting_group(Setting::Work);
+    context.add_setting_member(work, person);
+    context.add_setting_member(work, coworker);
+
+    assert!(context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 2);
+
+    // Two overlapping interventions deactivate `person` in Work.
+    context.deactivate_setting_member_for(person, Setting::Work, Mandate);
+    context.deactivate_setting_member_for(person, Setting::Work, Mandate); // idempotent
+    context.deactivate_setting_member_for(person, Setting::Work, Advisory);
+    assert!(!context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 1);
+
+    // Clearing Advisory keeps `person` inactive because Mandate is still active.
+    context.activate_setting_member_for(person, Setting::Work, Advisory);
+    assert!(!context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 1);
+
+    // Clearing Mandate reactivates `person`.
+    context.activate_setting_member_for(person, Setting::Work, Mandate);
+    assert!(context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 2);
 }

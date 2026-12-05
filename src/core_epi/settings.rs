@@ -16,7 +16,7 @@ use std::marker::PhantomData;
 use smallvec::SmallVec;
 
 use crate::core_epi::itinerary_modifiers::{ItineraryModifier, ItineraryModifiers};
-use crate::core_epi::modifier_kinds::ModifierKind;
+use crate::core_epi::modifier_kinds::{ModifierKey, ModifierKind};
 use crate::core_epi::regions::{region_depth, RegionId, RegionsExt};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
@@ -438,6 +438,9 @@ pub struct SettingsStore<S: SettingKind> {
     /// Bit per kind index: kinds the person was explicitly deactivated in via
     /// [`SettingsExt::deactivate_setting_member`].
     inactive: EntityMap<S::Entity, u8>,
+    /// Keyed deactivations per person: `(modifier_key, kind_bitmask)` set via
+    /// [`SettingsExt::deactivate_setting_member_for`].
+    inactive_by: EntityMap<S::Entity, SmallVec<[(ModifierKey, u8); 2]>>,
     /// Setting groups indexed by `(setting_index, region)`, including every
     /// ancestor region of each group's assigned region.
     groups_by_region: HashMap<(usize, RegionId), Vec<SettingGroupId<S>>>,
@@ -463,6 +466,7 @@ impl<S: SettingKind> SettingsStore<S> {
             assignment: None,
             itineraries: EntityMap::new(),
             inactive: EntityMap::new(),
+            inactive_by: EntityMap::new(),
             groups_by_region: HashMap::default(),
             itinerary_modifiers: ItineraryModifiers::default(),
         }
@@ -601,16 +605,47 @@ impl<S: SettingKind> SettingsStore<S> {
             .copied()
             .or_else(|| Some(self.assignment.as_ref()?.resolve(context, person)))?;
         if self.itinerary_modifiers.is_empty() {
-            Some(base)
-        } else {
-            Some(self.itinerary_modifiers.apply(context, person, base))
+            return Some(base);
         }
+        // Mask out settings `person` has no group in before redirecting, so
+        // phantom weights from a global itinerary are not moved into active
+        // settings. If `person` belongs to no groups at all, keep `base`.
+        let mut masked = [0.0; MAX_SETTINGS];
+        let mut sum = 0.0;
+        for (setting, ratio) in base.entries() {
+            if self.remembered_group_of(person, setting).is_some() {
+                masked[setting.index()] = ratio;
+                sum += ratio;
+            }
+        }
+        let effective_base = if sum > 0.0 {
+            if (sum - 1.0).abs() > f64::EPSILON {
+                for ratio in &mut masked {
+                    *ratio /= sum;
+                }
+            }
+            Itinerary::from_ratios(masked)
+        } else {
+            base
+        };
+        Some(
+            self.itinerary_modifiers
+                .apply(context, person, effective_base),
+        )
     }
 
     fn is_inactive(&self, person: EntityId<S::Entity>, setting: S) -> bool {
-        self.inactive
+        let bit = 1_u8 << setting.index();
+        if self
+            .inactive
             .get(person)
-            .is_some_and(|&bits| bits & (1 << setting.index()) != 0)
+            .is_some_and(|&bits| bits & bit != 0)
+        {
+            return true;
+        }
+        self.inactive_by
+            .get(person)
+            .is_some_and(|entries| entries.iter().any(|&(_, bits)| bits & bit != 0))
     }
 
     fn set_inactive(&mut self, person: EntityId<S::Entity>, setting: S, inactive: bool) {
@@ -622,6 +657,48 @@ impl<S: SettingKind> SettingsStore<S> {
             *bits &= !bit;
             if *bits == 0 {
                 let _ = self.inactive.remove(person);
+            }
+        }
+    }
+
+    fn set_inactive_for(
+        &mut self,
+        person: EntityId<S::Entity>,
+        setting: S,
+        key: ModifierKey,
+        inactive: bool,
+    ) {
+        let bit = 1_u8 << setting.index();
+        if inactive {
+            let entries = self.inactive_by.get_or_insert_with(person, SmallVec::new);
+            if let Some((_, bits)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                *bits |= bit;
+            } else {
+                entries.push((key, bit));
+            }
+        } else if let Some(entries) = self.inactive_by.get_mut(person) {
+            if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+                entries[pos].1 &= !bit;
+                if entries[pos].1 == 0 {
+                    entries.swap_remove(pos);
+                }
+            }
+            if entries.is_empty() {
+                let _ = self.inactive_by.remove(person);
+            }
+        }
+    }
+
+    fn clear_all_inactive_for_setting(&mut self, person: EntityId<S::Entity>, setting: S) {
+        self.set_inactive(person, setting, false);
+        let bit = 1_u8 << setting.index();
+        if let Some(entries) = self.inactive_by.get_mut(person) {
+            entries.retain_mut(|(_, bits)| {
+                *bits &= !bit;
+                *bits != 0
+            });
+            if entries.is_empty() {
+                let _ = self.inactive_by.remove(person);
             }
         }
     }
@@ -976,7 +1053,7 @@ pub trait SettingsExt:
         let setting = S::from_index(store.groups[group.index as usize].kind);
         let member = store.member(person, setting);
         if store.is_population_group(setting, group.index) {
-            store.set_inactive(person, setting, false);
+            store.clear_all_inactive_for_setting(person, setting);
             if member.group != NO_GROUP {
                 store.deactivate(person, setting);
                 store.groups[member.group as usize].assigned -= 1;
@@ -1030,12 +1107,61 @@ pub trait SettingsExt:
 
     /// Mark `person` active again in their group of `setting`. No-op if they
     /// are already active or have no group of that kind. While an itinerary
-    /// override gives them no share of `setting`, activation takes effect when
-    /// the override is cleared or replaced.
+    /// override gives them no share of `setting` or another modifier key still
+    /// holds them inactive, activation takes effect once all clear.
     fn activate_setting_member<S: SettingKind>(&mut self, person: EntityId<S::Entity>, setting: S) {
         let store = S::store_mut(self);
         store.set_inactive(person, setting, false);
         store.sync_active(person, setting);
+    }
+
+    /// Mark `person` inactive in their group of `setting` under `modifier`, so
+    /// overlapping interventions keyed by different [`ModifierKind`]s do not
+    /// prematurely reactivate each other. Idempotent per `modifier`.
+    ///
+    /// # Panics
+    ///
+    /// If that is a population group, where members cannot be deactivated.
+    fn deactivate_setting_member_for<S: SettingKind, K: ModifierKind>(
+        &mut self,
+        person: EntityId<S::Entity>,
+        setting: S,
+        modifier: K,
+    ) {
+        let store = S::store_mut(self);
+        let member = store.member(person, setting);
+        assert!(
+            member.group != NO_GROUP || store.kinds[setting.index()].population_group.is_none(),
+            "cannot deactivate {person:?} in the population group of setting {setting:?}"
+        );
+        if member.group == NO_GROUP {
+            return;
+        }
+        store.set_inactive_for(person, setting, modifier.key(), true);
+        store.sync_active(person, setting);
+    }
+
+    /// Clear `modifier`'s deactivation of `person` in `setting`, reactivating
+    /// them once no other deactivation or zero-ratio itinerary override holds
+    /// them inactive.
+    fn activate_setting_member_for<S: SettingKind, K: ModifierKind>(
+        &mut self,
+        person: EntityId<S::Entity>,
+        setting: S,
+        modifier: K,
+    ) {
+        let store = S::store_mut(self);
+        store.set_inactive_for(person, setting, modifier.key(), false);
+        store.sync_active(person, setting);
+    }
+
+    /// Whether `person` is currently an active member of a group of `setting`.
+    fn is_setting_member_active<S: SettingKind>(
+        &self,
+        person: EntityId<S::Entity>,
+        setting: S,
+    ) -> bool {
+        S::store(self).group_of(person, setting).is_some()
     }
 
     /// The people in `group` now; for a population group, everyone without
