@@ -15,6 +15,7 @@ use std::marker::PhantomData;
 
 use smallvec::SmallVec;
 
+use crate::core_epi::regions::RegionId;
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
 use crate::entity::{Entity, EntityId};
@@ -366,6 +367,8 @@ struct Group {
     /// Computed on the first read after a membership change, so that bulk
     /// loading pays no `powf` per member.
     cached_multipliers: Cell<Option<Multipliers>>,
+    /// Where the group is located, if the model said.
+    region: Option<RegionId>,
 }
 
 impl Group {
@@ -771,8 +774,23 @@ pub trait SettingsExt:
             assigned: 0,
             max_size: 0,
             cached_multipliers: Cell::new(None),
+            region: None,
         });
         SettingGroupId::new(u32::try_from(store.groups.len() - 1).expect("too many setting groups"))
+    }
+
+    /// Set the region `group` is located in, at any level.
+    fn set_setting_group_region<S: SettingKind>(
+        &mut self,
+        group: SettingGroupId<S>,
+        region: RegionId,
+    ) {
+        S::store_mut(self).groups[group.index as usize].region = Some(region);
+    }
+
+    /// The region `group` was given, if any.
+    fn setting_group_region<S: SettingKind>(&self, group: SettingGroupId<S>) -> Option<RegionId> {
+        S::store(self).groups[group.index as usize].region
     }
 
     /// The group of `setting` with external `key`, created on first use. Use
