@@ -188,3 +188,7 @@ fixed form and override `max_contact_multiplier` to return
 
 `examples/core-epi-settings` loads a line list, uses the second form, and counts
 infections by setting.
+
+To redirect shares of an itinerary dynamically by property, region or time
+window (such as school closures or mobility reductions), see
+[itinerary modifiers](modifiers.md#itinerary-modifiers).
