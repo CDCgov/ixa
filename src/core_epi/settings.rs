@@ -50,6 +50,18 @@ pub trait SettingKind: Copy + Eq + Debug + 'static {
     fn store_mut<C: ContextBase>(context: &mut C) -> &mut SettingsStore<Self>;
 }
 
+/// The region of the group of `setting` that `person` is in now, if it has
+/// one.
+pub(super) fn region_of_setting<S: SettingKind>(
+    context: &Context,
+    person: EntityId<S::Entity>,
+    setting: S,
+) -> Option<RegionId> {
+    let store = S::store(context);
+    let group = store.group_of(person, setting)?;
+    store.groups[group as usize].region
+}
+
 /// Defines the type of an entity's setting kinds and the storage behind it.
 /// Kinds listed in braces are constants of the type (`Setting::Household`),
 /// named after the identifier or the string given, and need
@@ -779,7 +791,9 @@ pub trait SettingsExt:
         SettingGroupId::new(u32::try_from(store.groups.len() - 1).expect("too many setting groups"))
     }
 
-    /// Set the region `group` is located in, at any level.
+    /// Set the region `group` is located in, at any level. Modifiers set
+    /// with [`in_regions`](crate::core_epi::TransmissionModifier::in_regions)
+    /// then cover attempts in it.
     fn set_setting_group_region<S: SettingKind>(
         &mut self,
         group: SettingGroupId<S>,

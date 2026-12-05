@@ -83,6 +83,87 @@ impl ModifierKind for ModifierId {
     }
 }
 
+/// Active modifiers on a person for one read, passed to
+/// [`InfectionManager::combine_infectiousness_modifiers`](crate::core_epi::InfectionManager::combine_infectiousness_modifiers)
+/// and
+/// [`InfectionManager::combine_susceptibility_modifiers`](crate::core_epi::InfectionManager::combine_susceptibility_modifiers).
+#[derive(Debug)]
+pub struct ActiveModifiers<'a> {
+    entries: &'a [(ModifierKey, f64)],
+}
+
+impl<'a> ActiveModifiers<'a> {
+    pub(super) fn new(entries: &'a [(ModifierKey, f64)]) -> Self {
+        Self { entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether any active entry has kind `kind`.
+    pub fn contains<K: ModifierKind>(&self, kind: K) -> bool {
+        let key = kind.key();
+        self.entries.iter().any(|&(entry_key, _)| entry_key == key)
+    }
+
+    /// Factor of `kind`, if active. If several entries share `kind` (for
+    /// example a person's own modifier and a group modifier), returns their
+    /// product.
+    pub fn get<K: ModifierKind>(&self, kind: K) -> Option<f64> {
+        let key = kind.key();
+        let mut found = false;
+        let mut product = 1.0;
+        for &(entry_key, factor) in self.entries {
+            if entry_key == key {
+                found = true;
+                product *= factor;
+            }
+        }
+        found.then_some(product)
+    }
+
+    /// Every active factor.
+    pub fn values(&self) -> impl Iterator<Item = f64> + '_ {
+        self.entries.iter().map(|&(_, factor)| factor)
+    }
+
+    /// Product of every active factor (`1.0` if empty).
+    pub fn product(&self) -> f64 {
+        self.values().product()
+    }
+
+    /// Product of every active factor except those of `kind` (`1.0` if none).
+    pub fn product_without<K: ModifierKind>(&self, kind: K) -> f64 {
+        let key = kind.key();
+        self.entries
+            .iter()
+            .filter(|&&(entry_key, _)| entry_key != key)
+            .map(|&(_, factor)| factor)
+            .product()
+    }
+
+    /// Smallest active factor (`1.0` if empty).
+    pub fn min(&self) -> f64 {
+        self.values().reduce(f64::min).unwrap_or(1.0)
+    }
+
+    /// Largest active factor (`1.0` if empty).
+    pub fn max(&self) -> f64 {
+        self.values().reduce(f64::max).unwrap_or(1.0)
+    }
+
+    /// Additive reduction: `(1.0 - sum(1.0 - factor)).max(0.0)`.
+    pub fn additive_reduction(&self) -> f64 {
+        let reduction: f64 = self.values().map(|factor| 1.0 - factor).sum();
+        (1.0 - reduction).max(0.0)
+    }
+}
+
 // The names of the kinds added at run time, by `ModifierId`.
 define_data_plugin!(ModifierKindsPlugin, Vec<String>, Vec::new());
 

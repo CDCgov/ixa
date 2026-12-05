@@ -32,10 +32,11 @@
 //! ```
 
 pub use super::{
-    AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InfectionManager,
+    ActiveModifiers, AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InfectionManager,
     InfectiousnessAssignedEvent, InvertibleRate, Itinerary, ItineraryAssignment, ModifierId,
-    ModifierKind, ModifiersExt, PastInfection, RateAssignment, RegionId, RegionLevel, RegionsExt,
-    SettingGroupId, SettingKind, SettingsExt, StepFn, TransformedInvertibleRateFn,
-    TransmissionManager, MAX_REGION_LEVELS, MAX_SETTINGS,
+    ModifierKind, ModifierValue, ModifiersExt, PastInfection, RateAssignment, RegionId,
+    RegionLevel, RegionsExt, SettingGroupId, SettingKind, SettingsExt, StepFn,
+    TransformedInvertibleRateFn, TransmissionManager, TransmissionModifier, MAX_REGION_LEVELS,
+    MAX_SETTINGS,
 };
 pub use crate::{define_modifier, define_regions, define_settings};
