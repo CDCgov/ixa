@@ -28,6 +28,7 @@
     - [Infections](topics/core-epi/infections.md)
     - [Modifiers](topics/core-epi/modifiers.md)
     - [Settings](topics/core-epi/settings.md)
+    - [Regions](topics/core-epi/regions.md)
 - [Examples](examples.md)
 - [Migrating to Ixa 2.0](migration_guide.md)
 - [Appendix: Rust](appendix_rust/appendix-rust.md)

@@ -2,12 +2,12 @@
 
 The `core_epi` module provides reusable building blocks for epidemiological
 models: infectiousness rate functions, a continuous-time transmission loop,
-modifiers, and contact settings.
+modifiers, contact settings, and regions.
 
 The module is gated behind the `core_epi` Cargo feature, which is enabled by
 default. `use ixa::core_epi::prelude::*;` brings in everything this section
-uses: the traits, the types and the `define_modifier!` and `define_settings!`
-macros.
+uses: the traits, the types and the `define_modifier!`, `define_settings!` and
+`define_regions!` macros.
 
 ## Basic usage
 
@@ -116,3 +116,5 @@ The same syntax resolves name collisions with methods on your own traits.
 | `examples/core-epi-antiviral` | Scheduled infectiousness modifier                        |
 | `examples/core-epi-settings`  | Settings loaded from a line list, infections by setting  |
 | `examples/core-epi-variants`  | Two variants as infection details, with a vaccine        |
+| `examples/core-epi-geography` | Regions, with interventions by county, state and setting |
+| `examples/core-epi-network-geography` | A contact network with interventions by layer and county |
