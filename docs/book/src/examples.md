@@ -126,6 +126,26 @@ wave and causes reinfections.
 cargo run --example core-epi-variants
 ```
 
+### `core-epi-geography`
+
+Extends `core-epi-settings` by placing households, schools, and workplaces in
+counties of a state using `core_epi`'s regions module, and applies county,
+school-location, and statewide interventions with group modifiers.
+
+```sh
+cargo run --example core-epi-geography --features core_epi
+```
+
+### `core-epi-network-geography`
+
+Models the `core-epi-settings` line list as a multi-layer contact network
+(`Household`, `School`, `Workplace`) with a county on each edge, applying mask
+interventions scoped by workplace region and by resident county.
+
+```sh
+cargo run --example core-epi-network-geography --features core_epi
+```
+
 ## External examples
 
 * [ixa-epi-covid](https://github.com/CDCgov/ixa-epi-isolation)
