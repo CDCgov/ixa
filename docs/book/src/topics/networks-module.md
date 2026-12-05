@@ -118,6 +118,81 @@ generate_population(inputs, constraints, random_seed)
     -> network + diagnostics + provenance
 ```
 
+### Reproducibility as a flagship feature
+
+Reproducibility should be a primary design goal of the network module, not
+only a property of a particular random seed. A simulation should be possible
+to inspect, repeat, compare, and audit after the original input data or
+generator is no longer available in its original form.
+
+Network generation, population construction, transmission, interventions, and
+reporting should use separate, named random-number streams. A change to
+transmission randomness should not silently change the generated population or
+network. Where a process is intentionally coupled to another process, that
+coupling should be explicit and recorded.
+
+The module should support:
+
+- deterministic network and population snapshots;
+- replay of network state changes independently of transmission randomness when
+  the generation process permits it;
+- stable agent identifiers that remain comparable across scenarios;
+- versioned serialization formats and schema migrations;
+- hashes or fingerprints for input data, generator configuration, network
+  state, and model configuration;
+- a manifest recording code and dependency versions, platform details, random
+  seeds or stream identifiers, input sources, transformations, and assumptions;
+- event logs for edge formation, dissolution, activation, deactivation, and
+  intervention-driven changes;
+- deterministic iteration and serialization where ordering can affect random
+  draws or downstream results;
+- common-random-number support for paired counterfactuals, so scenarios can
+  share the same random variation while changing only the specified network or
+  intervention;
+- validation that a replayed network matches the original at selected
+  checkpoints, with useful diagnostics when it diverges.
+
+For a counterfactual experiment, the manifest should make the distinction
+between fixed and changed inputs explicit:
+
+```text
+fixed:
+  population identifiers, attributes, household network, disease seed
+changed:
+  workplace assignments, workplace edges, contact intensity
+shared random streams:
+  population, household network, transmission
+changed random streams:
+  workplace rewiring
+```
+
+Reproducibility has meaningful boundaries. A replay may not be independent of
+transmission randomness when behavior or network generation responds to
+observed prevalence. In that case, the dependency should be represented in the
+event log and manifest rather than hidden. Parallel execution should also
+define whether results are invariant to worker count and scheduling; if they
+are not, the source of nondeterminism should be documented.
+
+The test suite should include golden snapshots, replay tests, round-trip
+serialization tests, same-seed equivalence tests, and paired-scenario tests
+that verify that only the declared counterfactual components changed. These
+capabilities should be available through a concise public API rather than
+requiring custom audit code for every model.
+
+### Scientific evidence and assumptions
+
+The same auditability should apply to scientific assumptions, not only to
+randomness and network state. Ixa makes every important assumption explicit,
+traceable, testable, uncertainty-aware, and difficult to confuse with
+established evidence.
+
+Parameters and mechanisms should record whether they are directly observed,
+estimated from published evidence, calibrated, inferred, supplied by subject-
+matter experts, extrapolated beyond the evidence population, or temporary
+placeholders. The model should preserve citations, applicability, uncertainty,
+and justification for those choices, and should distinguish fitted agreement
+with observed data from independent validation.
+
 ### Advanced network calibration
 
 Calibration methods tune a generator so that a generated network resembles
@@ -506,6 +581,53 @@ result:   compare transmission under different workplace structures
 The system should be data-agnostic: census, mobility, contact, and subject-matter
 expert estimates should use the same input interfaces. Record data sources,
 transformations, assumptions, and random seeds for each generated population.
+
+Counterfactual networks should be a first-class workflow rather than an
+ad-hoc copy-and-edit operation. A baseline population and its fixed properties
+should be immutable for the duration of a scenario set. Each scenario should
+be derived from that baseline through a declared transformation, such as
+rewiring a layer, changing group assignments, applying an intervention, or
+switching between network and settings-based mixing.
+
+The scenario API should make it possible to:
+
+- branch several network scenarios from one population without accidentally
+  mutating the baseline or another scenario;
+- reuse immutable layers, such as households, while replacing only the layer
+  under study;
+- preserve stable agent, location, group, and edge identifiers where the
+  corresponding entities are intended to remain comparable;
+- apply the same disease initialization, demographic events, intervention
+  schedule, and named random streams across paired scenarios when requested;
+- declare whether a change is structural, temporal, behavioral, intensity-based,
+  or transmission-specific;
+- calculate and serialize a machine-readable diff of added, removed, restored,
+  rewired, activated, deactivated, and reweighted contacts;
+- reject changes that modify a declared fixed component unless the user
+  explicitly opts into a population counterfactual;
+- compare outcomes at the individual, group, location, layer, and population
+  levels, including uncertainty across repeated runs.
+
+For example, a scenario specification could be represented conceptually as:
+
+```text
+baseline: observed_population_v3
+fixed: people, age, vaccination, households, locations
+transformations:
+  - replace_layer: workplace
+    method: age_assortative
+  - scale_contact_intensity: workplace = 0.75
+shared_randomness: population, households, disease_initialization, transmission
+scenario_randomness: workplace_generation
+outputs: infections_by_age, infections_by_workplace, edge_diff, costs
+```
+
+Scenario construction should validate that the generated network still meets
+its declared constraints and should report unintended changes in population
+composition, degree distributions, group sizes, geographic allocation, or
+other quantities that were meant to remain fixed. This guards against a common
+failure mode in which a supposedly network-only intervention silently creates a
+different synthetic population.
 
 ### Interchangeable data sources
 
