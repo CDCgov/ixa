@@ -115,16 +115,16 @@ This is always safe to call and is a no-op for uninfected people. Call it when:
   forecast increases;
 - you use [settings](settings.md) without `max_setting_multiplier` and a
   person's itinerary or group membership changes: reforecast that person and,
-  when they join or become active in a group, its current members
-  (`setting_group_members`), whose multipliers rise too;
+  when they join or become active in a group, its active members
+  (`setting_group_active_members`), whose multipliers rise too;
 - you use `max_setting_multiplier` and groups gain new members:
   - a person joins a group: reforecast that person;
-  - a group exceeds its previous maximum size: reforecast its current members
-    (`setting_group_members`);
+  - a group exceeds its previous maximum size: reforecast its active members
+    (`setting_group_active_members`);
   - a person becomes active again in a group via `activate_setting_member` or
     `clear_itinerary_override`: reforecast that person, since the group may have
     exceeded its previous maximum size while they were inactive (and
-    `setting_group_members` excludes inactive members).
+    `setting_group_active_members` excludes inactive members).
 
   A population group requires reforecasting whenever it grows with `alpha > 0`,
   or grows from 1 to 2 members with any `alpha`. If groups only deactivate and

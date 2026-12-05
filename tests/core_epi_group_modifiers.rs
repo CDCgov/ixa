@@ -1098,20 +1098,31 @@ fn keyed_deactivation_handles_overlapping_interventions_independently() {
     assert!(context.is_setting_member_active(person, Setting::Work));
     assert_eq!(context.setting_group_size(coworker, Setting::Work), 2);
 
-    // Two overlapping interventions deactivate `person` in Work.
+    // Two overlapping interventions deactivate `person` in Work:
+    // first Mandate deactivates `person`, then Advisory iterates all members
+    // (including already-inactive `person`) so `person` is held by both.
     context.deactivate_setting_member_for(person, Setting::Work, Mandate);
     context.deactivate_setting_member_for(person, Setting::Work, Mandate); // idempotent
-    context.deactivate_setting_member_for(person, Setting::Work, Advisory);
+    assert_eq!(context.setting_group_active_members(work), vec![coworker]);
+    assert_eq!(context.setting_group_members(work).len(), 2);
+    for member in context.setting_group_members(work) {
+        if member == person {
+            context.deactivate_setting_member_for(member, Setting::Work, Advisory);
+        }
+    }
     assert!(!context.is_setting_member_active(person, Setting::Work));
     assert_eq!(context.setting_group_size(coworker, Setting::Work), 1);
 
-    // Clearing Advisory keeps `person` inactive because Mandate is still active.
-    context.activate_setting_member_for(person, Setting::Work, Advisory);
-    assert!(!context.is_setting_member_active(person, Setting::Work));
-    assert_eq!(context.setting_group_size(coworker, Setting::Work), 1);
-
-    // Clearing Mandate reactivates `person`.
+    // Clearing Mandate keeps `person` inactive because Advisory is still active.
     context.activate_setting_member_for(person, Setting::Work, Mandate);
+    assert!(!context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 1);
+
+    // Clearing Advisory via `setting_group_members` finds and reactivates `person`.
+    for member in context.setting_group_members(work) {
+        context.activate_setting_member_for(member, Setting::Work, Advisory);
+    }
     assert!(context.is_setting_member_active(person, Setting::Work));
     assert_eq!(context.setting_group_size(coworker, Setting::Work), 2);
+    assert_eq!(context.setting_group_active_members(work).len(), 2);
 }

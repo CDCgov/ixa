@@ -347,7 +347,8 @@ fn assert_valid_alpha(name: &str, alpha: f64) {
 }
 
 /// Position of a member who has left their group but remembers it.
-const NOT_ACTIVE: u32 = u32::MAX;
+/// Position of a person not in any list group of that kind.
+const NO_POSITION: u32 = u32::MAX;
 /// Group of a person who never had one of that kind.
 const NO_GROUP: u32 = u32::MAX;
 
@@ -360,7 +361,7 @@ struct Member {
 impl Member {
     const NONE: Self = Self {
         group: NO_GROUP,
-        position: NOT_ACTIVE,
+        position: NO_POSITION,
     };
 }
 
@@ -387,11 +388,12 @@ struct Kind {
 
 struct Group {
     kind: usize,
-    /// Active member indices, inline for the small groups most households are.
+    /// Assigned member indices, partitioned with active members in
+    /// `members[..active]` and inactive members in `members[active..]`.
     members: SmallVec<[u32; 4]>,
-    /// Total people assigned to this group (active or inactive).
-    assigned: usize,
-    /// Largest `assigned` count the group has ever had.
+    /// Number of currently active members (`0 <= active <= members.len()`).
+    active: usize,
+    /// Largest assigned member count (`members.len()`) the group has ever had.
     max_size: usize,
     /// Computed on the first read after a membership change, so that bulk
     /// loading pays no `powf` per member.
@@ -405,10 +407,8 @@ impl Group {
         self.cached_multipliers.set(None);
     }
 
-    fn record_assigned(&mut self) {
-        self.assigned += 1;
-        self.max_size = self.max_size.max(self.assigned);
-        self.cached_multipliers.set(None);
+    fn active_members(&self) -> &[u32] {
+        &self.members[..self.active]
     }
 
     fn multipliers(&self, alpha: f64) -> Multipliers {
@@ -416,7 +416,7 @@ impl Group {
             return cached;
         }
         let multipliers = Multipliers {
-            current: density_multiplier(alpha, self.members.len()),
+            current: density_multiplier(alpha, self.active),
             largest: density_multiplier(alpha, self.max_size),
         };
         self.cached_multipliers.set(Some(multipliers));
@@ -558,7 +558,8 @@ impl<S: SettingKind> SettingsStore<S> {
         if member.group == NO_GROUP {
             self.kinds[setting.index()].population_group
         } else {
-            (member.position != NOT_ACTIVE).then_some(member.group)
+            ((member.position as usize) < self.groups[member.group as usize].active)
+                .then_some(member.group)
         }
     }
 
@@ -713,42 +714,73 @@ impl<S: SettingKind> SettingsStore<S> {
                 .is_none_or(|itinerary| itinerary.ratio(setting) > 0.0)
     }
 
-    /// Take `person` out of their current list group's active `members` list,
-    /// keeping their assigned group remembered.
+    /// Move `person` from the active prefix into the inactive tail of their
+    /// list group, keeping their assigned group remembered.
     fn deactivate(&mut self, person: EntityId<S::Entity>, setting: S) {
         let member = self.member(person, setting);
-        if member.group == NO_GROUP || member.position == NOT_ACTIVE {
+        if member.group == NO_GROUP {
             return;
         }
-        self.member_mut(person, setting).position = NOT_ACTIVE;
+        let pos = member.position as usize;
         let group = &mut self.groups[member.group as usize];
-        group.members.swap_remove(member.position as usize);
-        let moved = group.members.get(member.position as usize).copied();
-        group.invalidate_cache();
-        if let Some(moved) = moved {
-            self.member_mut(EntityId::new(moved as usize), setting)
-                .position = member.position;
+        if pos >= group.active {
+            return;
         }
+        let last_active = group.active - 1;
+        group.members.swap(pos, last_active);
+        group.active = last_active;
+        let swapped = group.members[pos];
+        group.invalidate_cache();
+        if pos != last_active {
+            self.member_mut(EntityId::new(swapped as usize), setting)
+                .position = pos as u32;
+        }
+        self.member_mut(person, setting).position = last_active as u32;
     }
 
-    /// Reconcile whether `person` is in their list group's active `members`
-    /// list with their assigned group, explicit deactivation, and itinerary override.
+    /// Remove `person` completely from their current list group.
+    fn remove_from_group(&mut self, person: EntityId<S::Entity>, setting: S) {
+        self.deactivate(person, setting);
+        let member = self.member(person, setting);
+        if member.group == NO_GROUP {
+            return;
+        }
+        let pos = member.position as usize;
+        let group = &mut self.groups[member.group as usize];
+        group.members.swap_remove(pos);
+        let moved = group.members.get(pos).copied();
+        if let Some(moved) = moved {
+            self.member_mut(EntityId::new(moved as usize), setting)
+                .position = pos as u32;
+        }
+        *self.member_mut(person, setting) = Member::NONE;
+    }
+
+    /// Reconcile whether `person` is in their list group's active prefix
+    /// with their assigned group, explicit deactivation, and itinerary override.
     fn sync_active(&mut self, person: EntityId<S::Entity>, setting: S) {
         let member = self.member(person, setting);
-        let is_active = member.group != NO_GROUP && member.position != NOT_ACTIVE;
+        if member.group == NO_GROUP {
+            return;
+        }
+        let pos = member.position as usize;
+        let is_active = pos < self.groups[member.group as usize].active;
         let should_be_active = self.should_be_active(person, setting);
         if is_active == should_be_active {
             return;
         }
         if should_be_active {
-            let group_index = member.group;
-            let target = &mut self.groups[group_index as usize];
-            let position = u32::try_from(target.members.len()).expect("setting group too large");
-            target
-                .members
-                .push(u32::try_from(person.0).expect("too many people"));
-            target.invalidate_cache();
-            self.member_mut(person, setting).position = position;
+            let group = &mut self.groups[member.group as usize];
+            let first_inactive = group.active;
+            group.members.swap(pos, first_inactive);
+            group.active += 1;
+            let swapped = group.members[pos];
+            group.invalidate_cache();
+            if pos != first_inactive {
+                self.member_mut(EntityId::new(swapped as usize), setting)
+                    .position = pos as u32;
+            }
+            self.member_mut(person, setting).position = first_inactive as u32;
         } else {
             self.deactivate(person, setting);
         }
@@ -778,8 +810,12 @@ impl<S: SettingKind> SettingsStore<S> {
                 }
             }
         } else {
-            sample_single_excluding(rng, &self.groups[group as usize].members, person.0 as u32)
-                .map(|&i| EntityId::new(i as usize))
+            sample_single_excluding(
+                rng,
+                self.groups[group as usize].active_members(),
+                person.0 as u32,
+            )
+            .map(|&i| EntityId::new(i as usize))
         }
     }
 }
@@ -891,7 +927,7 @@ pub trait SettingsExt:
         store.groups.push(Group {
             kind: setting.index(),
             members: SmallVec::new(),
-            assigned: 0,
+            active: 0,
             max_size: 0,
             cached_multipliers: Cell::new(None),
             region: None,
@@ -1055,24 +1091,27 @@ pub trait SettingsExt:
         if store.is_population_group(setting, group.index) {
             store.clear_all_inactive_for_setting(person, setting);
             if member.group != NO_GROUP {
-                store.deactivate(person, setting);
-                store.groups[member.group as usize].assigned -= 1;
-                *store.member_mut(person, setting) = Member::NONE;
+                store.remove_from_group(person, setting);
                 store.kinds[setting.index()].in_list_groups -= 1;
             }
             return;
         }
         if member.group != group.index {
             if member.group != NO_GROUP {
-                store.deactivate(person, setting);
-                store.groups[member.group as usize].assigned -= 1;
+                store.remove_from_group(person, setting);
             } else {
                 store.kinds[setting.index()].in_list_groups += 1;
             }
-            store.groups[group.index as usize].record_assigned();
+            let target = &mut store.groups[group.index as usize];
+            let position = u32::try_from(target.members.len()).expect("setting group too large");
+            target
+                .members
+                .push(u32::try_from(person.0).expect("too many people"));
+            target.max_size = target.max_size.max(target.members.len());
+            target.invalidate_cache();
             *store.member_mut(person, setting) = Member {
                 group: group.index,
-                position: NOT_ACTIVE,
+                position,
             };
         }
         store.sync_active(person, setting);
@@ -1164,8 +1203,8 @@ pub trait SettingsExt:
         S::store(self).group_of(person, setting).is_some()
     }
 
-    /// The people in `group` now; for a population group, everyone without
-    /// a list group of that kind.
+    /// All people assigned to `group` (both active and inactive); for a
+    /// population group, everyone without a list group of that kind.
     fn setting_group_members<S: SettingKind>(
         &self,
         group: SettingGroupId<S>,
@@ -1180,6 +1219,28 @@ pub trait SettingsExt:
         } else {
             record
                 .members
+                .iter()
+                .map(|&index| EntityId::new(index as usize))
+                .collect()
+        }
+    }
+
+    /// The currently active people in `group`; for a population group,
+    /// everyone without a list group of that kind.
+    fn setting_group_active_members<S: SettingKind>(
+        &self,
+        group: SettingGroupId<S>,
+    ) -> Vec<EntityId<S::Entity>> {
+        let store = S::store(self);
+        let record = &store.groups[group.index as usize];
+        let setting = S::from_index(record.kind);
+        if store.is_population_group(setting, group.index) {
+            self.get_entity_iterator::<S::Entity>()
+                .filter(|&person| store.member(person, setting).group == NO_GROUP)
+                .collect()
+        } else {
+            record
+                .active_members()
                 .iter()
                 .map(|&index| EntityId::new(index as usize))
                 .collect()
@@ -1206,7 +1267,7 @@ pub trait SettingsExt:
         if store.is_population_group(setting, group) {
             store.population_group_size(setting, self.get_entity_count::<S::Entity>())
         } else {
-            store.groups[group as usize].members.len()
+            store.groups[group as usize].active
         }
     }
 
@@ -1584,8 +1645,12 @@ mod tests {
         assert_eq!(context.setting_group(people[0], WORK), None);
         assert_eq!(context.setting_multiplier(people[2], WORK), 1.0);
         assert_eq!(
-            context.setting_group_members(second_workplace),
+            context.setting_group_active_members(second_workplace),
             vec![people[2], people[3]]
+        );
+        assert_eq!(
+            context.setting_group_members(second_workplace),
+            vec![people[2], people[3], people[0]]
         );
 
         // Activating puts them in the group they were moved to.
@@ -1935,13 +2000,14 @@ mod tests {
             Some(people[0])
         );
 
-        // Positions still line up: swap-remove, then restore, after widening.
+        // Positions still line up: deactivate, then restore, after widening.
         context.deactivate_setting_member(people[1], WORK);
-        assert_eq!(context.setting_group_members(work), vec![people[3]]);
+        assert_eq!(context.setting_group_active_members(work), vec![people[3]]);
+        assert_eq!(context.setting_group_members(work).len(), 3);
         context.activate_setting_member(people[2], WORK);
         context.activate_setting_member(people[1], WORK);
         assert_eq!(
-            context.setting_group_members(work),
+            context.setting_group_active_members(work),
             vec![people[3], people[2], people[1]]
         );
         assert_eq!(context.setting_multiplier(people[1], WORK), 2.0);
@@ -2015,16 +2081,21 @@ mod tests {
     }
 
     #[test]
-    fn group_members_lists_who_is_in_a_group_now() {
+    fn group_members_lists_all_and_active_members() {
         let (mut context, people) = context_with(4);
         let home = home_for_all(&mut context, &people[..3]);
         context.deactivate_setting_member(people[1], HOME);
         assert_eq!(
-            context.setting_group_members(home),
+            context.setting_group_active_members(home),
             vec![people[0], people[2]]
+        );
+        assert_eq!(
+            context.setting_group_members(home),
+            vec![people[0], people[2], people[1]]
         );
         let community = context.create_population_setting_group(COMMUNITY);
         assert_eq!(context.setting_group_members(community), people);
+        assert_eq!(context.setting_group_active_members(community), people);
     }
 
     #[test]
@@ -2123,8 +2194,12 @@ mod tests {
         context.add_setting_member(work_b, people[0]);
         assert_eq!(context.setting_group(people[0], WORK), None);
         assert_eq!(
-            context.setting_group_members(work_b),
+            context.setting_group_active_members(work_b),
             vec![people[1], people[2]]
+        );
+        assert_eq!(
+            context.setting_group_members(work_b),
+            vec![people[1], people[2], people[0]]
         );
         assert_eq!(context.setting_multiplier(people[1], WORK), 1.0);
         assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 2.0);
@@ -2134,7 +2209,7 @@ mod tests {
         context.clear_itinerary_override::<Setting>(people[0]);
         assert_eq!(context.setting_group(people[0], WORK), Some(work_b));
         assert_eq!(
-            context.setting_group_members(work_b),
+            context.setting_group_active_members(work_b),
             vec![people[1], people[2], people[0]]
         );
         assert_eq!(context.setting_multiplier(people[1], WORK), 2.0);
@@ -2157,9 +2232,10 @@ mod tests {
         context.override_itinerary(people[0], Itinerary::new([(COMMUNITY, 1.0)]));
         assert_eq!(context.setting_group(people[0], WORK), None);
         assert_eq!(
-            context.setting_group_members(work),
+            context.setting_group_active_members(work),
             vec![people[2], people[1]]
         );
+        assert_eq!(context.setting_group_members(work).len(), 3);
         assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 2.0);
     }
 
