@@ -29,9 +29,9 @@ Create a new file named `parameters.toml` in the project root, next to
 
 This is a [TOML](https://toml.io) file, the same format Cargo uses for
 `Cargo.toml`. Each line gives a name and a value, and lines starting with `#`
-are comments. The product of `infectiousness` and `infectious_period`, 2, is the
-average number of infection attempts a person makes while infectious: the basic
-reproduction number of our disease.
+are comments. The basic reproduction number is
+`R0 = infectiousness * mean_infectious_period` (here `0.4 * 5.0 = 2.0`), the
+average number of infection attempts a person makes while infectious.
 
 ## The `Parameters` struct
 

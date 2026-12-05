@@ -9,8 +9,8 @@ use crate::people::{InfectionStatus, Person, PersonId};
 // ANCHOR_END: imports
 
 // ANCHOR: marker
-/// Names our disease for `core_epi`.
-pub struct Disease;
+/// Names our pathogen for `core_epi`.
+pub struct Pathogen;
 // ANCHOR_END: marker
 
 // ANCHOR: define_rng
@@ -18,7 +18,7 @@ define_rng!(InfectiousPeriodRng);
 // ANCHOR_END: define_rng
 
 // ANCHOR: infection_manager
-impl InfectionManager<Disease> for Context {
+impl InfectionManager<Pathogen> for Context {
     type Entity = Person;
     type Details = ();
 
@@ -54,7 +54,7 @@ impl InfectionManager<Disease> for Context {
 // ANCHOR_END: infection_manager
 
 // ANCHOR: transmission_manager
-impl TransmissionManager<Disease> for Context {}
+impl TransmissionManager<Pathogen> for Context {}
 // ANCHOR_END: transmission_manager
 
 // ANCHOR: init

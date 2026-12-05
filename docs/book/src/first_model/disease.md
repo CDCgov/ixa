@@ -32,18 +32,18 @@ IDE add the other imports for you as you go, or you can add them yourself now.
 // ...the rest of the file...
 ```
 
-## Naming the disease
+## Naming the pathogen
 
-A model describes a disease to `core_epi` by implementing two traits on
+A model describes a pathogen to `core_epi` by implementing two traits on
 `Context`: `InfectionManager`, for what happens within an infected person, and
 `TransmissionManager`, for how infection passes between people. Both take a
-_marker type_ that names the disease:
+_marker type_ that names the pathogen:
 
 ```rust
 {{#rustdoc_include ../../models/disease_model/src/disease.rs:marker}}
 ```
 
-`Disease` holds no data. It exists so that a model with two diseases can
+`Pathogen` holds no data. It exists so that a model with two pathogens can
 implement the traits once for each.
 
 ## The Infection Manager
@@ -64,21 +64,77 @@ about our model:
 
 `core_epi` calls `draw_infectiousness_rate_fn()` each time someone is infected.
 We return a _rate function_: how infectious this person is at each moment of
-their infection.
+their infection. Across all of these choices, the basic reproduction number is
+`R0 = infectiousness * mean_infectious_period` (with our defaults,
+`0.4 * 5.0 = 2.0`).
+
+There are a few ways we could model infectiousness:
+
+#### 1. Constant infectiousness over a constant infectious period
+
+Every infected person makes `infectiousness` attempts per day for the same
+`infectious_period` days and none afterwards. `ConstantRateFn::new(rate, duration)`
+expresses that directly, and `.into()` converts it to the `RateAssignment` the
+method returns:
+
+```rust
+fn draw_infectiousness_rate_fn(
+    &mut self,
+    _person: PersonId,
+    _details: &Self::Details,
+) -> RateAssignment {
+    let &Parameters {
+        infectiousness,
+        infectious_period,
+        ..
+    } = self.get_parameters();
+    ConstantRateFn::new(infectiousness, infectious_period).into()
+}
+```
+
+#### 2. Exponentially declining infectiousness (with a cutoff)
+
+Every infected person starts at rate `infectiousness` and their infectiousness
+decays exponentially over time (`exp(-t / infectious_period)`) until a cutoff
+where it drops to zero. `EmpiricalRateFn::new(points, scale)` represents a
+piecewise-linear curve through `[time, rate]` points, multiplied by `scale`:
+
+```rust
+fn draw_infectiousness_rate_fn(
+    &mut self,
+    _person: PersonId,
+    _details: &Self::Details,
+) -> RateAssignment {
+    let &Parameters {
+        infectiousness,
+        infectious_period,
+        ..
+    } = self.get_parameters();
+    let cutoff = (5.0 * infectious_period) as usize;
+    let mut points = Vec::with_capacity(cutoff + 1);
+    for day in 0..cutoff {
+        let time = day as f64;
+        points.push([time, (-time / infectious_period).exp()]);
+    }
+    points.push([cutoff as f64, 0.0]);
+    EmpiricalRateFn::new(points, infectiousness).into()
+}
+```
+
+#### 3. Constant infectiousness over an exponentially distributed infectious period
+
+Each infected person has the same constant rate `infectiousness`, but over a
+different infectious period sampled from an exponential distribution with mean
+`infectious_period`. This is what a standard compartmental SIR ODE model
+assumes: a constant transmission rate while infected and memoryless recovery at
+rate `1 / mean_infectious_period`. This is the version we use in our model:
 
 ```rust
 {{#rustdoc_include ../../models/disease_model/src/disease.rs:draw_infectiousness_rate_fn}}
 ```
 
-We read the two parameters we need, then sample the length of this person's
-infectious period from the exponential distribution with mean
-`infectious_period`. Then `ConstantRateFn::new(rate, duration)` describes
-someone who makes `infectiousness` attempts per day for that long and none
-afterwards. The `.into()` converts it to the `RateAssignment` the method
-returns.
-
-To sample a random number we need a random number source, which we define with
-`define_rng!`:
+To sample a random number for each person's infectious period, we need a random
+number source, which we define with `define_rng!`:
 
 ```rust
 {{#rustdoc_include ../../models/disease_model/src/disease.rs:define_rng}}
