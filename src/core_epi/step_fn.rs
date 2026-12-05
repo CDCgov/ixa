@@ -42,6 +42,11 @@ impl StepFn {
             .find(|&&(start, _)| start <= t)
             .map_or(self.initial, |&(_, v)| v)
     }
+
+    /// Every value the function takes, the initial one first.
+    pub(crate) fn values(&self) -> impl Iterator<Item = f64> + '_ {
+        std::iter::once(self.initial).chain(self.steps.iter().map(|&(_, value)| value))
+    }
 }
 
 #[cfg(test)]
