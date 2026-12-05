@@ -1,12 +1,22 @@
 use std::any::{Any, TypeId};
+use std::hash::Hash;
 use std::marker::PhantomData;
 
-use crate::core_epi::modifier_kinds::{ModifierKey, ModifierKind};
+use smallvec::SmallVec;
+
+use crate::core_epi::group_modifiers::{
+    Attempt, GroupModifiers, Side, Through, TransmissionModifier,
+};
+use crate::core_epi::modifier_kinds::{ActiveModifiers, ModifierKey, ModifierKind};
 use crate::core_epi::rate::{AnyInfectionRate, InvertibleRate, TransformedInvertibleRateFn};
+use crate::core_epi::regions::{region_path, RegionId, NO_PATH};
+use crate::core_epi::settings::{region_of_setting, SettingKind};
 use crate::data_structures::entity_map::EntityMap;
+use crate::entity::property_list::PropertyList;
 use crate::entity::{Entity, EntityId};
+use crate::network::Network;
 use crate::prelude::*;
-use crate::{ContextBase, HashMap, IxaEvent};
+use crate::{ContextBase, EntityPropertyTuple, HashMap, IxaEvent};
 
 /// Which rate function a person was assigned: an index into the loaded
 /// library of shared curves, or one of their own.
@@ -152,16 +162,12 @@ struct Modifier<E: Entity, A> {
     factor: Factor<E, A>,
 }
 
-/// Active modifiers on one person, keyed by modifier kind. The product of the
-/// constant factors is cached, so a read with no function factors is one
-/// lookup; function factors are evaluated per read.
+/// Active modifiers on one person, keyed by modifier kind.
 struct Modifiers<E: Entity, A> {
     factors: Vec<Modifier<E, A>>,
     /// Schedules that have not started yet, as the key and the number of the
     /// call. Removing the key cancels them.
     pending: Vec<(ModifierKey, u32)>,
-    /// Product of the constant factors.
-    constant_product: f64,
     /// Product of the constant factors and the function factors' maxima.
     bound_product: f64,
     function_count: usize,
@@ -169,13 +175,11 @@ struct Modifiers<E: Entity, A> {
 
 impl<E: Entity, A> Modifiers<E, A> {
     fn recompute(&mut self) {
-        self.constant_product = 1.0;
         self.bound_product = 1.0;
         self.function_count = 0;
         for modifier in &self.factors {
             match &modifier.factor {
                 Factor::Constant(value) => {
-                    self.constant_product *= value;
                     self.bound_product *= value;
                 }
                 Factor::Fn { max, .. } => {
@@ -190,7 +194,6 @@ impl<E: Entity, A> Modifiers<E, A> {
         map.get_or_insert_with(person, || Modifiers {
             factors: Vec::new(),
             pending: Vec::new(),
-            constant_product: 1.0,
             bound_product: 1.0,
             function_count: 0,
         })
@@ -312,81 +315,28 @@ impl<E: Entity, A> Modifiers<E, A> {
         product.max(1.0)
     }
 
-    fn product(
+    fn collect(
         map: &EntityMap<E, Self>,
         person: EntityId<E>,
         context: &Context,
         argument: &A,
-    ) -> f64 {
+        out: &mut SmallVec<[(ModifierKey, f64); 8]>,
+    ) {
         let Some(modifiers) = map.get(person) else {
-            return 1.0;
+            return;
         };
-        let mut product = modifiers.constant_product;
-        if modifiers.function_count > 0 {
-            let now = context.get_current_time();
-            for modifier in &modifiers.factors {
-                if let Factor::Fn { f, since, .. } = &modifier.factor {
-                    product *= f(context, person, now - since, argument);
-                }
-            }
-        }
-        product
-    }
-}
-
-/// A factor computed per read from the context, the person and the same
-/// argument `A` as a [`ModifierFn`].
-type PopulationModifierFn<E, A> = Box<dyn Fn(&Context, EntityId<E>, &A) -> f64>;
-
-/// A modifier on everyone.
-struct PopulationModifier<E: Entity, A> {
-    key: ModifierKey,
-    f: PopulationModifierFn<E, A>,
-    /// Declared upper bound on what `f` returns.
-    max: f64,
-}
-
-impl<E: Entity, A: 'static> PopulationModifier<E, A> {
-    /// A modifier checked in debug builds to return finite values in
-    /// `[0, max]`.
-    fn checked(
-        kind: &'static str,
-        key: ModifierKey,
-        max: f64,
-        f: impl Fn(&Context, EntityId<E>, &A) -> f64 + 'static,
-    ) -> Self {
-        let checked = move |context: &Context, person: EntityId<E>, argument: &A| {
-            let factor = f(context, person, argument);
-            debug_assert!(
-                factor.is_finite() && (0.0..=max).contains(&factor),
-                "population {kind} modifier must return finite values in [0, {max}], got {factor}"
-            );
-            factor
+        let now = if modifiers.function_count > 0 {
+            context.get_current_time()
+        } else {
+            0.0
         };
-        Self {
-            key,
-            f: Box::new(checked),
-            max,
+        for modifier in &modifiers.factors {
+            let value = match &modifier.factor {
+                Factor::Constant(value) => *value,
+                Factor::Fn { f, since, .. } => f(context, person, now - since, argument),
+            };
+            out.push((modifier.key, value));
         }
-    }
-
-    /// Add `modifier`, replacing one with the same key.
-    fn set(modifiers: &mut Vec<Self>, modifier: Self) {
-        match modifiers
-            .iter_mut()
-            .find(|existing| existing.key == modifier.key)
-        {
-            Some(existing) => *existing = modifier,
-            None => modifiers.push(modifier),
-        }
-    }
-
-    fn product(modifiers: &[Self], context: &Context, person: EntityId<E>, argument: &A) -> f64 {
-        let mut product = 1.0;
-        for modifier in modifiers {
-            product *= (modifier.f)(context, person, argument);
-        }
-        product
     }
 }
 
@@ -408,11 +358,12 @@ struct InfectionState<E: Entity, D> {
     schedule_count: u32,
     /// Whether `setup_transmission_loop` has run.
     loop_started: bool,
-    population_modifiers: Vec<PopulationModifier<E, ()>>,
-    population_susceptibility_modifiers: Vec<PopulationModifier<E, D>>,
-    /// Upper bound on the product of the population infectiousness
-    /// modifiers, and at least one. Every forecast is scaled by it.
-    population_bound: f64,
+    /// Modifiers set by property values with `set_modifier_for`.
+    group_modifiers: GroupModifiers<E>,
+    /// Upper bound on the product of the group
+    /// infectiousness modifiers, and at least one. Every forecast is scaled
+    /// by it.
+    group_bound: f64,
 }
 
 impl<E: Entity, D> Default for InfectionState<E, D> {
@@ -425,9 +376,8 @@ impl<E: Entity, D> Default for InfectionState<E, D> {
             susceptibility_modifiers: EntityMap::new(),
             schedule_count: 0,
             loop_started: false,
-            population_modifiers: Vec::new(),
-            population_susceptibility_modifiers: Vec::new(),
-            population_bound: 1.0,
+            group_modifiers: GroupModifiers::default(),
+            group_bound: 1.0,
         }
     }
 }
@@ -625,26 +575,80 @@ fn refresh_modifier_bound<M: 'static, C: InfectionManager<M>>(
     }
 }
 
-/// Recompute the bound on the population infectiousness modifiers after they
+fn combine_side<M: 'static, C: InfectionManager<M>>(
+    context: &C,
+    person: EntityId<C::Entity>,
+    side: Side,
+    entries: &[(ModifierKey, f64)],
+) -> f64
+where
+    Context: InfectionManager<M, Entity = C::Entity>,
+{
+    if entries.is_empty() {
+        return 1.0;
+    }
+    let active = ActiveModifiers::new(entries);
+    let combined = match side {
+        Side::Infectiousness => context.combine_infectiousness_modifiers(person, &active),
+        Side::Susceptibility => context.combine_susceptibility_modifiers(person, &active),
+    };
+    debug_assert!(
+        combined.is_finite() && combined >= 0.0,
+        "combined modifier must be finite and non-negative, got {combined}"
+    );
+    combined
+}
+
+/// Combined value of `side`'s group modifiers that are read per attempt, for
+/// an attempt by or on `person` through `through` at `place`.
+fn attempt_modifier<M: 'static, C: InfectionManager<M>>(
+    context: &C,
+    person: EntityId<C::Entity>,
+    through: Through,
+    place: impl FnOnce(&Context) -> Option<RegionId>,
+    side: Side,
+    details: Option<&C::Details>,
+) -> f64
+where
+    Context: InfectionManager<M, Entity = C::Entity>,
+{
+    let Some(state) = state::<M, _>(context) else {
+        return 1.0;
+    };
+    if !state.group_modifiers.has_attempt_modifiers(side) {
+        return 1.0;
+    }
+    let ctx: &Context = context.as_ref();
+    let place = if state.group_modifiers.has_place_entries() {
+        region_path(ctx, place(ctx))
+    } else {
+        NO_PATH
+    };
+    let attempt = Attempt { through, place };
+    let details = details.map(|details| details as &dyn Any);
+    let mut entries = SmallVec::new();
+    state
+        .group_modifiers
+        .collect(ctx, person, side, Some(attempt), details, &mut entries);
+    combine_side(context, person, side, &entries)
+}
+
+/// Recompute the bound on the group infectiousness modifiers after they
 /// changed. A rise makes every pending proposal invalid, so it is announced
 /// for each person still infectious.
-fn refresh_population_bound<M: 'static, C: InfectionManager<M>>(context: &mut C)
+fn refresh_group_bound<M: 'static, C: InfectionManager<M>>(context: &mut C)
 where
     Context: InfectionManager<M, Entity = C::Entity>,
 {
     let now = context.get_current_time();
     let state = state_mut::<M, _>(context);
-    let mut product = 1.0;
-    for modifier in &state.population_modifiers {
-        product *= modifier.max;
-    }
+    let bound = state.group_modifiers.infectiousness_bound();
     assert!(
-        product.is_finite(),
-        "population infectiousness modifiers multiply to {product}"
+        bound.is_finite(),
+        "group infectiousness modifiers multiply to {bound}"
     );
-    let bound = product.max(1.0);
-    let raised = bound > state.population_bound;
-    state.population_bound = bound;
+    let raised = bound > state.group_bound;
+    state.group_bound = bound;
     if !raised {
         return;
     }
@@ -848,7 +852,7 @@ where
             .expect("person was never infected");
         TransformedInvertibleRateFn::new(
             state.rate_fn(assigned),
-            assigned.modifier_bound * state.population_bound,
+            assigned.modifier_bound * state.group_bound,
             self.get_current_time() - assigned.infection_time,
         )
     }
@@ -862,67 +866,171 @@ where
         let rate = state
             .rate_fn(assigned)
             .rate(self.get_current_time() - assigned.infection_time);
-        let multiplier = Modifiers::product(&state.modifiers, person, self.as_ref(), &())
-            * PopulationModifier::product(&state.population_modifiers, self.as_ref(), person, &());
-        Some(multiplier * rate)
+        Some(self.infectiousness_multiplier(person) * rate)
     }
 
-    /// Product of `person`'s active infectiousness modifiers, their own and
-    /// the population's (`1.0` if none).
+    /// Combine active infectiousness modifiers into one factor. The default
+    /// multiplies them ([`ActiveModifiers::product`]); override for additive
+    /// reductions, strictest-wins (`min`), or special rules between kinds.
+    ///
+    /// The returned value must be finite, non-negative, and no larger than
+    /// `active.product().max(1.0)` so the transmission loop's forecast bound
+    /// remains valid.
+    fn combine_infectiousness_modifiers(
+        &self,
+        _person: EntityId<Self::Entity>,
+        active: &ActiveModifiers,
+    ) -> f64 {
+        active.product()
+    }
+
+    /// Combine active susceptibility modifiers into one factor. The default
+    /// multiplies them ([`ActiveModifiers::product`]); override for additive
+    /// reductions, strictest-wins (`min`), or special rules between kinds.
+    fn combine_susceptibility_modifiers(
+        &self,
+        _person: EntityId<Self::Entity>,
+        active: &ActiveModifiers,
+    ) -> f64 {
+        active.product()
+    }
+
+    /// Combined value of `person`'s active infectiousness modifiers, their own
+    /// and those set by property values that are not limited to settings
+    /// (`1.0` if none).
     fn infectiousness_multiplier(&self, person: EntityId<Self::Entity>) -> f64 {
-        state::<M, _>(self).map_or(1.0, |state| {
-            Modifiers::product(&state.modifiers, person, self.as_ref(), &())
-                * PopulationModifier::product(
-                    &state.population_modifiers,
-                    self.as_ref(),
-                    person,
-                    &(),
-                )
-        })
-    }
-
-    /// Scale everyone's infectiousness by a factor in `[0, 1]` computed at
-    /// every read from the context and the person, e.g. from a property,
-    /// until `modifier` is removed; setting it again replaces it. It
-    /// multiplies with each person's own modifiers.
-    fn set_population_infectiousness_modifier<K: ModifierKind>(
-        &mut self,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>) -> f64 + 'static,
-    ) {
-        self.set_population_infectiousness_modifier_with_max(modifier, 1.0, f);
-    }
-
-    /// As [`set_population_infectiousness_modifier`](Self::set_population_infectiousness_modifier)
-    /// for a function returning values in `[0, max]`. Everyone is forecast
-    /// at `max` throughout, so a loose `max` costs rejected proposals.
-    fn set_population_infectiousness_modifier_with_max<K: ModifierKind>(
-        &mut self,
-        modifier: K,
-        max: f64,
-        f: impl Fn(&Context, EntityId<Self::Entity>) -> f64 + 'static,
-    ) {
-        assert_valid_factor("infectiousness", max);
-        let state = state_mut::<M, _>(self);
-        PopulationModifier::set(
-            &mut state.population_modifiers,
-            PopulationModifier::checked(
-                "infectiousness",
-                modifier.key(),
-                max,
-                move |context, person, _| f(context, person),
-            ),
+        let Some(state) = state::<M, _>(self) else {
+            return 1.0;
+        };
+        let mut entries = SmallVec::new();
+        Modifiers::collect(&state.modifiers, person, self.as_ref(), &(), &mut entries);
+        state.group_modifiers.collect(
+            self.as_ref(),
+            person,
+            Side::Infectiousness,
+            None,
+            None,
+            &mut entries,
         );
-        refresh_population_bound::<M, _>(self);
+        combine_side(self, person, Side::Infectiousness, &entries)
     }
 
-    /// Remove population infectiousness `modifier`, if set.
-    fn remove_population_infectiousness_modifier<K: ModifierKind>(&mut self, modifier: K) {
-        let key = modifier.key();
+    /// Set what `modifier` does to everyone whose properties equal `target`
+    /// (`with!(Person, WearsMask(true))`, or `with!(Person)` for everyone),
+    /// read from their values at every attempt, and within the regions and
+    /// settings `effect` names. Setting it again for the same values and
+    /// region replaces it, and setting a [`TransmissionModifier`] with no
+    /// factors clears it. Entries of one kind keyed by different property
+    /// lists multiply.
+    fn set_modifier_for<K: ModifierKind, T: PropertyList<Self::Entity> + Eq + Hash>(
+        &mut self,
+        target: EntityPropertyTuple<Self::Entity, T>,
+        modifier: K,
+        effect: TransmissionModifier,
+    ) {
         state_mut::<M, _>(self)
-            .population_modifiers
-            .retain(|existing| existing.key != key);
-        refresh_population_bound::<M, _>(self);
+            .group_modifiers
+            .set::<T, Self::Details>(modifier.key(), target.into_inner(), effect);
+        refresh_group_bound::<M, _>(self);
+    }
+
+    /// Clear every entry of `modifier` set with
+    /// [`set_modifier_for`](Self::set_modifier_for), across all property
+    /// targets and regions. Per-person modifiers of the same kind are not
+    /// affected.
+    fn clear_modifier<K: ModifierKind>(&mut self, modifier: K) {
+        state_mut::<M, _>(self)
+            .group_modifiers
+            .clear_kind(modifier.key());
+        refresh_group_bound::<M, _>(self);
+    }
+
+    /// Product of the infectiousness factors on `person` that are read per
+    /// attempt and cover one in their group of `setting` (`1.0` if none).
+    /// Nothing else applies them: a model that sets modifiers with
+    /// [`in_settings`](TransmissionModifier::in_settings) or
+    /// [`in_regions`](TransmissionModifier::in_regions) multiplies this
+    /// into the total it gives
+    /// [`accept_proposal`](crate::core_epi::TransmissionManager::accept_proposal).
+    fn setting_infectiousness_modifier<S: SettingKind<Entity = Self::Entity>>(
+        &self,
+        person: EntityId<Self::Entity>,
+        setting: S,
+    ) -> f64 {
+        attempt_modifier::<M, _>(
+            self,
+            person,
+            Through::Setting(TypeId::of::<S>(), setting.index()),
+            |context| region_of_setting(context, person, setting),
+            Side::Infectiousness,
+            None,
+        )
+    }
+
+    /// As [`setting_infectiousness_modifier`](Self::setting_infectiousness_modifier)
+    /// for susceptibility: the model multiplies it into
+    /// [`base_susceptibility`](Self::base_susceptibility) for an attempt in
+    /// `setting` carrying `details`.
+    fn setting_susceptibility_modifier<S: SettingKind<Entity = Self::Entity>>(
+        &self,
+        person: EntityId<Self::Entity>,
+        setting: S,
+        details: &Self::Details,
+    ) -> f64 {
+        attempt_modifier::<M, _>(
+            self,
+            person,
+            Through::Setting(TypeId::of::<S>(), setting.index()),
+            |context| region_of_setting(context, person, setting),
+            Side::Susceptibility,
+            Some(details),
+        )
+    }
+
+    /// Product of the infectiousness factors on `person` that are read per
+    /// attempt and cover one along an edge of `layer` (`1.0` if none).
+    /// `place` is the region the edge is located in, if the model gives its
+    /// edges one, e.g. in their data. Nothing else applies these factors: a
+    /// network model that sets modifiers with
+    /// [`in_layers`](TransmissionModifier::in_layers) or
+    /// [`in_regions`](TransmissionModifier::in_regions) multiplies this into
+    /// the total it gives
+    /// [`accept_proposal`](crate::core_epi::TransmissionManager::accept_proposal).
+    fn layer_infectiousness_modifier<N: Network<Entity = Self::Entity>>(
+        &self,
+        person: EntityId<Self::Entity>,
+        layer: N,
+        place: Option<RegionId>,
+    ) -> f64 {
+        attempt_modifier::<M, _>(
+            self,
+            person,
+            Through::Layer(TypeId::of::<N>(), layer.layer()),
+            |_| place,
+            Side::Infectiousness,
+            None,
+        )
+    }
+
+    /// As [`layer_infectiousness_modifier`](Self::layer_infectiousness_modifier)
+    /// for susceptibility: the model multiplies it into
+    /// [`base_susceptibility`](Self::base_susceptibility) for an attempt
+    /// along an edge of `layer`.
+    fn layer_susceptibility_modifier<N: Network<Entity = Self::Entity>>(
+        &self,
+        person: EntityId<Self::Entity>,
+        layer: N,
+        place: Option<RegionId>,
+        details: &Self::Details,
+    ) -> f64 {
+        attempt_modifier::<M, _>(
+            self,
+            person,
+            Through::Layer(TypeId::of::<N>(), layer.layer()),
+            |_| place,
+            Side::Susceptibility,
+            Some(details),
+        )
     }
 
     /// Scale `person`'s infectiousness by a finite, non-negative `factor`
@@ -1083,52 +1191,34 @@ where
             * self.susceptibility_multiplier(person, details)
     }
 
-    /// Product of `person`'s active susceptibility modifiers, their own and
-    /// the population's, against an attempt carrying `details` (`1.0` if
-    /// none).
+    /// Combined value of `person`'s active susceptibility modifiers, their own
+    /// and those set by property values that are not limited to settings,
+    /// against an attempt carrying `details` (`1.0` if none).
     fn susceptibility_multiplier(
         &self,
         person: EntityId<Self::Entity>,
         details: &Self::Details,
     ) -> f64 {
-        state::<M, _>(self).map_or(1.0, |state| {
-            Modifiers::product(
-                &state.susceptibility_modifiers,
-                person,
-                self.as_ref(),
-                details,
-            ) * PopulationModifier::product(
-                &state.population_susceptibility_modifiers,
-                self.as_ref(),
-                person,
-                details,
-            )
-        })
-    }
-
-    /// Scale everyone's susceptibility by a factor computed at every read
-    /// from the context, the person and the details of the attempt, until
-    /// `modifier` is removed; setting it again replaces it. It multiplies
-    /// with each person's own modifiers.
-    fn set_population_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>, &Self::Details) -> f64 + 'static,
-    ) {
-        let state = state_mut::<M, _>(self);
-        PopulationModifier::set(
-            &mut state.population_susceptibility_modifiers,
-            // No maximum: susceptibility has no forecast to bound.
-            PopulationModifier::checked("susceptibility", modifier.key(), f64::INFINITY, f),
+        let Some(state) = state::<M, _>(self) else {
+            return 1.0;
+        };
+        let mut entries = SmallVec::new();
+        Modifiers::collect(
+            &state.susceptibility_modifiers,
+            person,
+            self.as_ref(),
+            details,
+            &mut entries,
         );
-    }
-
-    /// Remove population susceptibility `modifier`, if set.
-    fn remove_population_susceptibility_modifier<K: ModifierKind>(&mut self, modifier: K) {
-        let key = modifier.key();
-        state_mut::<M, _>(self)
-            .population_susceptibility_modifiers
-            .retain(|existing| existing.key != key);
+        state.group_modifiers.collect(
+            self.as_ref(),
+            person,
+            Side::Susceptibility,
+            None,
+            Some(details),
+            &mut entries,
+        );
+        combine_side(self, person, Side::Susceptibility, &entries)
     }
 
     /// Scale `person`'s susceptibility by a finite, non-negative `factor`

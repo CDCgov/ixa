@@ -3,9 +3,9 @@
 use std::cell::Cell;
 
 use ixa::core_epi::{
-    ConstantRateFn, EmpiricalRateFn, InfectionManager, InvertibleRate, Itinerary, ModifiersExt,
-    PastInfection, RateAssignment, SettingKind, SettingsExt, StepFn, TransmissionManager,
-    MAX_SETTINGS,
+    ActiveModifiers, ConstantRateFn, EmpiricalRateFn, InfectionManager, InvertibleRate, Itinerary,
+    ModifiersExt, PastInfection, RateAssignment, SettingKind, SettingsExt, StepFn,
+    TransmissionManager, TransmissionModifier, MAX_SETTINGS,
 };
 use ixa::define_modifier;
 use ixa::prelude::*;
@@ -1835,17 +1835,13 @@ define_property!(struct Masked(bool), Person, default_const = Masked(false));
 
 define_modifier!(Masking);
 
-/// Half the factor for someone who is `Masked`.
-fn masking(context: &Context, person: PersonId) -> f64 {
-    if context.get_property::<_, Masked>(person).0 {
-        0.5
-    } else {
-        1.0
-    }
+/// Anyone `Masked` has half the infectiousness.
+fn half_when_masked() -> TransmissionModifier {
+    TransmissionModifier::new().infectiousness(0.5)
 }
 
 #[test]
-fn population_modifiers_apply_to_everyone_and_multiply_with_a_persons_own() {
+fn modifiers_by_property_multiply_with_a_persons_own() {
     define_modifier!(Treated);
     define_modifier!(Vaccine);
     let (mut context, people) = sir_context(1, 2, 1.0, 100.0);
@@ -1857,8 +1853,9 @@ fn population_modifiers_apply_to_everyone_and_multiply_with_a_persons_own() {
     let infectiousness = |context: &Context, person| {
         InfectionManager::<Sir>::intrinsic_infectiousness(context, person)
     };
+    let wearers = with!(Person, Masked(true));
 
-    InfectionManager::<Sir>::set_population_infectiousness_modifier(&mut context, Masking, masking);
+    InfectionManager::<Sir>::set_modifier_for(&mut context, wearers, Masking, half_when_masked());
     assert_eq!(infectiousness(&context, masked), Some(0.5));
     assert_eq!(infectiousness(&context, unmasked), Some(1.0));
     assert_eq!(
@@ -1872,22 +1869,29 @@ fn population_modifiers_apply_to_everyone_and_multiply_with_a_persons_own() {
     InfectionManager::<Sir>::set_infectiousness_modifier(&mut context, masked, Treated, 0.5);
     assert_eq!(infectiousness(&context, masked), Some(0.25));
 
-    // Setting the key again replaces it; removing it restores the rest.
-    InfectionManager::<Sir>::set_population_infectiousness_modifier(
+    // Setting the kind again replaces it; clearing it restores the rest.
+    InfectionManager::<Sir>::set_modifier_for(
         &mut context,
+        wearers,
         Masking,
-        |_, _| 0.2,
+        TransmissionModifier::new().infectiousness(0.2),
     );
     assert_eq!(infectiousness(&context, masked), Some(0.1));
-    InfectionManager::<Sir>::remove_population_infectiousness_modifier(&mut context, Masking);
+    InfectionManager::<Sir>::set_modifier_for(
+        &mut context,
+        wearers,
+        Masking,
+        TransmissionModifier::new(),
+    );
     assert_eq!(infectiousness(&context, masked), Some(0.5));
 
     let never_infected = context.add_entity(Person).unwrap();
     context.set_property(never_infected, Masked(true));
-    InfectionManager::<Sir>::set_population_susceptibility_modifier(
+    InfectionManager::<Sir>::set_modifier_for(
         &mut context,
+        wearers,
         Masking,
-        |context, person, _details| masking(context, person),
+        TransmissionModifier::new().susceptibility(0.5),
     );
     InfectionManager::<Sir>::set_susceptibility_modifier(
         &mut context,
@@ -1899,7 +1903,12 @@ fn population_modifiers_apply_to_everyone_and_multiply_with_a_persons_own() {
         InfectionManager::<Sir>::susceptibility(&context, never_infected, None, &()),
         0.25
     );
-    InfectionManager::<Sir>::remove_population_susceptibility_modifier(&mut context, Masking);
+    InfectionManager::<Sir>::set_modifier_for(
+        &mut context,
+        wearers,
+        Masking,
+        TransmissionModifier::new(),
+    );
     assert_eq!(
         InfectionManager::<Sir>::susceptibility(&context, never_infected, None, &()),
         0.5
@@ -1907,26 +1916,62 @@ fn population_modifiers_apply_to_everyone_and_multiply_with_a_persons_own() {
 }
 
 #[test]
-fn a_population_susceptibility_modifier_sees_the_details() {
+fn a_susceptibility_modifier_by_details_sees_the_details() {
     let (mut context, people) = strains_context(1, 1);
-    InfectionManager::<Strains>::set_population_susceptibility_modifier(
+    InfectionManager::<Strains>::set_modifier_for(
         &mut context,
+        with!(Person),
         Masking,
-        |_context, _person, variant| match variant {
-            Variant::Alpha => 0.1,
-            Variant::Beta => 0.8,
-        },
+        TransmissionModifier::new()
+            .susceptibility(0.5)
+            .susceptibility_by(|variant: &Variant| match variant {
+                Variant::Alpha => 0.2,
+                Variant::Beta => 1.0,
+            }),
     );
-    for (variant, expected) in [(Variant::Alpha, 0.1), (Variant::Beta, 0.8)] {
+    for (variant, expected) in [(Variant::Alpha, 0.1), (Variant::Beta, 0.5)] {
         assert_eq!(
             InfectionManager::<Strains>::susceptibility(&context, people[0], None, &variant),
             expected
         );
     }
+    // A factor from the details alone is still an entry until cleared.
+    InfectionManager::<Strains>::set_modifier_for(
+        &mut context,
+        with!(Person),
+        Masking,
+        TransmissionModifier::new().susceptibility_by(|_: &Variant| 0.25),
+    );
+    assert_eq!(
+        InfectionManager::<Strains>::susceptibility(&context, people[0], None, &Variant::Alpha),
+        0.25
+    );
+    InfectionManager::<Strains>::set_modifier_for(
+        &mut context,
+        with!(Person),
+        Masking,
+        TransmissionModifier::new(),
+    );
+    assert_eq!(
+        InfectionManager::<Strains>::susceptibility(&context, people[0], None, &Variant::Alpha),
+        1.0
+    );
 }
 
 #[test]
-fn attempts_follow_population_modifiers_through_every_kind_of_change() {
+#[should_panic(expected = "susceptibility_by takes the model's infection details")]
+fn a_susceptibility_modifier_by_other_details_panics() {
+    let (mut context, _) = strains_context(1, 1);
+    InfectionManager::<Strains>::set_modifier_for(
+        &mut context,
+        with!(Person),
+        Masking,
+        TransmissionModifier::new().susceptibility_by(|_: &u8| 0.5),
+    );
+}
+
+#[test]
+fn attempts_follow_modifiers_by_property_through_every_kind_of_change() {
     define_modifier!(Surge);
     // Rate 2. Unmasked to t = 10 (20 attempts), masked to 20 (10), unmasked
     // to 30 (20), a surge of 3 to 40 (60), then none to 50 (20): 130.
@@ -1935,10 +1980,11 @@ fn attempts_follow_population_modifiers_through_every_kind_of_change() {
         context.init_random(seed);
         let person = context.add_entity(Person).unwrap();
         TransmissionManager::<Counting>::setup_transmission_loop(&mut context);
-        InfectionManager::<Counting>::set_population_infectiousness_modifier(
+        InfectionManager::<Counting>::set_modifier_for(
             &mut context,
+            with!(Person, Masked(true)),
             Masking,
-            masking,
+            half_when_masked(),
         );
         TransmissionManager::<Counting>::seed_infection(&mut context, person);
         // Within the bound of one, so neither change needs a reforecast.
@@ -1946,15 +1992,20 @@ fn attempts_follow_population_modifiers_through_every_kind_of_change() {
         context.add_plan(20.0, move |ctx| ctx.set_property(person, Masked(false)));
         // Raises the bound, so the loop reforecasts by itself.
         context.add_plan(30.0, |ctx| {
-            InfectionManager::<Counting>::set_population_infectiousness_modifier_with_max(
+            InfectionManager::<Counting>::set_modifier_for(
                 ctx,
+                with!(Person),
                 Surge,
-                3.0,
-                |_, _| 3.0,
+                TransmissionModifier::new().infectiousness(3.0),
             );
         });
         context.add_plan(40.0, |ctx| {
-            InfectionManager::<Counting>::remove_population_infectiousness_modifier(ctx, Surge);
+            InfectionManager::<Counting>::set_modifier_for(
+                ctx,
+                with!(Person),
+                Surge,
+                TransmissionModifier::new(),
+            );
         });
         context.add_plan(50.0, Context::shutdown);
         context.execute();
@@ -1964,21 +2015,7 @@ fn attempts_follow_population_modifiers_through_every_kind_of_change() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "population infectiousness modifier must return finite values in [0, 1]")]
-fn a_population_infectiousness_modifier_above_its_maximum_panics() {
-    let (mut context, people) = sir_context(1, 1, 1.0, 10.0);
-    InfectionManager::<Sir>::assign_infectiousness_rate_fn(&mut context, people[0], ());
-    InfectionManager::<Sir>::set_population_infectiousness_modifier(
-        &mut context,
-        Masking,
-        |_, _| 2.0,
-    );
-    let _ = InfectionManager::<Sir>::intrinsic_infectiousness(&context, people[0]);
-}
-
-#[test]
-fn a_population_modifier_can_follow_simulation_time() {
+fn a_modifier_for_everyone_can_follow_simulation_time() {
     define_modifier!(Lockdown);
     // Rate 2, cut to a quarter from t = 10 to t = 20, run to t = 30:
     // 20 + 5 + 20 = 45 attempts. The steps need no reforecast.
@@ -1988,10 +2025,11 @@ fn a_population_modifier_can_follow_simulation_time() {
         let person = context.add_entity(Person).unwrap();
         TransmissionManager::<Counting>::setup_transmission_loop(&mut context);
         let contact = StepFn::new(1.0).step_at(10.0, 0.25).step_at(20.0, 1.0);
-        InfectionManager::<Counting>::set_population_infectiousness_modifier(
+        InfectionManager::<Counting>::set_modifier_for(
             &mut context,
+            with!(Person),
             Lockdown,
-            move |context, _person| contact.at(context.get_current_time()),
+            TransmissionModifier::new().infectiousness(contact),
         );
         TransmissionManager::<Counting>::seed_infection(&mut context, person);
         context.add_plan(30.0, Context::shutdown);
@@ -1999,6 +2037,30 @@ fn a_population_modifier_can_follow_simulation_time() {
         context.get_data(CountingPlugin).attempts.get()
     });
     assert_about(mean, 45.0, 4.0);
+}
+
+#[test]
+fn a_step_function_above_one_is_forecast_at_its_largest_value() {
+    define_modifier!(Surge);
+    // Rate 2, tripled from t = 10 to t = 20, run to t = 30: 20 + 60 + 20.
+    let mean = mean_attempts(|seed| {
+        let mut context = Context::new();
+        context.init_random(seed);
+        let person = context.add_entity(Person).unwrap();
+        TransmissionManager::<Counting>::setup_transmission_loop(&mut context);
+        let surge = StepFn::new(1.0).step_at(10.0, 3.0).step_at(20.0, 1.0);
+        InfectionManager::<Counting>::set_modifier_for(
+            &mut context,
+            with!(Person),
+            Surge,
+            TransmissionModifier::new().infectiousness(surge),
+        );
+        TransmissionManager::<Counting>::seed_infection(&mut context, person);
+        context.add_plan(30.0, Context::shutdown);
+        context.execute();
+        context.get_data(CountingPlugin).attempts.get()
+    });
+    assert_about(mean, 100.0, 6.0);
 }
 
 #[test]
@@ -2540,15 +2602,16 @@ fn naming_a_modifier_kind_from_another_context_panics() {
 }
 
 #[test]
-fn a_person_and_the_population_can_each_have_a_modifier_of_one_kind() {
+fn a_person_and_everyone_can_each_have_a_modifier_of_one_kind() {
     define_modifier!(Masking);
     let (mut context, people) = sir_context(1, 1, 1.0, 5.0);
     let person = people[0];
     InfectionManager::<Sir>::assign_infectiousness_rate_fn(&mut context, person, ());
-    InfectionManager::<Sir>::set_population_infectiousness_modifier(
+    InfectionManager::<Sir>::set_modifier_for(
         &mut context,
+        with!(Person),
         Masking,
-        |_context, _person| 0.5,
+        TransmissionModifier::new().infectiousness(0.5),
     );
     InfectionManager::<Sir>::set_infectiousness_modifier(&mut context, person, Masking, 0.5);
     assert_eq!(
@@ -2669,4 +2732,114 @@ fn delayed_constant_rate_stays_under_forecast_at_step_boundary() {
         });
         context.execute();
     }
+}
+
+#[test]
+fn custom_combiners_support_additive_min_and_cancellation_rules() {
+    define_modifier!(Mandate);
+    define_modifier!(Advisory);
+    define_modifier!(Antiviral);
+    ixa::define_settings!(CombineSetting for Person { School });
+    struct CustomCombine;
+
+    impl InfectionManager<CustomCombine> for Context {
+        type Entity = Person;
+        type Details = ();
+
+        fn draw_infectiousness_rate_fn(
+            &mut self,
+            _person: PersonId,
+            _details: &(),
+        ) -> RateAssignment {
+            ConstantRateFn::new(1.0, 10.0).into()
+        }
+
+        fn combine_infectiousness_modifiers(
+            &self,
+            _person: PersonId,
+            active: &ActiveModifiers,
+        ) -> f64 {
+            // Advisory cancels out Mandate when both are active; otherwise
+            // combine additively.
+            if active.contains(Advisory) {
+                return active.product_without(Mandate);
+            }
+            active.additive_reduction()
+        }
+
+        fn combine_susceptibility_modifiers(
+            &self,
+            _person: PersonId,
+            active: &ActiveModifiers,
+        ) -> f64 {
+            // Strictest intervention wins.
+            active.min()
+        }
+    }
+
+    let mut context = Context::new();
+    let person = context.add_entity(Person).unwrap();
+
+    // Two modifiers on infectiousness (0.7 and 0.6 -> 30% + 40% = 70% reduction -> 0.3).
+    InfectionManager::<CustomCombine>::set_modifier_for(
+        &mut context,
+        with!(Person),
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness(0.7)
+            .susceptibility(0.6),
+    );
+    InfectionManager::<CustomCombine>::set_infectiousness_modifier(
+        &mut context,
+        person,
+        Antiviral,
+        0.6,
+    );
+    InfectionManager::<CustomCombine>::set_susceptibility_modifier(
+        &mut context,
+        person,
+        Antiviral,
+        0.3,
+    );
+
+    let inf = InfectionManager::<CustomCombine>::infectiousness_multiplier(&context, person);
+    assert!((inf - 0.3).abs() < 1e-12, "got {inf}");
+    // Susceptibility uses min(0.6, 0.3) = 0.3.
+    let sus = InfectionManager::<CustomCombine>::susceptibility_multiplier(&context, person, &());
+    assert_eq!(sus, 0.3);
+
+    // Adding Advisory cancels Mandate while keeping Antiviral (0.5 * 0.6 = 0.3).
+    InfectionManager::<CustomCombine>::set_modifier_for(
+        &mut context,
+        with!(Person),
+        Advisory,
+        TransmissionModifier::new().infectiousness(0.5),
+    );
+    let inf = InfectionManager::<CustomCombine>::infectiousness_multiplier(&context, person);
+    assert!((inf - 0.3).abs() < 1e-12, "got {inf}");
+
+    // Per-attempt reads use the same combiner: min(0.8, 0.4) = 0.4 on susceptibility.
+    InfectionManager::<CustomCombine>::set_modifier_for(
+        &mut context,
+        with!(Person),
+        Mandate,
+        TransmissionModifier::new()
+            .susceptibility(0.8)
+            .in_settings([CombineSetting::School]),
+    );
+    InfectionManager::<CustomCombine>::set_modifier_for(
+        &mut context,
+        with!(Person),
+        Advisory,
+        TransmissionModifier::new()
+            .susceptibility(0.4)
+            .in_settings([CombineSetting::School]),
+    );
+    let school_sus = InfectionManager::<CustomCombine>::setting_susceptibility_modifier(
+        &context,
+        person,
+        CombineSetting::School,
+        &(),
+    );
+    assert_eq!(school_sus, 0.4);
 }

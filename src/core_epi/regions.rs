@@ -17,9 +17,9 @@ const NO_REGION: u32 = u32::MAX;
 
 /// A region and the regions it is inside, outermost first, padded with
 /// `NO_REGION`.
-type RegionPath = [u32; MAX_REGION_LEVELS];
+pub(super) type RegionPath = [u32; MAX_REGION_LEVELS];
 
-const NO_PATH: RegionPath = [NO_REGION; MAX_REGION_LEVELS];
+pub(super) const NO_PATH: RegionPath = [NO_REGION; MAX_REGION_LEVELS];
 
 /// A level of regions, outermost first: a variant of the type made by
 /// [`define_regions!`](crate::define_regions).
@@ -98,6 +98,12 @@ macro_rules! define_regions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RegionId(u32);
 
+impl RegionId {
+    pub(super) fn index(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Default)]
 struct Regions {
     /// The level type the regions were made with.
@@ -144,6 +150,29 @@ impl Regions {
 }
 
 define_data_plugin!(RegionsPlugin, Regions, Regions::default());
+
+/// The path of `region`, or of nowhere for `None`.
+pub(super) fn region_path(context: &Context, region: Option<RegionId>) -> RegionPath {
+    match region {
+        Some(region) => context.get_data(RegionsPlugin).paths[region.0 as usize],
+        None => NO_PATH,
+    }
+}
+
+/// The path of the region `entity` was given with
+/// [`set_region`](RegionsExt::set_region).
+pub(super) fn entity_region_path<E: Entity>(context: &Context, entity: EntityId<E>) -> RegionPath {
+    let regions = context.get_data(RegionsPlugin);
+    match regions.of_entity(entity) {
+        Some(region) => regions.paths[region as usize],
+        None => NO_PATH,
+    }
+}
+
+/// The regions on `path`, innermost first.
+pub(super) fn regions_innermost_first(path: &RegionPath) -> impl Iterator<Item = u32> + '_ {
+    path.iter().rev().copied().skip_while(|&id| id == NO_REGION)
+}
 
 /// Regions of a context, shared by every model on it.
 pub trait RegionsExt: ContextBase {

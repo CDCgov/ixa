@@ -20,6 +20,7 @@
 //! `use ixa::core_epi::prelude::*;` brings in everything a model needs, the
 //! macros included.
 
+pub mod group_modifiers;
 pub mod infection_manager;
 pub mod modifier_kinds;
 pub mod prelude;
@@ -29,10 +30,11 @@ pub mod settings;
 pub mod step_fn;
 pub mod transmission_manager;
 
+pub use group_modifiers::{ModifierValue, TransmissionModifier};
 pub use infection_manager::{
     InfectionManager, InfectiousnessAssignedEvent, PastInfection, RateAssignment,
 };
-pub use modifier_kinds::{ModifierId, ModifierKind, ModifiersExt};
+pub use modifier_kinds::{ActiveModifiers, ModifierId, ModifierKind, ModifiersExt};
 pub use rate::{
     AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InvertibleRate, TransformedInvertibleRateFn,
 };

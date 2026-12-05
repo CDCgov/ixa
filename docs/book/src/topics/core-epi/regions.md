@@ -85,7 +85,9 @@ context.add_edge_bidi(Contact::Workplace, alice, bob, marion)?;
 ```
 
 An edge with other data keeps the region in a field of it. An edge with no
-region is in no place.
+region is in no place: pass `None`, and only modifiers that do not name places
+cover it. See
+[layers and edges](modifiers.md#network-layers-and-edges) for the reads.
 
 ## Reporting by level
 
@@ -116,6 +118,25 @@ Other readers:
 | `region_at(region, level)`       | Itself or the region around it of that level         |
 | `region_contains(outer, inner)`  | Whether `inner` is `outer` or inside it              |
 | `entity_region(entity)`          | The exact region given to `entity`, if any           |
+
+## Interventions by region
+
+A [modifier set by property values](modifiers.md#modifiers-by-property-region-and-setting)
+can be limited to the residents of some regions with `for_residents_of`, or to
+attempts in setting groups or along network edges located in some regions with
+`in_regions`. A region of any level can be named, and it covers everything
+inside it:
+
+```rust
+// Residents of two counties who wear a mask are 40% as infectious.
+context.set_modifier_for(
+    with!(Person, WearsMask(true)),
+    MaskMandate,
+    TransmissionModifier::new()
+        .infectiousness(0.4)
+        .for_residents_of([marion, lake]),
+);
+```
 
 ## Limits
 
