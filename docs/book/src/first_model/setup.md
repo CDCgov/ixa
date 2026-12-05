@@ -76,7 +76,7 @@ We will depend on a few external libraries in addition to Ixa. The `cargo add`
 command makes this easy.
 
 ```bash
-cargo add csv rand_distr serde toml
+cargo add anyhow csv rand_distr serde toml
 ```
 
 ### `Cargo.toml`

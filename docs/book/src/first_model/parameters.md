@@ -96,16 +96,12 @@ stores the result in the `Context`.
 ```
 
 A lot can go wrong here: the file might not exist, it might not be valid TOML,
-or it might be missing a parameter. Rust makes us decide what to do in each
-case.
-
-- `fs::read_to_string(path)?` and `set_global_property_value(...)?` use the `?`
-  operator to hand any error back to whoever called `init()`. That is our
-  `main.rs`, below.
-- `.expect("failed to parse parameters.toml")` handles the case where the file
-  cannot be turned into a `Parameters` value. We could intercept that failure if
-  we wanted, but in this simple case we will just let the program crash with our
-  message and the reason the `toml` library gives.
+or it might be missing a parameter. Each step can return a different error type
+(`std::io::Error`, `toml::de::Error`, or `IxaError`). Returning
+`anyhow::Result<()>` lets us use the `?` operator on all three to hand any error
+back to whoever called `init()` (our `main.rs`, below). See
+[Handling Errors](../topics/handling-errors.md) for more on error handling in
+Ixa.
 
 > [!INFO] Result and Handling Errors
 >
@@ -122,6 +118,13 @@ case.
 > it’s an `Err`, the error is immediately returned from the enclosing function.
 > This helps keep your code concise and easy to read by reducing the need for
 > explicit error-checking logic.
+>
+> Because Rust's standard `Result<U, V>` expects a single error type `V`, a
+> function whose steps can fail with different error types would normally need a
+> custom error enum. The [`anyhow`](https://docs.rs/anyhow) crate avoids that
+> boilerplate: `anyhow::Result<T>` is shorthand for `Result<T, anyhow::Error>`,
+> where `anyhow::Error` can wrap any standard error type so `?` works across all
+> of them.
 
 ## Using the module
 

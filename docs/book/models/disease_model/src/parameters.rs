@@ -37,13 +37,13 @@ impl ParametersExt for Context {
 
 // ANCHOR: init
 /// Reads `parameters.toml` and stores its values in the `Context`.
-pub fn init(context: &mut Context) -> Result<(), IxaError> {
+pub fn init(context: &mut Context) -> anyhow::Result<()> {
     trace!("Initializing parameters");
 
     // The file is next to `Cargo.toml`.
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("parameters.toml");
     let text = fs::read_to_string(path)?;
-    let parameters: Parameters = toml::from_str(&text).expect("failed to parse parameters.toml");
+    let parameters: Parameters = toml::from_str(&text)?;
 
     context.set_global_property_value(ParametersKey, parameters)?;
     Ok(())
