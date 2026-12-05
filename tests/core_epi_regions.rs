@@ -77,3 +77,57 @@ fn reading_region_with_wrong_level_type_panics() {
     let (state, _) = regions(&mut context);
     let _ = context.region_level::<OtherRegion>(state);
 }
+
+#[test]
+fn setting_groups_in_region_indexes_groups_by_region_and_ancestors() {
+    let mut context = Context::new();
+    let (state, [first, second, outside]) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::Work, 1.0);
+
+    let work_a = context.create_setting_group(Setting::Work);
+    let work_b = context.create_setting_group(Setting::Work);
+    let home_a = context.create_setting_group(Setting::Home);
+    assert!(context
+        .setting_groups_in_region(Setting::Work, first)
+        .is_empty());
+
+    context.set_setting_group_region(work_a, first);
+    context.set_setting_group_region(work_b, second);
+    context.set_setting_group_region(home_a, first);
+
+    assert_eq!(
+        context.setting_groups_in_region(Setting::Work, first),
+        &[work_a]
+    );
+    assert_eq!(
+        context.setting_groups_in_region(Setting::Home, first),
+        &[home_a]
+    );
+    assert_eq!(
+        context.setting_groups_in_region(Setting::Work, state),
+        &[work_a, work_b]
+    );
+    assert!(context
+        .setting_groups_in_region(Setting::Work, outside)
+        .is_empty());
+
+    // Reassigning a group updates both old and new region indices without duplicates.
+    context.set_setting_group_region(work_a, first);
+    assert_eq!(
+        context.setting_groups_in_region(Setting::Work, first),
+        &[work_a]
+    );
+    context.set_setting_group_region(work_a, outside);
+    assert!(context
+        .setting_groups_in_region(Setting::Work, first)
+        .is_empty());
+    assert_eq!(
+        context.setting_groups_in_region(Setting::Work, state),
+        &[work_b]
+    );
+    assert_eq!(
+        context.setting_groups_in_region(Setting::Work, outside),
+        &[work_a]
+    );
+}

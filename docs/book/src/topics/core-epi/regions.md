@@ -123,5 +123,6 @@ Other readers:
   district spanning two counties, cannot be expressed.
 - The network does not store an edge's region for you: it is part of the
   edge data the model defines.
-- There is no list of the people or groups in a region. Keep a property, or an
-  index of your own, if the model needs to iterate over them.
+- There is no list of the people in a region (keep a property or an index of
+  your own if needed). For setting groups, `setting_groups_in_region(setting,
+  region)` returns every group of `setting` located in `region` or inside it.

@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 
 use smallvec::SmallVec;
 
-use crate::core_epi::regions::RegionId;
+use crate::core_epi::regions::{RegionId, RegionsExt};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
 use crate::entity::{Entity, EntityId};
@@ -409,6 +409,9 @@ pub struct SettingsStore<S: SettingKind> {
     /// Bit per kind index: kinds the person was explicitly deactivated in via
     /// [`SettingsExt::deactivate_setting_member`].
     inactive: EntityMap<S::Entity, u8>,
+    /// Setting groups indexed by `(setting_index, region)`, including every
+    /// ancestor region of each group's assigned region.
+    groups_by_region: HashMap<(usize, RegionId), Vec<SettingGroupId<S>>>,
 }
 
 impl<S: SettingKind> Default for SettingsStore<S> {
@@ -428,6 +431,7 @@ impl<S: SettingKind> SettingsStore<S> {
             assignment: None,
             itineraries: EntityMap::new(),
             inactive: EntityMap::new(),
+            groups_by_region: HashMap::default(),
         }
     }
 
@@ -785,12 +789,58 @@ pub trait SettingsExt:
         group: SettingGroupId<S>,
         region: RegionId,
     ) {
-        S::store_mut(self).groups[group.index as usize].region = Some(region);
+        let store = S::store(self);
+        let entry = &store.groups[group.index as usize];
+        let old_region = entry.region;
+        if old_region == Some(region) {
+            return;
+        }
+        let setting_index = entry.kind;
+        let mut old_ancestors: SmallVec<[RegionId; 8]> = SmallVec::new();
+        let mut cursor = old_region;
+        while let Some(ancestor) = cursor {
+            old_ancestors.push(ancestor);
+            cursor = self.as_ref().region_parent(ancestor);
+        }
+        let mut new_ancestors: SmallVec<[RegionId; 8]> = SmallVec::new();
+        let mut cursor = Some(region);
+        while let Some(ancestor) = cursor {
+            new_ancestors.push(ancestor);
+            cursor = self.as_ref().region_parent(ancestor);
+        }
+        let store = S::store_mut(self);
+        store.groups[group.index as usize].region = Some(region);
+        for ancestor in old_ancestors {
+            if let Some(list) = store.groups_by_region.get_mut(&(setting_index, ancestor)) {
+                if let Some(pos) = list.iter().position(|&id| id == group) {
+                    list.swap_remove(pos);
+                }
+            }
+        }
+        for ancestor in new_ancestors {
+            store
+                .groups_by_region
+                .entry((setting_index, ancestor))
+                .or_default()
+                .push(group);
+        }
     }
 
     /// The region `group` was given, if any.
     fn setting_group_region<S: SettingKind>(&self, group: SettingGroupId<S>) -> Option<RegionId> {
         S::store(self).groups[group.index as usize].region
+    }
+
+    /// Every group of `setting` located in `region` or inside it.
+    fn setting_groups_in_region<S: SettingKind>(
+        &self,
+        setting: S,
+        region: RegionId,
+    ) -> &[SettingGroupId<S>] {
+        S::store(self)
+            .groups_by_region
+            .get(&(setting.index(), region))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The group of `setting` with external `key`, created on first use. Use
