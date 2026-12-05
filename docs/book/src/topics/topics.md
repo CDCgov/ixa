@@ -16,3 +16,4 @@
   - [Infections](core-epi/infections.md)
   - [Modifiers](core-epi/modifiers.md)
   - [Settings](core-epi/settings.md)
+  - [Regions](core-epi/regions.md)

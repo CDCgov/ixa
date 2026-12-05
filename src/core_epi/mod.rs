@@ -24,6 +24,7 @@ pub mod infection_manager;
 pub mod modifier_kinds;
 pub mod prelude;
 pub mod rate;
+pub mod regions;
 pub mod settings;
 pub mod step_fn;
 pub mod transmission_manager;
@@ -35,6 +36,7 @@ pub use modifier_kinds::{ModifierId, ModifierKind, ModifiersExt};
 pub use rate::{
     AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InvertibleRate, TransformedInvertibleRateFn,
 };
+pub use regions::{RegionId, RegionLevel, RegionsExt, MAX_REGION_LEVELS};
 pub use settings::{
     Itinerary, ItineraryAssignment, SettingGroupId, SettingKind, SettingsExt, MAX_SETTINGS,
 };
