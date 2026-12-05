@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use crate::core_epi::modifier_kinds::ModifierKey;
 use crate::core_epi::regions::{
-    entity_region_path, regions_innermost_first, RegionId, RegionPath, NO_PATH,
+    entity_region_path, RegionId, RegionPath, MAX_REGION_LEVELS, NO_PATH, NO_REGION,
 };
 use crate::core_epi::settings::SettingKind;
 use crate::core_epi::step_fn::StepFn;
@@ -326,6 +326,14 @@ impl TransmissionModifier {
         self
     }
 
+    /// The regions it names, residents' or attempts'.
+    pub(super) fn regions(&self) -> &[RegionId] {
+        match &self.scope {
+            Scope::Everywhere => &[],
+            Scope::Residents(regions) | Scope::Places(regions) => regions,
+        }
+    }
+
     fn scope_keys(&self) -> Vec<ScopeKey> {
         match &self.scope {
             Scope::Everywhere => vec![ScopeKey::Everywhere],
@@ -486,19 +494,35 @@ trait GroupTable<E: Entity> {
 #[derive(Default)]
 struct BucketCounts {
     everywhere: usize,
-    residents: usize,
-    places: usize,
+    residents_by_level: [usize; MAX_REGION_LEVELS],
+    places_by_level: [usize; MAX_REGION_LEVELS],
+    resident_levels: u8,
+    place_levels: u8,
     infectiousness: usize,
     susceptibility: usize,
 }
 
 impl BucketCounts {
-    fn adjust(&mut self, scope: ScopeKey, factors: &Factors, delta: isize) {
+    fn adjust(&mut self, scope: ScopeKey, level: usize, factors: &Factors, delta: isize) {
         let bump = |count: &mut usize| *count = count.checked_add_signed(delta).unwrap();
         match scope {
             ScopeKey::Everywhere => bump(&mut self.everywhere),
-            ScopeKey::Residents(_) => bump(&mut self.residents),
-            ScopeKey::Places(_) => bump(&mut self.places),
+            ScopeKey::Residents(_) => {
+                bump(&mut self.residents_by_level[level]);
+                if self.residents_by_level[level] > 0 {
+                    self.resident_levels |= 1 << level;
+                } else {
+                    self.resident_levels &= !(1 << level);
+                }
+            }
+            ScopeKey::Places(_) => {
+                bump(&mut self.places_by_level[level]);
+                if self.places_by_level[level] > 0 {
+                    self.place_levels |= 1 << level;
+                } else {
+                    self.place_levels &= !(1 << level);
+                }
+            }
         }
         if factors.has_infectiousness() {
             bump(&mut self.infectiousness);
@@ -512,8 +536,8 @@ impl BucketCounts {
         BucketFlags {
             infectiousness: self.infectiousness > 0,
             susceptibility: self.susceptibility > 0,
-            residents: self.residents > 0,
-            places: self.places > 0,
+            residents: self.resident_levels != 0,
+            places: self.place_levels != 0,
         }
     }
 }
@@ -525,13 +549,13 @@ struct TableCounts {
 }
 
 impl TableCounts {
-    fn adjust(&mut self, scope: ScopeKey, factors: &Factors, delta: isize) {
+    fn adjust(&mut self, scope: ScopeKey, level: usize, factors: &Factors, delta: isize) {
         let bucket = if is_per_attempt(scope, factors) {
             &mut self.attempt
         } else {
             &mut self.general
         };
-        bucket.adjust(scope, factors, delta);
+        bucket.adjust(scope, level, factors, delta);
     }
 
     fn flags(&self) -> TableFlags {
@@ -543,21 +567,21 @@ impl TableCounts {
 }
 
 struct PropertyTable<T> {
-    entries: HashMap<(ScopeKey, T), Factors>,
+    entries: HashMap<(ScopeKey, T), (usize, Factors)>,
     counts: TableCounts,
 }
 
 impl<T: Eq + Hash> PropertyTable<T> {
-    fn insert(&mut self, scope: ScopeKey, values: T, factors: Factors) {
-        self.counts.adjust(scope, &factors, 1);
-        if let Some(old) = self.entries.insert((scope, values), factors) {
-            self.counts.adjust(scope, &old, -1);
+    fn insert(&mut self, scope: ScopeKey, level: usize, values: T, factors: Factors) {
+        self.counts.adjust(scope, level, &factors, 1);
+        if let Some((old_level, old)) = self.entries.insert((scope, values), (level, factors)) {
+            self.counts.adjust(scope, old_level, &old, -1);
         }
     }
 
     fn remove(&mut self, scope: ScopeKey, values: T) {
-        if let Some(old) = self.entries.remove(&(scope, values)) {
-            self.counts.adjust(scope, &old, -1);
+        if let Some((old_level, old)) = self.entries.remove(&(scope, values)) {
+            self.counts.adjust(scope, old_level, &old, -1);
         }
     }
 }
@@ -569,12 +593,12 @@ impl<E: Entity, T: PropertyList<E> + Eq + Hash> GroupTable<E> for PropertyTable<
         } else {
             &self.counts.general
         };
-        if bucket.everywhere == 0 && bucket.residents == 0 && bucket.places == 0 {
+        if bucket.everywhere == 0 && bucket.resident_levels == 0 && bucket.place_levels == 0 {
             return None;
         }
         let values = values_for_entity::<E, T>(context, person);
         let factor_for = |scope: ScopeKey| -> Option<f64> {
-            let factors = self.entries.get(&(scope, values))?;
+            let (_, factors) = self.entries.get(&(scope, values))?;
             let applies = match read.attempt {
                 None => !is_per_attempt(scope, factors),
                 Some(attempt) => is_per_attempt(scope, factors) && factors.covers(attempt.through),
@@ -602,18 +626,33 @@ impl<E: Entity, T: PropertyList<E> + Eq + Hash> GroupTable<E> for PropertyTable<
             }
         };
         // Most specific active entry wins: place (innermost first), then
-        // resident (innermost first), then everywhere.
-        if bucket.places > 0 {
+        // resident (innermost first), then everywhere. Only probe levels that
+        // actually have entries in this table.
+        if bucket.place_levels != 0 {
             if let Some(attempt) = read.attempt {
-                for region in regions_innermost_first(&attempt.place) {
+                for level in (0..MAX_REGION_LEVELS).rev() {
+                    if bucket.place_levels & (1 << level) == 0 {
+                        continue;
+                    }
+                    let region = attempt.place[level];
+                    if region == NO_REGION {
+                        continue;
+                    }
                     if let Some(factor) = factor_for(ScopeKey::Places(region)) {
                         return Some(factor);
                     }
                 }
             }
         }
-        if bucket.residents > 0 {
-            for region in regions_innermost_first(read.residence) {
+        if bucket.resident_levels != 0 {
+            for level in (0..MAX_REGION_LEVELS).rev() {
+                if bucket.resident_levels & (1 << level) == 0 {
+                    continue;
+                }
+                let region = read.residence[level];
+                if region == NO_REGION {
+                    continue;
+                }
                 if let Some(factor) = factor_for(ScopeKey::Residents(region)) {
                     return Some(factor);
                 }
@@ -630,7 +669,7 @@ impl<E: Entity, T: PropertyList<E> + Eq + Hash> GroupTable<E> for PropertyTable<
     fn infectiousness_bound(&self) -> f64 {
         // At most one entry in this table applies to a person at any time.
         let mut bound: f64 = 1.0;
-        for ((scope, _), factors) in &self.entries {
+        for ((scope, _), (_, factors)) in &self.entries {
             // One read per attempt is at most 1 and is not in the forecast.
             if is_per_attempt(*scope, factors) {
                 continue;
@@ -683,12 +722,14 @@ impl<E: Entity> Default for GroupModifiers<E> {
 impl<E: Entity> GroupModifiers<E> {
     /// Set what `kind` does to people whose properties equal `values`, per
     /// region of `effect` if it names any, replacing earlier entries. A
-    /// neutral `effect` removes them. `D` is the model's details type.
+    /// neutral `effect` removes them. `levels` holds the region depth of each
+    /// region in `effect.regions()`, and `D` is the model's details type.
     pub(super) fn set<T: PropertyList<E> + Eq + Hash, D: 'static>(
         &mut self,
         kind: ModifierKey,
         values: T,
         effect: TransmissionModifier,
+        levels: &[usize],
     ) {
         effect.assert_valid();
         if let Some(by_details) = &effect.factors.by_details {
@@ -735,8 +776,9 @@ impl<E: Entity> GroupModifiers<E> {
                 self.tables.len() - 1
             });
             let table = Self::entries::<T>(&mut self.tables[position]);
-            for scope in scope_keys {
-                table.insert(scope, values, effect.factors.clone());
+            for (index, scope) in scope_keys.into_iter().enumerate() {
+                let level = levels.get(index).copied().unwrap_or(0);
+                table.insert(scope, level, values, effect.factors.clone());
             }
             self.tables[position].flags = self.tables[position].table.flags();
         }

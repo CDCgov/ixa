@@ -9,7 +9,7 @@ use crate::core_epi::group_modifiers::{
 };
 use crate::core_epi::modifier_kinds::{ActiveModifiers, ModifierKey, ModifierKind};
 use crate::core_epi::rate::{AnyInfectionRate, InvertibleRate, TransformedInvertibleRateFn};
-use crate::core_epi::regions::{region_path, RegionId, NO_PATH};
+use crate::core_epi::regions::{region_depth, region_path, RegionId, NO_PATH};
 use crate::core_epi::settings::{region_of_setting, SettingKind};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property_list::PropertyList;
@@ -928,9 +928,15 @@ where
         modifier: K,
         effect: TransmissionModifier,
     ) {
+        let context: &Context = self.as_ref();
+        let levels: SmallVec<[usize; 8]> = effect
+            .regions()
+            .iter()
+            .map(|&region| region_depth(context, region))
+            .collect();
         state_mut::<M, _>(self)
             .group_modifiers
-            .set::<T, Self::Details>(modifier.key(), target.into_inner(), effect);
+            .set::<T, Self::Details>(modifier.key(), target.into_inner(), effect, &levels);
         refresh_group_bound::<M, _>(self);
     }
 

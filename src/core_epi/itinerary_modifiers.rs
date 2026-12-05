@@ -9,7 +9,7 @@ use std::ops::{Bound, RangeBounds};
 use crate::core_epi::group_modifiers::parse_time_range;
 use crate::core_epi::modifier_kinds::ModifierKey;
 use crate::core_epi::regions::{
-    entity_region_path, region_path, regions_innermost_first, RegionId, RegionPath, NO_PATH,
+    entity_region_path, region_path, RegionId, RegionPath, MAX_REGION_LEVELS, NO_PATH, NO_REGION,
 };
 use crate::core_epi::settings::{region_of_setting, Itinerary, SettingKind, MAX_SETTINGS};
 use crate::entity::property_list::{values_for_entity, PropertyList};
@@ -35,15 +35,15 @@ pub struct ItineraryModifier<S: SettingKind> {
 struct Effect {
     /// `redirects[from][to]` is the share of `from` moved to `to`.
     redirects: [[f64; MAX_SETTINGS]; MAX_SETTINGS],
+    /// Bitmask of `from` settings with at least one non-zero redirect.
+    from_mask: u8,
     /// Simulation-time window when this entry is active.
     active: (Bound<f64>, Bound<f64>),
 }
 
 impl Effect {
     fn is_neutral(&self) -> bool {
-        self.redirects
-            .iter()
-            .all(|row| row.iter().all(|&share| share == 0.0))
+        self.from_mask == 0
     }
 }
 
@@ -80,6 +80,7 @@ impl<S: SettingKind> ItineraryModifier<S> {
         Self {
             effect: Effect {
                 redirects: [[0.0; MAX_SETTINGS]; MAX_SETTINGS],
+                from_mask: 0,
                 active: (Bound::Unbounded, Bound::Unbounded),
             },
             scope: Scope::Everywhere,
@@ -111,6 +112,7 @@ impl<S: SettingKind> ItineraryModifier<S> {
             sum <= 1.0 + 1e-12,
             "redirects out of {from:?} sum to {sum}, exceeding 1.0"
         );
+        self.effect.from_mask |= 1 << from.index();
         self
     }
 
@@ -170,6 +172,13 @@ impl<S: SettingKind> ItineraryModifier<S> {
         self
     }
 
+    pub(super) fn regions(&self) -> &[RegionId] {
+        match &self.scope {
+            Scope::Everywhere => &[],
+            Scope::Residents(regions) | Scope::SettingPlace { regions, .. } => regions,
+        }
+    }
+
     fn scope_keys(&self) -> Vec<ScopeKey> {
         match &self.scope {
             Scope::Everywhere => vec![ScopeKey::Everywhere],
@@ -202,52 +211,84 @@ trait ItineraryTable<S: SettingKind> {
         person: EntityId<S::Entity>,
         read: Read,
         combined: &mut [[f64; MAX_SETTINGS]; MAX_SETTINGS],
-    ) -> bool;
+        combined_from_mask: &mut u8,
+    );
     fn has_residents(&self) -> bool;
     fn setting_place_mask(&self) -> u8;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 struct PropertyTable<T> {
-    entries: HashMap<(ScopeKey, T), Effect>,
+    entries: HashMap<(ScopeKey, T), (usize, Effect)>,
     everywhere_entries: usize,
-    resident_entries: usize,
-    setting_place_counts: [usize; MAX_SETTINGS],
+    residents_by_level: [usize; MAX_REGION_LEVELS],
+    resident_levels: u8,
+    setting_place_counts: [[usize; MAX_REGION_LEVELS]; MAX_SETTINGS],
+    setting_place_levels: [u8; MAX_SETTINGS],
+    place_mask: u8,
 }
 
 impl<T: Eq + Hash> PropertyTable<T> {
-    fn adjust(&mut self, scope: ScopeKey, delta: isize) {
+    fn adjust(&mut self, scope: ScopeKey, level: usize, delta: isize) {
         let bump = |count: &mut usize| *count = count.checked_add_signed(delta).unwrap();
         match scope {
             ScopeKey::Everywhere => bump(&mut self.everywhere_entries),
-            ScopeKey::Residents(_) => bump(&mut self.resident_entries),
+            ScopeKey::Residents(_) => {
+                bump(&mut self.residents_by_level[level]);
+                if self.residents_by_level[level] > 0 {
+                    self.resident_levels |= 1 << level;
+                } else {
+                    self.resident_levels &= !(1 << level);
+                }
+            }
             ScopeKey::SettingPlace { setting, .. } => {
-                bump(&mut self.setting_place_counts[setting]);
+                bump(&mut self.setting_place_counts[setting][level]);
+                if self.setting_place_counts[setting][level] > 0 {
+                    self.setting_place_levels[setting] |= 1 << level;
+                } else {
+                    self.setting_place_levels[setting] &= !(1 << level);
+                }
+                if self.setting_place_levels[setting] != 0 {
+                    self.place_mask |= 1 << setting;
+                } else {
+                    self.place_mask &= !(1 << setting);
+                }
             }
         }
     }
 
-    fn insert(&mut self, scope: ScopeKey, values: T, effect: Effect) {
-        self.adjust(scope, 1);
-        if self.entries.insert((scope, values), effect).is_some() {
-            self.adjust(scope, -1);
+    fn insert(&mut self, scope: ScopeKey, level: usize, values: T, effect: Effect) {
+        self.adjust(scope, level, 1);
+        if let Some((old_level, _)) = self.entries.insert((scope, values), (level, effect)) {
+            self.adjust(scope, old_level, -1);
         }
     }
 
     fn remove(&mut self, scope: ScopeKey, values: T) {
-        if self.entries.remove(&(scope, values)).is_some() {
-            self.adjust(scope, -1);
+        if let Some((old_level, _)) = self.entries.remove(&(scope, values)) {
+            self.adjust(scope, old_level, -1);
         }
     }
+}
 
-    fn setting_place_mask(&self) -> u8 {
-        let mut mask = 0u8;
-        for (setting, &count) in self.setting_place_counts.iter().enumerate() {
-            if count > 0 {
-                mask |= 1 << setting;
+fn add_effect(
+    combined: &mut [[f64; MAX_SETTINGS]; MAX_SETTINGS],
+    combined_from_mask: &mut u8,
+    effect: &Effect,
+) {
+    let mut mask = effect.from_mask;
+    while mask != 0 {
+        let from = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let bit = 1 << from;
+        if *combined_from_mask & bit == 0 {
+            combined[from] = effect.redirects[from];
+            *combined_from_mask |= bit;
+        } else {
+            for (dst, &src) in combined[from].iter_mut().zip(&effect.redirects[from]) {
+                *dst += src;
             }
         }
-        mask
     }
 }
 
@@ -260,68 +301,71 @@ impl<S: SettingKind, T: PropertyList<S::Entity> + Eq + Hash> ItineraryTable<S>
         person: EntityId<S::Entity>,
         read: Read,
         combined: &mut [[f64; MAX_SETTINGS]; MAX_SETTINGS],
-    ) -> bool {
-        let place_mask = self.setting_place_mask();
-        if place_mask == 0 && self.resident_entries == 0 && self.everywhere_entries == 0 {
-            return false;
+        combined_from_mask: &mut u8,
+    ) {
+        if self.place_mask == 0 && self.resident_levels == 0 && self.everywhere_entries == 0 {
+            return;
         }
         let values = values_for_entity::<S::Entity, T>(context, person);
-        let active_at = |scope: ScopeKey| -> Option<&[[f64; MAX_SETTINGS]; MAX_SETTINGS]> {
-            let effect = self.entries.get(&(scope, values))?;
-            effect
-                .active
-                .contains(&read.now)
-                .then_some(&effect.redirects)
+        let active_at = |scope: ScopeKey| -> Option<&Effect> {
+            let (_, effect) = self.entries.get(&(scope, values))?;
+            effect.active.contains(&read.now).then_some(effect)
         };
-        let add = |combined: &mut [[f64; MAX_SETTINGS]; MAX_SETTINGS],
-                   redirects: &[[f64; MAX_SETTINGS]; MAX_SETTINGS]| {
-            for from in 0..MAX_SETTINGS {
-                for to in 0..MAX_SETTINGS {
-                    combined[from][to] += redirects[from][to];
-                }
-            }
-        };
-        if place_mask != 0 {
+        if self.place_mask != 0 {
             let mut matched_place = false;
-            for (setting, place) in read.setting_places.iter().enumerate() {
-                if place_mask & (1 << setting) == 0 {
-                    continue;
-                }
-                for region in regions_innermost_first(place) {
-                    if let Some(redirects) = active_at(ScopeKey::SettingPlace { setting, region }) {
-                        add(combined, redirects);
+            let mut mask = self.place_mask;
+            while mask != 0 {
+                let setting = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let levels = self.setting_place_levels[setting];
+                let place = &read.setting_places[setting];
+                for level in (0..MAX_REGION_LEVELS).rev() {
+                    if levels & (1 << level) == 0 {
+                        continue;
+                    }
+                    let region = place[level];
+                    if region == NO_REGION {
+                        continue;
+                    }
+                    if let Some(effect) = active_at(ScopeKey::SettingPlace { setting, region }) {
+                        add_effect(combined, combined_from_mask, effect);
                         matched_place = true;
                         break;
                     }
                 }
             }
             if matched_place {
-                return true;
+                return;
             }
         }
-        if self.resident_entries > 0 {
-            for region in regions_innermost_first(read.residence) {
-                if let Some(redirects) = active_at(ScopeKey::Residents(region)) {
-                    add(combined, redirects);
-                    return true;
+        if self.resident_levels != 0 {
+            for level in (0..MAX_REGION_LEVELS).rev() {
+                if self.resident_levels & (1 << level) == 0 {
+                    continue;
+                }
+                let region = read.residence[level];
+                if region == NO_REGION {
+                    continue;
+                }
+                if let Some(effect) = active_at(ScopeKey::Residents(region)) {
+                    add_effect(combined, combined_from_mask, effect);
+                    return;
                 }
             }
         }
         if self.everywhere_entries > 0 {
-            if let Some(redirects) = active_at(ScopeKey::Everywhere) {
-                add(combined, redirects);
-                return true;
+            if let Some(effect) = active_at(ScopeKey::Everywhere) {
+                add_effect(combined, combined_from_mask, effect);
             }
         }
-        false
     }
 
     fn has_residents(&self) -> bool {
-        self.resident_entries > 0
+        self.resident_levels != 0
     }
 
     fn setting_place_mask(&self) -> u8 {
-        PropertyTable::setting_place_mask(self)
+        self.place_mask
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -363,6 +407,7 @@ impl<S: SettingKind> ItineraryModifiers<S> {
         kind: ModifierKey,
         values: T,
         modifier: ItineraryModifier<S>,
+        levels: &[usize],
     ) {
         let scope_keys = modifier.scope_keys();
         if scope_keys.is_empty() {
@@ -392,15 +437,19 @@ impl<S: SettingKind> ItineraryModifiers<S> {
                     table: Box::new(PropertyTable::<T> {
                         entries: HashMap::default(),
                         everywhere_entries: 0,
-                        resident_entries: 0,
-                        setting_place_counts: [0; MAX_SETTINGS],
+                        residents_by_level: [0; MAX_REGION_LEVELS],
+                        resident_levels: 0,
+                        setting_place_counts: [[0; MAX_REGION_LEVELS]; MAX_SETTINGS],
+                        setting_place_levels: [0; MAX_SETTINGS],
+                        place_mask: 0,
                     }),
                 });
                 self.tables.len() - 1
             });
             let table = Self::entries::<T>(&mut self.tables[position]);
-            for scope in scope_keys {
-                table.insert(scope, values, modifier.effect.clone());
+            for (index, scope) in scope_keys.into_iter().enumerate() {
+                let level = levels.get(index).copied().unwrap_or(0);
+                table.insert(scope, level, values, modifier.effect.clone());
             }
         }
         self.refresh_flags();
@@ -451,13 +500,12 @@ impl<S: SettingKind> ItineraryModifiers<S> {
             NO_PATH
         };
         let mut setting_places = [NO_PATH; MAX_SETTINGS];
-        if self.setting_place_mask != 0 {
-            for (setting, slot) in setting_places.iter_mut().enumerate() {
-                if self.setting_place_mask & (1 << setting) != 0 {
-                    let place = region_of_setting(context, person, S::from_index(setting));
-                    *slot = region_path(context, place);
-                }
-            }
+        let mut place_mask = self.setting_place_mask;
+        while place_mask != 0 {
+            let setting = place_mask.trailing_zeros() as usize;
+            place_mask &= place_mask - 1;
+            let place = region_of_setting(context, person, S::from_index(setting));
+            setting_places[setting] = region_path(context, place);
         }
         let read = Read {
             now: context.get_current_time(),
@@ -465,11 +513,17 @@ impl<S: SettingKind> ItineraryModifiers<S> {
             setting_places: &setting_places,
         };
         let mut combined = [[0.0; MAX_SETTINGS]; MAX_SETTINGS];
-        let mut any = false;
+        let mut combined_from_mask = 0u8;
         for table in &self.tables {
-            any |= table.table.accumulate(context, person, read, &mut combined);
+            table.table.accumulate(
+                context,
+                person,
+                read,
+                &mut combined,
+                &mut combined_from_mask,
+            );
         }
-        if !any {
+        if combined_from_mask == 0 {
             return base;
         }
         let base_ratios = base.ratios();
@@ -478,11 +532,13 @@ impl<S: SettingKind> ItineraryModifiers<S> {
             if weight == 0.0 {
                 continue;
             }
+            if combined_from_mask & (1 << from) == 0 {
+                ratios[from] += weight;
+                continue;
+            }
             let row = &combined[from];
             let sum: f64 = row.iter().sum();
-            if sum == 0.0 {
-                ratios[from] += weight;
-            } else if sum <= 1.0 {
+            if sum <= 1.0 {
                 ratios[from] += weight * (1.0 - sum);
                 for (to, &share) in row.iter().enumerate() {
                     if share > 0.0 {

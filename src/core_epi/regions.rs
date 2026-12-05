@@ -13,7 +13,7 @@ use crate::{define_data_plugin, Context, ContextBase, HashMap};
 /// Most levels a region can be nested, the outermost included.
 pub const MAX_REGION_LEVELS: usize = 4;
 
-const NO_REGION: u32 = u32::MAX;
+pub(super) const NO_REGION: u32 = u32::MAX;
 
 /// A region and the regions it is inside, outermost first, padded with
 /// `NO_REGION`.
@@ -169,9 +169,9 @@ pub(super) fn entity_region_path<E: Entity>(context: &Context, entity: EntityId<
     }
 }
 
-/// The regions on `path`, innermost first.
-pub(super) fn regions_innermost_first(path: &RegionPath) -> impl Iterator<Item = u32> + '_ {
-    path.iter().rev().copied().skip_while(|&id| id == NO_REGION)
+/// How deep `region` is nested: 0 for an outermost one.
+pub(super) fn region_depth(context: &Context, region: RegionId) -> usize {
+    context.get_data(RegionsPlugin).level(region)
 }
 
 /// Regions of a context, shared by every model on it.

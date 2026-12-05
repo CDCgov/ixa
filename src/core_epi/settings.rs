@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 use crate::core_epi::itinerary_modifiers::{ItineraryModifier, ItineraryModifiers};
 use crate::core_epi::modifier_kinds::ModifierKind;
-use crate::core_epi::regions::{RegionId, RegionsExt};
+use crate::core_epi::regions::{region_depth, RegionId, RegionsExt};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
 use crate::entity::property_list::PropertyList;
@@ -1144,9 +1144,18 @@ pub trait SettingsExt:
         modifier: K,
         effect: ItineraryModifier<S>,
     ) {
-        S::store_mut(self)
-            .itinerary_modifiers
-            .set(modifier.key(), target.into_inner(), effect);
+        let context: &Context = self.as_ref();
+        let levels: SmallVec<[usize; 8]> = effect
+            .regions()
+            .iter()
+            .map(|&region| region_depth(context, region))
+            .collect();
+        S::store_mut(self).itinerary_modifiers.set(
+            modifier.key(),
+            target.into_inner(),
+            effect,
+            &levels,
+        );
     }
 
     /// Clear every itinerary modifier entry of `modifier` for setting type
