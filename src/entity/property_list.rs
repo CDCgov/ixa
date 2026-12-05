@@ -136,6 +136,14 @@ impl<E: Entity + Copy> PropertyInitializationList<E> for E {}
 //     }
 // }
 
+/// The values of the properties in `PL` that `entity_id` has now.
+pub(crate) fn values_for_entity<E: Entity, PL: PropertyList<E>>(
+    context: &Context,
+    entity_id: EntityId<E>,
+) -> PL {
+    PL::get_values_for_entity(context, entity_id)
+}
+
 // A single `Property` tuple is a `PropertyList` of length 1. This supports internal tuple
 // machinery, but naked tuples are not accepted directly by `add_entity`.
 impl<E: Entity, P: Property<E>> PropertyListInternal<E> for (P,) {
