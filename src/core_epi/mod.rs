@@ -22,6 +22,7 @@
 
 pub mod group_modifiers;
 pub mod infection_manager;
+pub mod itinerary_modifiers;
 pub mod modifier_kinds;
 pub mod prelude;
 pub mod rate;
@@ -34,6 +35,7 @@ pub use group_modifiers::{ModifierValue, TransmissionModifier};
 pub use infection_manager::{
     InfectionManager, InfectiousnessAssignedEvent, PastInfection, RateAssignment,
 };
+pub use itinerary_modifiers::ItineraryModifier;
 pub use modifier_kinds::{ActiveModifiers, ModifierId, ModifierKind, ModifiersExt};
 pub use rate::{
     AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InvertibleRate, TransformedInvertibleRateFn,

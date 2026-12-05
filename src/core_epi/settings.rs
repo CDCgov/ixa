@@ -15,14 +15,20 @@ use std::marker::PhantomData;
 
 use smallvec::SmallVec;
 
+use crate::core_epi::itinerary_modifiers::{ItineraryModifier, ItineraryModifiers};
+use crate::core_epi::modifier_kinds::ModifierKind;
 use crate::core_epi::regions::RegionId;
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
+use crate::entity::property_list::PropertyList;
 use crate::entity::{Entity, EntityId};
 use crate::hashing::one_shot_128;
 use crate::rand::{Rng, RngExt};
 use crate::random::sample_single_excluding;
-use crate::{define_rng, Context, ContextBase, ContextEntitiesExt, ContextRandomExt, HashMap};
+use crate::{
+    define_rng, Context, ContextBase, ContextEntitiesExt, ContextRandomExt, EntityPropertyTuple,
+    HashMap,
+};
 
 define_rng!(CoreEpiSettingsRng);
 
@@ -246,6 +252,17 @@ impl<S: SettingKind> Itinerary<S> {
             .filter(|&(_, &ratio)| ratio > 0.0)
             .map(|(index, &ratio)| (S::from_index(index), ratio))
     }
+
+    pub(super) fn ratios(&self) -> &[f64; MAX_SETTINGS] {
+        &self.ratios
+    }
+
+    pub(super) fn from_ratios(ratios: [f64; MAX_SETTINGS]) -> Self {
+        Self {
+            ratios,
+            kind: PhantomData,
+        }
+    }
 }
 
 type IndividualFn<S> = Box<dyn Fn(&Context, EntityId<<S as SettingKind>::Entity>) -> Itinerary<S>>;
@@ -421,6 +438,9 @@ pub struct SettingsStore<S: SettingKind> {
     /// Bit per kind index: kinds the person was explicitly deactivated in via
     /// [`SettingsExt::deactivate_setting_member`].
     inactive: EntityMap<S::Entity, u8>,
+    /// Group- and region-scoped modifiers applied on top of each person's
+    /// itinerary.
+    itinerary_modifiers: ItineraryModifiers<S>,
 }
 
 impl<S: SettingKind> Default for SettingsStore<S> {
@@ -440,6 +460,7 @@ impl<S: SettingKind> SettingsStore<S> {
             assignment: None,
             itineraries: EntityMap::new(),
             inactive: EntityMap::new(),
+            itinerary_modifiers: ItineraryModifiers::default(),
         }
     }
 
@@ -570,10 +591,16 @@ impl<S: SettingKind> SettingsStore<S> {
     }
 
     fn itinerary(&self, context: &Context, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
-        self.itineraries
+        let base = self
+            .itineraries
             .get(person)
             .copied()
-            .or_else(|| Some(self.assignment.as_ref()?.resolve(context, person)))
+            .or_else(|| Some(self.assignment.as_ref()?.resolve(context, person)))?;
+        if self.itinerary_modifiers.is_empty() {
+            Some(base)
+        } else {
+            Some(self.itinerary_modifiers.apply(context, person, base))
+        }
     }
 
     fn is_inactive(&self, person: EntityId<S::Entity>, setting: S) -> bool {
@@ -1046,9 +1073,38 @@ pub trait SettingsExt:
         }
     }
 
-    /// `person`'s itinerary: their own, else the assignment's, else `None`.
+    /// `person`'s itinerary now: their override or assignment, with any active
+    /// itinerary modifiers applied, else `None`.
     fn itinerary<S: SettingKind>(&self, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
         S::store(self).itinerary(self.as_ref(), person)
+    }
+
+    /// Set what `modifier` redirects in the [`Itinerary`] of everyone whose
+    /// properties equal `target` (`with!(Person, AcceptsClosure(true))`, or
+    /// `with!(Person)` for everyone), within the regions and time window
+    /// `effect` names. Setting an empty [`ItineraryModifier`] clears that
+    /// entry.
+    fn set_itinerary_modifier_for<
+        S: SettingKind,
+        K: ModifierKind,
+        T: PropertyList<S::Entity> + Eq + Hash,
+    >(
+        &mut self,
+        target: EntityPropertyTuple<S::Entity, T>,
+        modifier: K,
+        effect: ItineraryModifier<S>,
+    ) {
+        S::store_mut(self)
+            .itinerary_modifiers
+            .set(modifier.key(), target.into_inner(), effect);
+    }
+
+    /// Clear every itinerary modifier entry of `modifier` for setting type
+    /// `S`, across all property targets and regions.
+    fn clear_itinerary_modifier<S: SettingKind, K: ModifierKind>(&mut self, modifier: K) {
+        S::store_mut(self)
+            .itinerary_modifiers
+            .clear_kind(modifier.key());
     }
 
     /// Factor on `person`'s intrinsic infectiousness for an attempt in

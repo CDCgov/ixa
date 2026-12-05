@@ -33,8 +33,8 @@
 
 pub use super::{
     ActiveModifiers, AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InfectionManager,
-    InfectiousnessAssignedEvent, InvertibleRate, Itinerary, ItineraryAssignment, ModifierId,
-    ModifierKind, ModifierValue, ModifiersExt, PastInfection, RateAssignment, RegionId,
+    InfectiousnessAssignedEvent, InvertibleRate, Itinerary, ItineraryAssignment, ItineraryModifier,
+    ModifierId, ModifierKind, ModifierValue, ModifiersExt, PastInfection, RateAssignment, RegionId,
     RegionLevel, RegionsExt, SettingGroupId, SettingKind, SettingsExt, StepFn,
     TransformedInvertibleRateFn, TransmissionManager, TransmissionModifier, MAX_REGION_LEVELS,
     MAX_SETTINGS,
