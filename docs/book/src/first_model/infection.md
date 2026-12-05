@@ -57,8 +57,8 @@ about our model:
 
 - `type Entity = Person` says who gets infected. `core_epi` does not define a
   person; it uses the entity from our people module.
-- `type Details = ()` says that an infection carries no extra data. A model with
-  several variants of a disease would record the variant here.
+- `type Details = ()` says that an infection carries no extra data. Details
+  can carry extra information about this particular infection instance.
 
 ### How infectious is a person?
 
@@ -72,7 +72,7 @@ Two ways we could model infectiousness:
 
 #### 1. Constant infectiousness over a constant infectious period
 
-Every infected person makes `infectiousness` attempts per day for the same
+Every infected person makes an average of `infectiousness` attempts per day for the same
 `infectious_period` days and none afterwards. `ConstantRateFn::new(rate, duration)`
 expresses that directly, and `.into()` converts it to the `RateAssignment` the
 method returns:
