@@ -191,7 +191,7 @@ filters, which means we want to sample from everyone. If we wanted to, we could
 pass filters with the `with!` macro (e.g.,
 `with!(Person, Region("California"))`).
 
-Add `infection::init(context);` to `main.rs` after `people::init(context);`: the
+Add `infection::init(&mut context);` to `main.rs` after `people::init(&mut context);`: the
 people have to exist before we can infect any of them.
 
 Notice how little this module knows about the rest of the model. It reads the

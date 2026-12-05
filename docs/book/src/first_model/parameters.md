@@ -140,7 +140,7 @@ yet. For now, add the ones for `parameters`:
 1. `mod parameters;` tells the compiler that the `parameters` module is attached
    to the `main` module (that is, `main.rs`). Your IDE might have added this
    line for you.
-2. `parameters::init(context)` initializes the module. It comes first because
+2. `parameters::init(&mut context)` initializes the module. It comes first because
    every other module reads the parameters. If it returns an error, for example
    because `parameters.toml` is missing, the `.expect(...)` stops the program
    with a message.

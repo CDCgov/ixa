@@ -57,7 +57,7 @@ special "don't care" variable `_` (underscore), which just throws the value
 away.
 
 In `src/main.rs`, add `mod people;` next to `mod parameters;`, and
-`people::init(context);` after the parameters are initialized.
+`people::init(&mut context);` after the parameters are initialized.
 
 ## Imports
 
