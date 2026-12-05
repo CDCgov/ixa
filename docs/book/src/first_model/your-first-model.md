@@ -17,18 +17,18 @@ just a starting point. It is _not_ intended to be:
 
 ## Our Abstract Model
 
-We introduce modeling in Ixa by implementing the classic
+We introduce modeling in Ixa by implementing an equivalent of the classic
 [SIR model](<https://en.wikipedia.org/wiki/Compartmental_models_(epidemiology)#The_SIR_model>)
-of a disease that passes from person to person. Each person is in one of three
-states: **susceptible**, **infected** or **recovered**.
+of a disease that passes from person to person:
 
+- We start with a homogeneous population.
 - A few people are infected at the start of the simulation.
-- An infected person is infectious. While they are, they make infection attempts
+- While a person is infectious, they make infection attempts
   at a constant rate, and each attempt is aimed at another person chosen
   uniformly at random from the whole population. If that person is susceptible,
   they become infected.
-- An infected person recovers after an exponentially distributed time. A
-  recovered person is no longer infectious and cannot be infected again.
+- An infected person is infected for an exponentially distributed duration.
+  After this period of time, they are no longer infectious and cannot be infected again.
 
 The outbreak grows while there are plenty of susceptible people to infect and
 dies out once most attempts land on people who have already been infected.
