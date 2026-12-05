@@ -21,7 +21,7 @@ use crate::core_epi::regions::{region_depth, RegionId, RegionsExt};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
 use crate::entity::property_list::PropertyList;
-use crate::entity::{Entity, EntityId};
+use crate::entity::{Entity, EntityId, PopulationIterator};
 use crate::hashing::one_shot_128;
 use crate::rand::{Rng, RngExt};
 use crate::random::sample_single_excluding;
@@ -195,6 +195,46 @@ impl<S> SettingGroupId<S> {
         Self {
             index,
             kind: PhantomData,
+        }
+    }
+}
+
+/// Zero-allocation iterator over the members of a setting group, returned by
+/// [`SettingsExt::setting_group_members_iter`] and
+/// [`SettingsExt::setting_group_active_members_iter`].
+pub struct SettingGroupMembers<'a, S: SettingKind> {
+    inner: SettingGroupMembersInner<'a, S>,
+}
+
+enum SettingGroupMembersInner<'a, S: SettingKind> {
+    List(std::slice::Iter<'a, u32>),
+    Population {
+        store: &'a SettingsStore<S>,
+        setting: S,
+        iter: PopulationIterator<S::Entity>,
+    },
+}
+
+impl<S: SettingKind> Iterator for SettingGroupMembers<'_, S> {
+    type Item = EntityId<S::Entity>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            SettingGroupMembersInner::List(iter) => {
+                iter.next().map(|&index| EntityId::new(index as usize))
+            }
+            SettingGroupMembersInner::Population {
+                store,
+                setting,
+                iter,
+            } => iter.find(|&person| store.member(person, *setting).group == NO_GROUP),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.inner {
+            SettingGroupMembersInner::List(iter) => iter.size_hint(),
+            SettingGroupMembersInner::Population { iter, .. } => (0, iter.size_hint().1),
         }
     }
 }
@@ -599,17 +639,9 @@ impl<S: SettingKind> SettingsStore<S> {
         }
     }
 
-    fn itinerary(&self, context: &Context, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
-        let base = self
-            .itineraries
-            .get(person)
-            .copied()
-            .or_else(|| Some(self.assignment.as_ref()?.resolve(context, person)))?;
-        if self.itinerary_modifiers.is_empty() {
-            return Some(base);
-        }
-        // Mask out settings `person` has no group in before redirecting, so
-        // phantom weights from a global itinerary are not moved into active
+    fn mask_base(&self, person: EntityId<S::Entity>, base: Itinerary<S>) -> Itinerary<S> {
+        // Mask out settings `person` has no group in, so phantom weights from
+        // a global itinerary are not exposed or redirected into active
         // settings. If `person` belongs to no groups at all, keep `base`.
         let mut masked = [0.0; MAX_SETTINGS];
         let mut sum = 0.0;
@@ -619,7 +651,7 @@ impl<S: SettingKind> SettingsStore<S> {
                 sum += ratio;
             }
         }
-        let effective_base = if sum > 0.0 {
+        if sum > 0.0 {
             if (sum - 1.0).abs() > f64::EPSILON {
                 for ratio in &mut masked {
                     *ratio /= sum;
@@ -628,11 +660,44 @@ impl<S: SettingKind> SettingsStore<S> {
             Itinerary::from_ratios(masked)
         } else {
             base
-        };
-        Some(
-            self.itinerary_modifiers
-                .apply(context, person, effective_base),
-        )
+        }
+    }
+
+    fn base_itinerary(
+        &self,
+        context: &Context,
+        person: EntityId<S::Entity>,
+    ) -> Option<Itinerary<S>> {
+        self.itineraries
+            .get(person)
+            .copied()
+            .or_else(|| Some(self.assignment.as_ref()?.resolve(context, person)))
+    }
+
+    fn itinerary(&self, context: &Context, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
+        let base = self.base_itinerary(context, person)?;
+        let masked = self.mask_base(person, base);
+        if self.itinerary_modifiers.is_empty() {
+            Some(masked)
+        } else {
+            Some(self.itinerary_modifiers.apply(context, person, masked))
+        }
+    }
+
+    /// Hot-path itinerary for sampling and multiplier reads that already
+    /// filter by `group_of`: skips masking when no itinerary modifiers exist.
+    fn itinerary_for_sampling(
+        &self,
+        context: &Context,
+        person: EntityId<S::Entity>,
+    ) -> Option<Itinerary<S>> {
+        let base = self.base_itinerary(context, person)?;
+        if self.itinerary_modifiers.is_empty() {
+            Some(base)
+        } else {
+            let masked = self.mask_base(person, base);
+            Some(self.itinerary_modifiers.apply(context, person, masked))
+        }
     }
 
     fn is_inactive(&self, person: EntityId<S::Entity>, setting: S) -> bool {
@@ -794,6 +859,17 @@ impl<S: SettingKind> SettingsStore<S> {
         setting: S,
     ) -> Option<EntityId<S::Entity>> {
         let group = self.group_of(person, setting)?;
+        self.sample_contact_in_group(context, rng, person, setting, group)
+    }
+
+    fn sample_contact_in_group<R: Rng>(
+        &self,
+        context: &Context,
+        rng: &mut R,
+        person: EntityId<S::Entity>,
+        setting: S,
+        group: u32,
+    ) -> Option<EntityId<S::Entity>> {
         if self.is_population_group(setting, group) {
             let population = context.get_entity_count::<S::Entity>();
             if self.population_group_size(setting, population) <= 1 {
@@ -1035,11 +1111,40 @@ pub trait SettingsExt:
         group
     }
 
+    /// The group of `setting` with external `key`, created in `region` on
+    /// first use. If a group for `key` already exists, returns it without
+    /// changing its region.
+    fn setting_group_for_key_in_region<S: SettingKind>(
+        &mut self,
+        setting: S,
+        key: impl Hash,
+        region: RegionId,
+    ) -> SettingGroupId<S> {
+        let hash = one_shot_128(&key);
+        if let Some(&index) = S::store(self).kinds[setting.index()].keys.get(&hash) {
+            return SettingGroupId::new(index);
+        }
+        let group = self.create_setting_group(setting);
+        S::store_mut(self).kinds[setting.index()]
+            .keys
+            .insert(hash, group.index);
+        self.set_setting_group_region(group, region);
+        group
+    }
+
     /// Reserve room for `n` more groups of `setting` created by key.
     fn reserve_setting_groups<S: SettingKind>(&mut self, setting: S, n: usize) {
         let store = S::store_mut(self);
         store.kinds[setting.index()].keys.reserve(n);
         store.groups.reserve(n);
+    }
+
+    /// Reserve room for `n` more people in the membership table of `S`.
+    /// Call after every setting kind has been declared or added.
+    fn reserve_setting_members<S: SettingKind>(&mut self, n: usize) {
+        let store = S::store_mut(self);
+        let stride = store.kinds.len();
+        store.memberships.reserve(n * stride);
     }
 
     /// The group of `setting` created for `key`, if any.
@@ -1203,26 +1308,56 @@ pub trait SettingsExt:
         S::store(self).group_of(person, setting).is_some()
     }
 
+    /// Zero-allocation iterator over all people assigned to `group` (both
+    /// active and inactive); for a population group, everyone without a list
+    /// group of that kind.
+    fn setting_group_members_iter<S: SettingKind>(
+        &self,
+        group: SettingGroupId<S>,
+    ) -> SettingGroupMembers<'_, S> {
+        let store = S::store(self);
+        let record = &store.groups[group.index as usize];
+        let setting = S::from_index(record.kind);
+        let inner = if store.is_population_group(setting, group.index) {
+            SettingGroupMembersInner::Population {
+                store,
+                setting,
+                iter: self.get_entity_iterator::<S::Entity>(),
+            }
+        } else {
+            SettingGroupMembersInner::List(record.members.iter())
+        };
+        SettingGroupMembers { inner }
+    }
+
+    /// Zero-allocation iterator over the currently active people in `group`;
+    /// for a population group, everyone without a list group of that kind.
+    fn setting_group_active_members_iter<S: SettingKind>(
+        &self,
+        group: SettingGroupId<S>,
+    ) -> SettingGroupMembers<'_, S> {
+        let store = S::store(self);
+        let record = &store.groups[group.index as usize];
+        let setting = S::from_index(record.kind);
+        let inner = if store.is_population_group(setting, group.index) {
+            SettingGroupMembersInner::Population {
+                store,
+                setting,
+                iter: self.get_entity_iterator::<S::Entity>(),
+            }
+        } else {
+            SettingGroupMembersInner::List(record.active_members().iter())
+        };
+        SettingGroupMembers { inner }
+    }
+
     /// All people assigned to `group` (both active and inactive); for a
     /// population group, everyone without a list group of that kind.
     fn setting_group_members<S: SettingKind>(
         &self,
         group: SettingGroupId<S>,
     ) -> Vec<EntityId<S::Entity>> {
-        let store = S::store(self);
-        let record = &store.groups[group.index as usize];
-        let setting = S::from_index(record.kind);
-        if store.is_population_group(setting, group.index) {
-            self.get_entity_iterator::<S::Entity>()
-                .filter(|&person| store.member(person, setting).group == NO_GROUP)
-                .collect()
-        } else {
-            record
-                .members
-                .iter()
-                .map(|&index| EntityId::new(index as usize))
-                .collect()
-        }
+        self.setting_group_members_iter(group).collect()
     }
 
     /// The currently active people in `group`; for a population group,
@@ -1231,20 +1366,7 @@ pub trait SettingsExt:
         &self,
         group: SettingGroupId<S>,
     ) -> Vec<EntityId<S::Entity>> {
-        let store = S::store(self);
-        let record = &store.groups[group.index as usize];
-        let setting = S::from_index(record.kind);
-        if store.is_population_group(setting, group.index) {
-            self.get_entity_iterator::<S::Entity>()
-                .filter(|&person| store.member(person, setting).group == NO_GROUP)
-                .collect()
-        } else {
-            record
-                .active_members()
-                .iter()
-                .map(|&index| EntityId::new(index as usize))
-                .collect()
-        }
+        self.setting_group_active_members_iter(group).collect()
     }
 
     /// `person`'s group of `setting`, if they are in one now.
@@ -1362,12 +1484,22 @@ pub trait SettingsExt:
             .unwrap_or(0.0)
     }
 
+    /// Current density multiplier `(n - 1)^alpha` of `group`.
+    fn setting_group_multiplier<S: SettingKind>(&self, group: SettingGroupId<S>) -> f64 {
+        let store = S::store(self);
+        let setting = S::from_index(store.groups[group.index as usize].kind);
+        let population = self.get_entity_count::<S::Entity>();
+        store
+            .group_multipliers(group.index, setting, population)
+            .current
+    }
+
     /// Factor on `person`'s intrinsic infectiousness now, over all their
     /// settings: the itinerary weighted average of their groups' multipliers;
     /// 0 without an itinerary or any group.
     fn current_setting_multiplier<S: SettingKind>(&self, person: EntityId<S::Entity>) -> f64 {
         let store = S::store(self);
-        let Some(itinerary) = store.itinerary(self.as_ref(), person) else {
+        let Some(itinerary) = store.itinerary_for_sampling(self.as_ref(), person) else {
             return 0.0;
         };
         let population = self.get_entity_count::<S::Entity>();
@@ -1410,7 +1542,7 @@ pub trait SettingsExt:
     /// kinds they are in a group of. `None` without an itinerary or any group.
     fn sample_setting<S: SettingKind>(&self, person: EntityId<S::Entity>) -> Option<S> {
         let store = S::store(self);
-        let itinerary = store.itinerary(self.as_ref(), person)?;
+        let itinerary = store.itinerary_for_sampling(self.as_ref(), person)?;
         let mut ratios = [0.0; MAX_SETTINGS];
         for (setting, ratio) in itinerary.entries() {
             if store.group_of(person, setting).is_some() {
@@ -1422,12 +1554,40 @@ pub trait SettingsExt:
         })
     }
 
+    /// Draw where an attempt by `person` happens, returning the setting kind,
+    /// `person`'s active group in that setting, and that group's current
+    /// multiplier in a single store lookup. `None` without an itinerary or any
+    /// active group.
+    fn sample_setting_with_multiplier<S: SettingKind>(
+        &self,
+        person: EntityId<S::Entity>,
+    ) -> Option<(S, SettingGroupId<S>, f64)> {
+        let store = S::store(self);
+        let itinerary = store.itinerary_for_sampling(self.as_ref(), person)?;
+        let mut ratios = [0.0; MAX_SETTINGS];
+        let mut groups = [NO_GROUP; MAX_SETTINGS];
+        for (setting, ratio) in itinerary.entries() {
+            if let Some(group) = store.group_of(person, setting) {
+                let idx = setting.index();
+                ratios[idx] = ratio;
+                groups[idx] = group;
+            }
+        }
+        let setting: S = self.sample(CoreEpiSettingsRng, |rng| {
+            draw_setting(&ratios, rng.random())
+        })?;
+        let group = groups[setting.index()];
+        let population = self.get_entity_count::<S::Entity>();
+        let multiplier = store.group_multipliers(group, setting, population).current;
+        Some((setting, SettingGroupId::new(group), multiplier))
+    }
+
     /// Draw where an attempt by `person` happens, given that it happens: by
     /// itinerary ratio times the group's current multiplier. `None` without
     /// an itinerary, or when every multiplier is 0.
     fn sample_setting_by_rate<S: SettingKind>(&self, person: EntityId<S::Entity>) -> Option<S> {
         let store = S::store(self);
-        let itinerary = store.itinerary(self.as_ref(), person)?;
+        let itinerary = store.itinerary_for_sampling(self.as_ref(), person)?;
         let population = self.get_entity_count::<S::Entity>();
         let mut rates = [0.0; MAX_SETTINGS];
         for (setting, ratio) in itinerary.entries() {
@@ -1448,6 +1608,22 @@ pub trait SettingsExt:
         let store = S::store(self);
         self.sample(CoreEpiSettingsRng, |rng| {
             store.sample_contact(self.as_ref(), rng, person, setting)
+        })
+    }
+
+    /// A random active member of `group` (e.g. from
+    /// [`sample_setting_with_multiplier`](Self::sample_setting_with_multiplier)
+    /// or [`setting_group`](Self::setting_group)) other than `person`, or `None`
+    /// if there is nobody else active in `group`.
+    fn sample_setting_group_contact<S: SettingKind>(
+        &self,
+        person: EntityId<S::Entity>,
+        group: SettingGroupId<S>,
+    ) -> Option<EntityId<S::Entity>> {
+        let store = S::store(self);
+        let setting = S::from_index(store.groups[group.index as usize].kind);
+        self.sample(CoreEpiSettingsRng, |rng| {
+            store.sample_contact_in_group(self.as_ref(), rng, person, setting, group.index)
         })
     }
 }

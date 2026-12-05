@@ -469,6 +469,49 @@ fn bench_modifiers(c: &mut Criterion) {
         });
     });
 
+    // Clear itinerary modifiers to benchmark the evaluate_forecast hot path
+    // (unfused vs fused lookups).
+    context.clear_itinerary_modifier::<BenchSetting, _>(BenchMandate);
+    context.clear_itinerary_modifier::<BenchSetting, _>(BenchAdvisory);
+    group.bench_function("proposal_unfused_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                let ctx = black_box(&context);
+                let p = black_box(person);
+                if let Some(setting) = ctx.sample_setting::<BenchSetting>(p) {
+                    sum += ctx.setting_multiplier(p, setting);
+                    if let Some(contact) = ctx.sample_setting_contact(p, setting) {
+                        black_box(contact);
+                    }
+                    if let Some(group) = ctx.setting_group(p, setting) {
+                        black_box(group);
+                    }
+                }
+            }
+            sum
+        });
+    });
+    group.bench_function("proposal_fused_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                let ctx = black_box(&context);
+                let p = black_box(person);
+                if let Some((_setting, group, mult)) =
+                    ctx.sample_setting_with_multiplier::<BenchSetting>(p)
+                {
+                    sum += mult;
+                    if let Some(contact) = ctx.sample_setting_group_contact(p, group) {
+                        black_box(contact);
+                    }
+                    black_box(group);
+                }
+            }
+            sum
+        });
+    });
+
     group.finish();
 }
 

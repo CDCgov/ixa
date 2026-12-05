@@ -42,7 +42,8 @@ pub use rate::{
 };
 pub use regions::{RegionId, RegionLevel, RegionsExt, MAX_REGION_LEVELS};
 pub use settings::{
-    Itinerary, ItineraryAssignment, SettingGroupId, SettingKind, SettingsExt, MAX_SETTINGS,
+    Itinerary, ItineraryAssignment, SettingGroupId, SettingGroupMembers, SettingKind, SettingsExt,
+    MAX_SETTINGS,
 };
 pub use step_fn::StepFn;
 pub use transmission_manager::TransmissionManager;

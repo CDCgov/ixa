@@ -1066,6 +1066,13 @@ fn itinerary_modifiers_mask_out_non_member_settings_before_redirecting() {
     let school = context.create_setting_group(Setting::School);
     context.add_setting_member(school, student);
 
+    // Even before any itinerary modifier is registered, `itinerary()` masks out
+    // settings `adult` does not belong to.
+    let adult_before = context.itinerary::<Setting>(adult).unwrap();
+    assert!((adult_before.ratio(Setting::Home) - (1.0 / 3.0)).abs() < 1e-12);
+    assert_eq!(adult_before.ratio(Setting::School), 0.0);
+    assert!((adult_before.ratio(Setting::Work) - (2.0 / 3.0)).abs() < 1e-12);
+
     // Statewide School -> Home redirect must not shift phantom School weight for `adult`.
     context.set_itinerary_modifier_for(
         with!(Person),
@@ -1125,4 +1132,47 @@ fn keyed_deactivation_handles_overlapping_interventions_independently() {
     assert!(context.is_setting_member_active(person, Setting::Work));
     assert_eq!(context.setting_group_size(coworker, Setting::Work), 2);
     assert_eq!(context.setting_group_active_members(work).len(), 2);
+}
+
+#[test]
+fn setting_iterators_fused_sampling_and_bulk_helpers() {
+    let (mut context, [a, b, c]) = three_people();
+    let (_state, counties) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::Work, 1.0);
+    context.reserve_setting_members::<Setting>(3);
+
+    // `setting_group_for_key_in_region` sets region on creation and keeps it on reuse.
+    let home = context.setting_group_for_key_in_region(Setting::Home, "HH1", counties[0]);
+    let same_home = context.setting_group_for_key_in_region(Setting::Home, "HH1", counties[1]);
+    assert_eq!(home, same_home);
+    assert_eq!(context.setting_group_region(home), Some(counties[0]));
+
+    for person in [a, b, c] {
+        context.add_setting_member(home, person);
+    }
+    let pop_work = context.create_population_setting_group(Setting::Work);
+    context.deactivate_setting_member(c, Setting::Home);
+
+    let all: Vec<_> = context.setting_group_members_iter(home).collect();
+    let active: Vec<_> = context.setting_group_active_members_iter(home).collect();
+    assert_eq!(all.len(), 3);
+    assert_eq!(active.len(), 2);
+    assert!(!active.contains(&c));
+    assert_eq!(context.setting_group_members_iter(pop_work).count(), 3);
+    assert_eq!(
+        context.setting_group_active_members_iter(pop_work).count(),
+        3
+    );
+
+    // Fused sampling returns matching group and multiplier, and group contact draws another active member.
+    context.set_itinerary_assignment(Itinerary::new([(Setting::Home, 1.0)]));
+    let (setting, group, mult) = context
+        .sample_setting_with_multiplier::<Setting>(a)
+        .unwrap();
+    assert_eq!(setting, Setting::Home);
+    assert_eq!(group, home);
+    assert_eq!(mult, context.setting_group_multiplier(home));
+    assert_eq!(mult, 1.0);
+    assert_eq!(context.sample_setting_group_contact(a, home), Some(b));
 }

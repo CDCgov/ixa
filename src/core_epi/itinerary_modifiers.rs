@@ -6,6 +6,8 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 
+use smallvec::SmallVec;
+
 use crate::core_epi::group_modifiers::parse_time_range;
 use crate::core_epi::modifier_kinds::ModifierKey;
 use crate::core_epi::regions::{
@@ -201,17 +203,18 @@ impl<S: SettingKind> ItineraryModifier<S> {
 struct Read<'a> {
     now: f64,
     residence: &'a RegionPath,
-    setting_places: &'a [RegionPath; MAX_SETTINGS],
+    setting_places: Option<&'a [RegionPath; MAX_SETTINGS]>,
 }
 
+type MatchedEffects<'a> = SmallVec<[&'a Effect; 4]>;
+
 trait ItineraryTable<S: SettingKind> {
-    fn accumulate(
-        &self,
+    fn accumulate<'a>(
+        &'a self,
         context: &Context,
         person: EntityId<S::Entity>,
         read: Read,
-        combined: &mut [[f64; MAX_SETTINGS]; MAX_SETTINGS],
-        combined_from_mask: &mut u8,
+        matched: &mut MatchedEffects<'a>,
     );
     fn has_residents(&self) -> bool;
     fn setting_place_mask(&self) -> u8;
@@ -295,30 +298,29 @@ fn add_effect(
 impl<S: SettingKind, T: PropertyList<S::Entity> + Eq + Hash> ItineraryTable<S>
     for PropertyTable<T>
 {
-    fn accumulate(
-        &self,
+    fn accumulate<'a>(
+        &'a self,
         context: &Context,
         person: EntityId<S::Entity>,
         read: Read,
-        combined: &mut [[f64; MAX_SETTINGS]; MAX_SETTINGS],
-        combined_from_mask: &mut u8,
+        matched: &mut MatchedEffects<'a>,
     ) {
         if self.place_mask == 0 && self.resident_levels == 0 && self.everywhere_entries == 0 {
             return;
         }
         let values = values_for_entity::<S::Entity, T>(context, person);
-        let active_at = |scope: ScopeKey| -> Option<&Effect> {
+        let active_at = |scope: ScopeKey| -> Option<&'a Effect> {
             let (_, effect) = self.entries.get(&(scope, values))?;
             effect.active.contains(&read.now).then_some(effect)
         };
-        if self.place_mask != 0 {
+        if let Some(setting_places) = read.setting_places.filter(|_| self.place_mask != 0) {
             let mut matched_place = false;
             let mut mask = self.place_mask;
             while mask != 0 {
                 let setting = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let levels = self.setting_place_levels[setting];
-                let place = &read.setting_places[setting];
+                let place = &setting_places[setting];
                 for level in (0..MAX_REGION_LEVELS).rev() {
                     if levels & (1 << level) == 0 {
                         continue;
@@ -328,7 +330,7 @@ impl<S: SettingKind, T: PropertyList<S::Entity> + Eq + Hash> ItineraryTable<S>
                         continue;
                     }
                     if let Some(effect) = active_at(ScopeKey::SettingPlace { setting, region }) {
-                        add_effect(combined, combined_from_mask, effect);
+                        matched.push(effect);
                         matched_place = true;
                         break;
                     }
@@ -348,14 +350,14 @@ impl<S: SettingKind, T: PropertyList<S::Entity> + Eq + Hash> ItineraryTable<S>
                     continue;
                 }
                 if let Some(effect) = active_at(ScopeKey::Residents(region)) {
-                    add_effect(combined, combined_from_mask, effect);
+                    matched.push(effect);
                     return;
                 }
             }
         }
         if self.everywhere_entries > 0 {
             if let Some(effect) = active_at(ScopeKey::Everywhere) {
-                add_effect(combined, combined_from_mask, effect);
+                matched.push(effect);
             }
         }
     }
@@ -499,60 +501,79 @@ impl<S: SettingKind> ItineraryModifiers<S> {
         } else {
             NO_PATH
         };
-        let mut setting_places = [NO_PATH; MAX_SETTINGS];
-        let mut place_mask = self.setting_place_mask;
-        while place_mask != 0 {
-            let setting = place_mask.trailing_zeros() as usize;
-            place_mask &= place_mask - 1;
-            let place = region_of_setting(context, person, S::from_index(setting));
-            setting_places[setting] = region_path(context, place);
-        }
+        let mut setting_places_storage: Option<[RegionPath; MAX_SETTINGS]> = None;
+        let setting_places = if self.setting_place_mask != 0 {
+            let places = setting_places_storage.insert([NO_PATH; MAX_SETTINGS]);
+            let mut place_mask = self.setting_place_mask;
+            while place_mask != 0 {
+                let setting = place_mask.trailing_zeros() as usize;
+                place_mask &= place_mask - 1;
+                let place = region_of_setting(context, person, S::from_index(setting));
+                places[setting] = region_path(context, place);
+            }
+            Some(&*places)
+        } else {
+            None
+        };
         let read = Read {
             now: context.get_current_time(),
             residence: &residence,
-            setting_places: &setting_places,
+            setting_places,
         };
-        let mut combined = [[0.0; MAX_SETTINGS]; MAX_SETTINGS];
-        let mut combined_from_mask = 0u8;
+        let mut matched = MatchedEffects::new();
         for table in &self.tables {
-            table.table.accumulate(
-                context,
-                person,
-                read,
-                &mut combined,
-                &mut combined_from_mask,
-            );
+            table.table.accumulate(context, person, read, &mut matched);
         }
-        if combined_from_mask == 0 {
-            return base;
-        }
-        let base_ratios = base.ratios();
-        let mut ratios = [0.0; MAX_SETTINGS];
-        for (from, &weight) in base_ratios.iter().enumerate() {
-            if weight == 0.0 {
-                continue;
-            }
-            if combined_from_mask & (1 << from) == 0 {
-                ratios[from] += weight;
-                continue;
-            }
-            let row = &combined[from];
-            let sum: f64 = row.iter().sum();
-            if sum <= 1.0 {
-                ratios[from] += weight * (1.0 - sum);
-                for (to, &share) in row.iter().enumerate() {
-                    if share > 0.0 {
-                        ratios[to] += weight * share;
-                    }
+        match matched.as_slice() {
+            [] => base,
+            [effect] => apply_redirects(base, &effect.redirects, effect.from_mask),
+            effects => {
+                let mut combined = [[0.0; MAX_SETTINGS]; MAX_SETTINGS];
+                let mut combined_from_mask = 0u8;
+                for effect in effects {
+                    add_effect(&mut combined, &mut combined_from_mask, effect);
                 }
-            } else {
-                for (to, &share) in row.iter().enumerate() {
-                    if share > 0.0 {
-                        ratios[to] += weight * (share / sum);
-                    }
+                if combined_from_mask == 0 {
+                    base
+                } else {
+                    apply_redirects(base, &combined, combined_from_mask)
                 }
             }
         }
-        Itinerary::from_ratios(ratios)
     }
+}
+
+fn apply_redirects<S: SettingKind>(
+    base: Itinerary<S>,
+    redirects: &[[f64; MAX_SETTINGS]; MAX_SETTINGS],
+    from_mask: u8,
+) -> Itinerary<S> {
+    let base_ratios = base.ratios();
+    let mut ratios = [0.0; MAX_SETTINGS];
+    for (from, &weight) in base_ratios.iter().enumerate() {
+        if weight == 0.0 {
+            continue;
+        }
+        if from_mask & (1 << from) == 0 {
+            ratios[from] += weight;
+            continue;
+        }
+        let row = &redirects[from];
+        let sum: f64 = row.iter().sum();
+        if sum <= 1.0 {
+            ratios[from] += weight * (1.0 - sum);
+            for (to, &share) in row.iter().enumerate() {
+                if share > 0.0 {
+                    ratios[to] += weight * share;
+                }
+            }
+        } else {
+            for (to, &share) in row.iter().enumerate() {
+                if share > 0.0 {
+                    ratios[to] += weight * (share / sum);
+                }
+            }
+        }
+    }
+    Itinerary::from_ratios(ratios)
 }

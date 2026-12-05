@@ -547,9 +547,10 @@ To also remove compliant people from active group membership (so they do not
 receive incoming contacts there or count toward group size `n`), pair itinerary
 modifiers with `deactivate_setting_member_for(person, setting, kind)` and
 `activate_setting_member_for(person, setting, kind)`, using
-`setting_groups_in_region` and `setting_group_members` to find the affected
-members. Keying deactivation by `ModifierKind` keeps overlapping interventions
-independent.
+`setting_groups_in_region` and `setting_group_members` (or
+`setting_group_members_iter` to avoid per-group allocations) to find the
+affected members. Keying deactivation by `ModifierKind` keeps overlapping
+interventions independent.
 
 - **Precedence**: within the same `(kind, property list)` table, the most
   specific active scope wins (`where_setting_in` innermost-first per setting,
