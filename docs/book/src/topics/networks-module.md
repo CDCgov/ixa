@@ -88,6 +88,7 @@ Later implementation:
 - partitioning and metapopulation coupling;
 - hypergraphs and bipartite person-location networks;
 - lazy or implicit contact generation;
+- agent entry, membership initialization, and removal lifecycle hooks;
 - observation and inference models.
 
 Research roadmap:
@@ -705,6 +706,114 @@ and network parameters per patch. Travel edges may move agents between patches
 and return them later. Zero coupling should reproduce independent single-patch
 results.
 
+## Later implementation: agent lifecycle and network membership
+
+People and other agents can enter, change membership in, and "leave" a simulation
+while it is running. This is a later implementation area, after the core network
+representation, generation, event, and intervention pieces are established.
+The population or demographic module should own the event that creates or
+removes an agent; the network module should provide the operations that add the
+agent to networks, update its relationships, and stop its future contacts.
+
+### Births and newborn agents
+
+A birth should be treated as a sequence of coordinated events:
+
+1. The population module creates a new agent with a new, never-reused stable
+   identifier, birth time, and initial attributes.
+2. The demographic or maternal-health module records the mother and, where
+   appropriate, another parent or caregiver.
+3. The network module adds the newborn to relevant networks and locations.
+4. A maternal-child relationship is created with a start time and relationship
+   type. This relationship may be directed, because the mother or caregiver is
+   the source of care or contact.
+5. Household, facility, and other contacts are created according to the model's
+   rules. The newborn should not receive historical contacts from before birth.
+6. Disease, immunity, and other agent-state modules initialize the newborn's
+   state.
+
+When relevant for modeling, the simulated maternal-child relationship should be
+explicit rather than inferred only from shared household membership. It may 
+need attributes such as caregiver role, start time, end time, contact 
+intensity, and other modeled relationships including those relevant for
+vertical transmission. A newborn may have multiple caregivers.
+
+### Other ways agents enter
+
+The same lifecycle interface may be extended support agents entering through mechanisms
+other than birth, including movement into the modeled geographic
+area, recruitment into a workplace, school, hospital, or congregate facility,
+transfer from another modeled patch, importing an agent from a pre-existing
+population, and re-entry after a period outside the modeled system.
+
+The model must distinguish a new agent from an existing agent who temporarily
+moves between locations. A traveler moving from one patch to another keeps the
+same identifier and agent state; an agent newly entering the modeled
+population receives a new identifier and an explicit entry time. The network
+module should add new agents only to relationships that begin at or after their
+entry time unless historical relationships are explicitly supplied.
+
+### Death, exit, and removal
+
+Death, transfer, and administrative removal are different events
+and should not all be represented by deleting an entity immediately.
+
+When an agent dies or exits the modeled population, the system may:
+
+- record the event type and time;
+- mark the agent unavailable for ordinary future contacts;
+- cancel or invalidate future edge-formation and contact events involving the
+  agent;
+- remove the agent from current households, workplaces, schools, locations, and
+  capacity counts;
+- make current contact edges inactive or remove them according to a documented
+  policy;
+- retain historical edges when they are needed for transmission trees,
+  contact-tracing analysis, or reproducibility;
+- preserve the identifier so that it is never reused for a different agent.
+
+Death does not always mean that an agent can no longer generate transmission
+opportunities. For some diseases, including Ebola, a person who dies while
+infectious may remain infectious after death for a period of time. The model
+should therefore distinguish demographic status from epidemiological state.
+
+For example, when a person dies from Ebola, ordinary household, workplace, and
+school contacts should end, but a post-mortem-care or burial layer may remain
+active for several days. Contacts involving healthcare workers, family members,
+or funeral attendees can then generate transmission opportunities according to
+the pathogen's post-mortem infectiousness and the type of contact. After the
+post-mortem infectiousness window ends, those edges should become inactive and
+the body should no longer generate transmission opportunities.
+
+When a resident dies in a hospital from a disease without post-mortem
+infectiousness, the resident should no longer generate contacts or occupy a bed,
+but historical staff-resident edges should remain available for analyzing
+transmissions before death. When a staff member transfers to another facility,
+the person should keep the same identifier while old facility edges end and new
+facility edges begin.
+
+The API should make current and historical queries distinct. A current-neighbor
+query should not return a deceased or exited agent as an ordinary active
+contact. A pathogen-aware or post-mortem query may return a deceased agent when
+the agent remains infectious and the contact layer permits exposure. A historical
+query should be able to find relationships that existed during a specified time
+interval.
+
+### Lifecycle invariants
+
+The design should define and test that:
+
+- an agent cannot have a contact before its entry time;
+- an agent cannot have an ordinary active contact after its death or exit time;
+- a deceased agent may generate contacts only through explicitly modeled
+  post-mortem layers and only during its post-mortem infectiousness window;
+- scheduled events referencing an unavailable agent are safely handled;
+- removing an agent updates location occupancy and resource capacity;
+- moving an agent changes memberships without creating a duplicate agent;
+- historical relationships remain reproducible when current edges are cleaned
+  up;
+- snapshots and replay apply agent creation and removal in a deterministic order.
+
 ## Validation scenarios
 
 These examples should become acceptance tests:
@@ -716,6 +825,8 @@ These examples should become acceptance tests:
 - masking reducing transmission without deleting an edge;
 - school closure reducing school contacts while increasing daycare contacts;
 - a hospital capacity limit forcing transfer to another facility;
+- post-mortem contacts transmitting Ebola after death and ending when the
+  post-mortem infectiousness window closes;
 - tracing from an observed network different from the true network;
 - replaying a dynamic network with the same network seed but different
   transmission seeds;
