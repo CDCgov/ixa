@@ -1176,3 +1176,40 @@ fn setting_iterators_fused_sampling_and_bulk_helpers() {
     assert_eq!(mult, 1.0);
     assert_eq!(context.sample_setting_group_contact(a, home), Some(b));
 }
+
+#[test]
+fn where_setting_in_applies_to_deactivated_setting_members() {
+    let (mut context, [worker, _, _]) = three_people();
+    let (_state, counties) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::Work, 1.0);
+    context.set_setting_alpha(Setting::School, 1.0);
+    context.set_itinerary_assignment(Itinerary::new([
+        (Setting::Home, 0.25),
+        (Setting::Work, 0.50),
+        (Setting::School, 0.25),
+    ]));
+
+    let home = context.create_setting_group(Setting::Home);
+    let work = context.create_setting_group(Setting::Work);
+    let school = context.create_setting_group(Setting::School);
+    context.set_setting_group_region(work, counties[0]);
+    context.add_setting_member(home, worker);
+    context.add_setting_member(work, worker);
+    context.add_setting_member(school, worker);
+
+    // Deactivate `worker` in Work and redirect Work -> Home for workplaces in counties[0].
+    context.deactivate_setting_member_for(worker, Setting::Work, Mandate);
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Mandate,
+        ItineraryModifier::new()
+            .redirect(Setting::Work, Setting::Home, 1.0)
+            .where_setting_in(Setting::Work, [counties[0]]),
+    );
+
+    let it = context.itinerary::<Setting>(worker).unwrap();
+    assert!((it.ratio(Setting::Home) - 0.75).abs() < 1e-12);
+    assert_eq!(it.ratio(Setting::Work), 0.0);
+    assert!((it.ratio(Setting::School) - 0.25).abs() < 1e-12);
+}

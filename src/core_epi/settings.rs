@@ -56,15 +56,15 @@ pub trait SettingKind: Copy + Eq + Debug + 'static {
     fn store_mut<C: ContextBase>(context: &mut C) -> &mut SettingsStore<Self>;
 }
 
-/// The region of the group of `setting` that `person` is in now, if it has
-/// one.
+/// The region of the group of `setting` that `person` belongs to (active or
+/// inactive), if it has one.
 pub(super) fn region_of_setting<S: SettingKind>(
     context: &Context,
     person: EntityId<S::Entity>,
     setting: S,
 ) -> Option<RegionId> {
     let store = S::store(context);
-    let group = store.group_of(person, setting)?;
+    let group = store.remembered_group_of(person, setting)?;
     store.groups[group as usize].region
 }
 
