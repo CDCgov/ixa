@@ -151,6 +151,33 @@ impl Default for TransmissionModifier {
     }
 }
 
+/// Validates a simulation-time range for `during(...)`.
+pub(super) fn parse_time_range(times: impl RangeBounds<f64>) -> (Bound<f64>, Bound<f64>) {
+    let start = times.start_bound().cloned();
+    let end = times.end_bound().cloned();
+    for bound in [start, end] {
+        if let Bound::Included(time) | Bound::Excluded(time) = bound {
+            assert!(time.is_finite(), "time bound must be finite, got {time}");
+        }
+    }
+    match (start, end) {
+        (Bound::Included(start), Bound::Included(end)) => {
+            assert!(start <= end, "time range start {start} is after end {end}");
+        }
+        (
+            Bound::Included(start) | Bound::Excluded(start),
+            Bound::Included(end) | Bound::Excluded(end),
+        ) => {
+            assert!(
+                start < end,
+                "time range start {start} must be before end {end}"
+            );
+        }
+        _ => {}
+    }
+    (start, end)
+}
+
 impl TransmissionModifier {
     /// A modifier that changes nothing. Setting it clears the entry.
     pub fn new() -> Self {
@@ -218,29 +245,7 @@ impl TransmissionModifier {
     /// equal when either bound is excluded).
     #[must_use]
     pub fn during(mut self, times: impl RangeBounds<f64>) -> Self {
-        let start = times.start_bound().cloned();
-        let end = times.end_bound().cloned();
-        for bound in [start, end] {
-            if let Bound::Included(time) | Bound::Excluded(time) = bound {
-                assert!(time.is_finite(), "time bound must be finite, got {time}");
-            }
-        }
-        match (start, end) {
-            (Bound::Included(start), Bound::Included(end)) => {
-                assert!(start <= end, "time range start {start} is after end {end}");
-            }
-            (
-                Bound::Included(start) | Bound::Excluded(start),
-                Bound::Included(end) | Bound::Excluded(end),
-            ) => {
-                assert!(
-                    start < end,
-                    "time range start {start} must be before end {end}"
-                );
-            }
-            _ => {}
-        }
-        self.factors.active = (start, end);
+        self.factors.active = parse_time_range(times);
         self
     }
 
