@@ -22,9 +22,30 @@ work. We define a report for this struct using the `define_report!` macro.
 {{#rustdoc_include ../../models/disease_model/src/incidence_report.rs:define_report}}
 ```
 
-The way we listen to events is almost identical to how we did it in the
-`infection` module. First let's make the event handler, that is, the callback
-that will be called whenever an event is emitted.
+## Events
+
+How does the report know when a person's `InfectionStatus` changes? The
+infection module changes it, but it would be poor design for the infection
+module to call the report directly: every new consumer of that information would
+mean another change to the infection module. Instead, modules can subscribe to
+_events_. Ixa
+emits an event whenever a property changes, and any module can register a
+function to be called in response.
+
+```rust
+// in incidence_report.rs
+{{#rustdoc_include ../../models/disease_model/src/incidence_report.rs:infection_status_event}}
+```
+
+This line isn't defining a new struct or even a new type. Rather, it defines an
+alias for `PropertyChangeEvent\<E: Entity, P: Property\<E>>` with the generic
+types instantiated for the property we want to monitor, `InfectionStatus`. This
+is effectively the name of the event we subscribe to.
+
+The event handler is just a regular Rust function that takes a `Context` and an
+`InfectionStatusEvent`, the latter of which holds the `PersonId` of the person
+whose `InfectionStatus` changed, the current `InfectionStatus` value, and the
+previous `InfectionStatus` value.
 
 ```rust
 {{#rustdoc_include ../../models/disease_model/src/incidence_report.rs:handle_infection_status_change}}
@@ -33,8 +54,11 @@ that will be called whenever an event is emitted.
 Just pass a `IncidenceReportItem` to `context.send_report()`! We also emit a
 trace log message so we can trace the execution of our model.
 
+## The module's `init()` function
+
 In the `init()` function there is a little bit of setup needed. Also, we can't
-forget to register this callback to listen to `InfectionStatusEvent`s.
+forget to register this callback to listen to `InfectionStatusEvent`s with
+`subscribe_to_event()`.
 
 ```rust
 {{#rustdoc_include ../../models/disease_model/src/incidence_report.rs:init}}
@@ -46,25 +70,12 @@ Note that:
   attached to that context;
 - using `overwrite(true)` is useful for debugging but potentially devastating
   for production;
-- this `init()` function returns a result, which will be whatever error that
-  `context.add_report()` returns if the CSV file cannot be created for some
-  reason, or `Ok(())` otherwise.
-
-> [!INFO] Result and Handling Errors
->
-> The Rust `Result\<U, V>` type is an enum used for error handling. It
-> represents a value that can either be a successful outcome (`Ok`) containing a
-> value of type `U`, or an error (`Err`) containing a value of type `V`. Think
-> of it as a built-in way to return and propagate errors without relying on
-> exceptions, similar to using “`Either`” types or special error codes in other
-> languages.
->
-> The `?` operator works with `Result` to simplify error handling. When you
-> append `?` to a function call that returns a `Result`, it automatically checks
-> if the result is an `Ok` or an `Err`. If it’s `Ok`, the value is extracted; if
-> it’s an `Err`, the error is immediately returned from the enclosing function.
-> This helps keep your code concise and easy to read by reducing the need for
-> explicit error-checking logic.
+- a handler only receives events emitted after it subscribes, so in `main.rs`
+  we initialize the report before the infection module, which infects the first
+  people as soon as it is initialized;
+- like the one in the parameters module, this `init()` function returns a
+  result, which will be whatever error that `context.add_report()` returns if
+  the CSV file cannot be created for some reason, or `Ok(())` otherwise.
 
 If your IDE isn't capable of adding imports for you, the external symbols we
 need for this module are as follows.

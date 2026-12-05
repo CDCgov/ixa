@@ -17,27 +17,21 @@ just a starting point. It is _not_ intended to be:
 
 ## Our Abstract Model
 
-We introduce modeling in Ixa by implementing a simple model for a food-borne
-illness where infection events follow a **Poisson process**. We assume that each
-susceptible person has a constant risk of becoming infected over time,
-independent of other infections.
+We introduce modeling in Ixa by implementing an equivalent of the classic
+[SIR model](<https://en.wikipedia.org/wiki/Compartmental_models_(epidemiology)#The_SIR_model>)
+of a disease that passes from person to person:
 
-> [!WARNING] This is not the typical SIR model
-> While this model has susceptible, infected, and recovered disease states,
-> it is different from the
-> [canonical "SIR" model](<https://en.wikipedia.org/wiki/Compartmental_models_(epidemiology)#The_SIR_model>).
-> In this model, the risk of infection does not depend on the prevalence of
-> infected persons. Put another way, the people in the model can become
-> _infected_ but they are not _infectious_.
+- We start with a homogeneous population.
+- A few people are infected at the start of the simulation.
+- While a person is infectious, they make infection attempts
+  at a constant rate, and each attempt is aimed at another person chosen
+  uniformly at random from the whole population. If that person is susceptible,
+  they become infected.
+- An infected person is infected for an exponentially distributed duration.
+  After this period of time, they are no longer infectious and cannot be infected again.
 
-In this model, each individual susceptible person has an exponentially
-distributed time until they are infected. The rate of infections is referred to
-as the **force of infection**, and the mean time to infection for each individual
-is the inverse of the force of infection. (It follows that the time between
-successive infection events is also exponentially distributed.)
-
-Infected individuals subsequently recover and
-cannot be re-infected. The times to recovery are exponentially distributed.
+The outbreak grows while there are plenty of susceptible people to infect and
+dies out once most attempts land on people who have already been infected.
 
 ## High-level view of how Ixa functions
 
@@ -82,31 +76,31 @@ organized into of a set of modules that work together to provide all of the
 functions of the simulation. For instance, a simple disease transmission model
 might consist of the following modules:
 
+- A parameters module that reads the values describing the scenario from a
+  file.
 - A population loader that initializes the set of people represented by the
   simulation.
-- A transmission manager that models the process of how a susceptible person in
-  the population becomes infected.
-- An infection manager that transitions infected people through stages of
-  disease until recovery.
+- An infection module that describes how a susceptible person in the population
+  becomes infected and how an infected person recovers.
 - A reporting module that records data about how the disease evolves through the
   population to a file for later analysis.
 
 The single responsibility principle in software engineering is a key idea behind
 modularity. It states that each module should have one clear purpose or
 responsibility. By designing each module to perform a single task (for example,
-loading the population data, managing the transmission of the disease, or
-handling infection progression), you create a system where each part is easier
-to understand, test, and maintain. This not only helps prevent errors but also
+loading the population data, describing the disease, or recording results), you
+create a system where each part is easier to understand, test, and maintain. This not only helps prevent errors but also
 allows us to iterate and improve each component independently.
 
 In the context of our disease transmission model:
 
+- The **parameters module** reads the values that describe the scenario, so
+  that no other module has them written into its code.
 - The **population loader** is solely responsible for setting up the initial
   state of the simulation by importing and structuring the data about people.
-- The **transmission manager** focuses exclusively on modeling the process by
-  which persons get infected.
-- The **infection manager** takes care of the progression of the disease within
-  an infected individual until recovery.
+- The **infection module** describes the pathogen: how infectious a person is,
+  for how long, and what happens to them once they are infected. The mechanics
+  of transmission come from `core_epi`, a module that ships with Ixa.
 - The **reporting module** handles data collection and output, ensuring that
   results are recorded accurately.
 
