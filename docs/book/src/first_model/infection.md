@@ -1,12 +1,12 @@
-# The Disease Module
+# The Infection Module
 
-The disease module is in charge of everything that happens between people: who
+The infection module is in charge of everything that happens between people: who
 infects whom, when, and how long a person stays infectious. We will not write
 that machinery ourselves. Ixa ships a module called `core_epi` with the building
-blocks most transmission models share, and our job is to describe our disease to
+blocks most transmission models share, and our job is to describe our pathogen to
 it.
 
-Create the file `src/disease.rs` and add `mod disease;` to the top of
+Create the file `src/infection.rs` and add `mod infection;` to the top of
 `src/main.rs` right next to the `mod people;` statement.
 
 ## Parameters
@@ -27,8 +27,8 @@ of those, plus the number of people who are infected at the start:
 IDE add the other imports for you as you go, or you can add them yourself now.
 
 ```rust
-// disease.rs
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:imports}}
+// infection.rs
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:imports}}
 // ...the rest of the file...
 ```
 
@@ -40,7 +40,7 @@ A model describes a pathogen to `core_epi` by implementing two traits on
 _marker type_ that names the pathogen:
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:marker}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:marker}}
 ```
 
 `Pathogen` holds no data. It exists so that a model with two pathogens can
@@ -49,7 +49,7 @@ implement the traits once for each.
 ## The Infection Manager
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:infection_manager}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:infection_manager}}
 ```
 
 The first two lines of the implementation answer two questions `core_epi` has
@@ -64,11 +64,11 @@ about our model:
 
 `core_epi` calls `draw_infectiousness_rate_fn()` each time someone is infected.
 We return a _rate function_: how infectious this person is at each moment of
-their infection. Across all of these choices, the basic reproduction number is
+their infection. In either case, the basic reproduction number is
 `R0 = infectiousness * mean_infectious_period` (with our defaults,
 `0.4 * 5.0 = 2.0`).
 
-There are a few ways we could model infectiousness:
+Two ways we could model infectiousness:
 
 #### 1. Constant infectiousness over a constant infectious period
 
@@ -92,36 +92,7 @@ fn draw_infectiousness_rate_fn(
 }
 ```
 
-#### 2. Exponentially declining infectiousness (with a cutoff)
-
-Every infected person starts at rate `infectiousness` and their infectiousness
-decays exponentially over time (`exp(-t / infectious_period)`) until a cutoff
-where it drops to zero. `EmpiricalRateFn::new(points, scale)` represents a
-piecewise-linear curve through `[time, rate]` points, multiplied by `scale`:
-
-```rust
-fn draw_infectiousness_rate_fn(
-    &mut self,
-    _person: PersonId,
-    _details: &Self::Details,
-) -> RateAssignment {
-    let &Parameters {
-        infectiousness,
-        infectious_period,
-        ..
-    } = self.get_parameters();
-    let cutoff = (5.0 * infectious_period) as usize;
-    let mut points = Vec::with_capacity(cutoff + 1);
-    for day in 0..cutoff {
-        let time = day as f64;
-        points.push([time, (-time / infectious_period).exp()]);
-    }
-    points.push([cutoff as f64, 0.0]);
-    EmpiricalRateFn::new(points, infectiousness).into()
-}
-```
-
-#### 3. Constant infectiousness over an exponentially distributed infectious period
+#### 2. Constant infectiousness over an exponentially distributed infectious period
 
 Each infected person has the same constant rate `infectiousness`, but over a
 different infectious period sampled from an exponential distribution with mean
@@ -130,14 +101,14 @@ assumes: a constant transmission rate while infected and memoryless recovery at
 rate `1 / mean_infectious_period`. This is the version we use in our model:
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:draw_infectiousness_rate_fn}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:draw_infectiousness_rate_fn}}
 ```
 
 To sample a random number for each person's infectious period, we need a random
 number source, which we define with `define_rng!`:
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:define_rng}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:define_rng}}
 ```
 
 > [!INFO] Random Number Generators
@@ -159,7 +130,7 @@ recovery. Those belong to our model, and `on_infected()` is where we take care
 of them. `core_epi` calls it for every new infection.
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:on_infected}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:on_infected}}
 ```
 
 The method does two things:
@@ -189,7 +160,7 @@ convenient when the function is only a line or two.
 ## The Transmission Manager
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:transmission_manager}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:transmission_manager}}
 ```
 
 That is the whole implementation. Every method of `TransmissionManager` has a
@@ -209,7 +180,7 @@ get there.
 ## The module's `init()` function
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/disease.rs:init}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:init}}
 ```
 
 `setup_transmission_loop()` tells `core_epi` to start scheduling infection
@@ -220,7 +191,7 @@ filters, which means we want to sample from everyone. If we wanted to, we could
 pass filters with the `with!` macro (e.g.,
 `with!(Person, Region("California"))`).
 
-Add `disease::init(context);` to `main.rs` after `people::init(context);`: the
+Add `infection::init(context);` to `main.rs` after `people::init(context);`: the
 people have to exist before we can infect any of them.
 
 Notice how little this module knows about the rest of the model. It reads the

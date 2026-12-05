@@ -11,7 +11,7 @@ in its entirety.
 
 The order matters in two places: the parameters are loaded first because every
 other module reads them, and the incidence report is initialized before the
-disease module so that it is already listening when the first people are
+infection module so that it is already listening when the first people are
 infected.
 
 ## Exercises

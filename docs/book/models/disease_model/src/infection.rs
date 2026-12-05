@@ -59,7 +59,7 @@ impl TransmissionManager<Pathogen> for Context {}
 
 // ANCHOR: init
 pub fn init(context: &mut Context) {
-    trace!("Initializing disease");
+    trace!("Initializing infection");
     context.setup_transmission_loop();
     let initial_infections = context.get_parameters().initial_infections;
     context.seed_infections(Person, initial_infections);

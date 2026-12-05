@@ -80,7 +80,7 @@ might consist of the following modules:
   file.
 - A population loader that initializes the set of people represented by the
   simulation.
-- A disease module that describes how a susceptible person in the population
+- An infection module that describes how a susceptible person in the population
   becomes infected and how an infected person recovers.
 - A reporting module that records data about how the disease evolves through the
   population to a file for later analysis.
@@ -98,7 +98,7 @@ In the context of our disease transmission model:
   that no other module has them written into its code.
 - The **population loader** is solely responsible for setting up the initial
   state of the simulation by importing and structuring the data about people.
-- The **disease module** describes the disease: how infectious a person is,
+- The **infection module** describes the pathogen: how infectious a person is,
   for how long, and what happens to them once they are infected. The mechanics
   of transmission come from `core_epi`, a module that ships with Ixa.
 - The **reporting module** handles data collection and output, ensuring that

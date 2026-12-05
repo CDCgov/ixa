@@ -1,5 +1,5 @@
-mod disease;
 mod incidence_report;
+mod infection;
 mod parameters;
 mod people;
 
@@ -15,7 +15,7 @@ fn main() -> Result<(), IxaError> {
     context.schedule_shutdown(context.get_parameters().max_time);
     people::init(&mut context);
     incidence_report::init(&mut context)?;
-    disease::init(&mut context);
+    infection::init(&mut context);
 
     context.execute();
     info!("Simulation finished executing");

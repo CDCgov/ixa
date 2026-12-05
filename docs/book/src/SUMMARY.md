@@ -7,7 +7,7 @@
   - [Setting Up Your First Model](first_model/setup.md)
   - [The Parameters Module](first_model/parameters.md)
   - [The People Module](first_model/people.md)
-  - [The Disease Module](first_model/disease.md)
+  - [The Infection Module](first_model/infection.md)
   - [The Incidence Report](first_model/reporter.md)
   - [Next Steps](first_model/next-steps.md)
 - [Topics](topics/topics.md)

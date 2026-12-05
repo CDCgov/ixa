@@ -24,10 +24,11 @@ work. We define a report for this struct using the `define_report!` macro.
 
 ## Events
 
-How does the report know when a person's `InfectionStatus` changes? The disease
-module changes it, but it would be poor design for the disease module to call
-the report directly: every new consumer of that information would mean another
-change to the disease module. Instead, modules can subscribe to _events_. Ixa
+How does the report know when a person's `InfectionStatus` changes? The
+infection module changes it, but it would be poor design for the infection
+module to call the report directly: every new consumer of that information would
+mean another change to the infection module. Instead, modules can subscribe to
+_events_. Ixa
 emits an event whenever a property changes, and any module can register a
 function to be called in response.
 
@@ -70,7 +71,7 @@ Note that:
 - using `overwrite(true)` is useful for debugging but potentially devastating
   for production;
 - a handler only receives events emitted after it subscribes, so in `main.rs`
-  we initialize the report before the disease module, which infects the first
+  we initialize the report before the infection module, which infects the first
   people as soon as it is initialized;
 - like the one in the parameters module, this `init()` function returns a
   result, which will be whatever error that `context.add_report()` returns if
