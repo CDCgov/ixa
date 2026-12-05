@@ -503,3 +503,62 @@ specific active entry is passed into `active` (`in_regions` innermost-first,
 then `for_residents_of` innermost-first, then unscoped). On infectiousness, the
 combined factor must stay at or below `active.product().max(1.0)` so the
 transmission loop's forecast bound remains valid.
+
+## Itinerary modifiers
+
+`set_itinerary_modifier_for` redirects shares of a person's
+[`Itinerary`](settings.md#itineraries) from one setting kind to another for
+everyone matching a `with!` query, optionally scoped to regions and a
+simulation-time window:
+
+```rust
+define_modifier!(SchoolClosure);
+define_modifier!(WorkMobility);
+
+// Close schools located in `marion` from day 10 to day 40, shifting school
+// time to home regardless of where pupils live.
+context.set_itinerary_modifier_for(
+    with!(Person),
+    SchoolClosure,
+    ItineraryModifier::new()
+        .redirect(Setting::School, Setting::Home, 1.0)
+        .where_setting_in(Setting::School, [marion])
+        .during(10.0..40.0),
+);
+
+// Residents of `marion` who work from home shift half of workplace time to home.
+context.set_itinerary_modifier_for(
+    with!(Person, WorksFromHome(true)),
+    WorkMobility,
+    ItineraryModifier::new()
+        .redirect(Setting::Workplace, Setting::Home, 0.5)
+        .for_residents_of([marion]),
+);
+```
+
+Active itinerary modifiers are applied automatically whenever `itinerary`,
+`sample_setting`, `sample_setting_by_rate` or `current_setting_multiplier` is
+read. Settings a person does not belong to are masked out before redirecting so
+global itineraries do not shift phantom weights into active settings. Because
+`max_setting_multiplier` bounds across all of a person's settings regardless of
+itinerary, changing or activating itinerary modifiers needs no reforecast.
+
+To also remove compliant people from active group membership (so they do not
+receive incoming contacts there or count toward group size `n`), pair itinerary
+modifiers with `deactivate_setting_member_for(person, setting, kind)` and
+`activate_setting_member_for(person, setting, kind)`, using
+`setting_groups_in_region` and `setting_group_members` (or
+`setting_group_members_iter` to avoid per-group allocations) to find the
+affected members. Keying deactivation by `ModifierKind` keeps overlapping
+interventions independent.
+
+- **Precedence**: within the same `(kind, property list)` table, the most
+  specific active scope wins (`where_setting_in` innermost-first per setting,
+  then `for_residents_of` innermost-first, then unscoped).
+- **Layering**: active modifiers of different kinds layer by summing their
+  redirect matrices; if total redirects out of one setting exceed `1.0`, that
+  row is normalized so 100% of its weight is redistributed and total itinerary
+  weight stays `1.0`.
+- **Clearing**: set an empty `ItineraryModifier::new()` for a single entry, or
+  call `clear_itinerary_modifier::<Setting, _>(kind)` to clear every entry of a
+  kind.

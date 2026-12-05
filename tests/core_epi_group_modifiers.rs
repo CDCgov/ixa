@@ -900,3 +900,316 @@ fn a_local_during_modifier_overrides_a_broader_one_then_hands_back() {
     context.execute();
     assert_eq!(*seen.borrow(), [(0.6, 0.8), (0.4, 0.8), (0.6, 0.8)]);
 }
+
+#[test]
+fn itinerary_modifiers_redirect_weights_by_property_region_and_setting_place() {
+    let (mut context, [commuter, local, _]) = three_people();
+    let (state, counties) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::School, 0.5);
+    context.set_setting_alpha(Setting::Work, 0.5);
+    context.set_itinerary_assignment(Itinerary::new([
+        (Setting::Home, 0.4),
+        (Setting::School, 0.3),
+        (Setting::Work, 0.3),
+    ]));
+
+    // Both live in county 0; commuter's school is in county 2 (outside state),
+    // local's school is in county 1 (inside state).
+    for person in [commuter, local] {
+        context.set_region(person, counties[0]);
+        let home = context.setting_group_for_key(Setting::Home, person);
+        context.set_setting_group_region(home, counties[0]);
+        context.add_setting_member(home, person);
+        let work = context.setting_group_for_key(Setting::Work, person);
+        context.set_setting_group_region(work, counties[0]);
+        context.add_setting_member(work, person);
+    }
+    let in_state_school = context.create_setting_group(Setting::School);
+    context.set_setting_group_region(in_state_school, counties[1]);
+    context.add_setting_member(in_state_school, local);
+    let out_of_state_school = context.create_setting_group(Setting::School);
+    context.set_setting_group_region(out_of_state_school, counties[2]);
+    context.add_setting_member(out_of_state_school, commuter);
+
+    // Close schools located anywhere in the state.
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Mandate,
+        ItineraryModifier::new()
+            .redirect(Setting::School, Setting::Home, 1.0)
+            .where_setting_in(Setting::School, [state]),
+    );
+    let local_it = context.itinerary::<Setting>(local).unwrap();
+    let commuter_it = context.itinerary::<Setting>(commuter).unwrap();
+    assert!((local_it.ratio(Setting::Home) - 0.7).abs() < 1e-12);
+    assert_eq!(local_it.ratio(Setting::School), 0.0);
+    assert!((local_it.ratio(Setting::Work) - 0.3).abs() < 1e-12);
+    // Commuter's school is outside the state, so their itinerary is unchanged.
+    assert!((commuter_it.ratio(Setting::Home) - 0.4).abs() < 1e-12);
+    assert!((commuter_it.ratio(Setting::School) - 0.3).abs() < 1e-12);
+
+    // Sampled settings never pick the closed school for `local`.
+    for _ in 0..50 {
+        assert_ne!(
+            context.sample_setting::<Setting>(local),
+            Some(Setting::School)
+        );
+    }
+
+    // Layer a second kind (Advisory) reducing Work by 50% for residents of county 0.
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Advisory,
+        ItineraryModifier::new()
+            .redirect(Setting::Work, Setting::Home, 0.5)
+            .for_residents_of([counties[0]]),
+    );
+    let local_it = context.itinerary::<Setting>(local).unwrap();
+    assert!((local_it.ratio(Setting::Home) - 0.85).abs() < 1e-12);
+    assert_eq!(local_it.ratio(Setting::School), 0.0);
+    assert!((local_it.ratio(Setting::Work) - 0.15).abs() < 1e-12);
+
+    // Clearing Mandate reopens the school while keeping Advisory.
+    context.clear_itinerary_modifier::<Setting, _>(Mandate);
+    let local_it = context.itinerary::<Setting>(local).unwrap();
+    assert!((local_it.ratio(Setting::Home) - 0.55).abs() < 1e-12);
+    assert!((local_it.ratio(Setting::School) - 0.3).abs() < 1e-12);
+    assert!((local_it.ratio(Setting::Work) - 0.15).abs() < 1e-12);
+}
+
+#[test]
+fn itinerary_modifiers_layer_overflowing_redirects_and_respect_during() {
+    let (mut context, [person, _, _]) = three_people();
+    let (state, counties) = regions(&mut context);
+    context.set_region(person, counties[0]);
+    context.set_itinerary_assignment(Itinerary::new([
+        (Setting::Home, 0.4),
+        (Setting::School, 0.6),
+    ]));
+
+    // Two kinds redirecting School -> Home by 0.6 and 0.8 (sum 1.4 -> normalized to 1.0).
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Mandate,
+        ItineraryModifier::new()
+            .redirect(Setting::School, Setting::Home, 0.6)
+            .for_residents_of([state]),
+    );
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Advisory,
+        ItineraryModifier::new()
+            .redirect(Setting::School, Setting::Home, 0.8)
+            .for_residents_of([counties[0]])
+            .during(10.0..20.0),
+    );
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    for time in [5.0, 15.0, 25.0] {
+        let seen = Rc::clone(&seen);
+        context.add_plan(time, move |context| {
+            let it = context.itinerary::<Setting>(person).unwrap();
+            seen.borrow_mut().push((
+                (it.ratio(Setting::Home) * 100.0).round() as u32,
+                (it.ratio(Setting::School) * 100.0).round() as u32,
+            ));
+        });
+    }
+    context.execute();
+    // Day 5: 0.4 + 0.6 * 0.6 = 0.76 Home, 0.24 School.
+    // Day 15: both active -> 100% of School moves to Home (1.00 Home, 0.00 School).
+    // Day 25: Advisory ended -> back to 0.76 Home, 0.24 School.
+    assert_eq!(*seen.borrow(), [(76, 24), (100, 0), (76, 24)]);
+}
+
+#[test]
+#[should_panic(expected = "exceeding 1.0")]
+fn itinerary_modifier_redirects_summing_above_one_panic() {
+    let _ = ItineraryModifier::new()
+        .redirect(Setting::School, Setting::Home, 0.6)
+        .redirect(Setting::School, Setting::Work, 0.6);
+}
+
+#[test]
+#[should_panic(expected = "not both")]
+fn itinerary_modifier_residents_and_setting_place_panic() {
+    let mut context = Context::new();
+    let (state, _) = regions(&mut context);
+    let _ = ItineraryModifier::new()
+        .redirect(Setting::School, Setting::Home, 1.0)
+        .for_residents_of([state])
+        .where_setting_in(Setting::School, [state]);
+}
+
+#[test]
+fn itinerary_modifiers_mask_out_non_member_settings_before_redirecting() {
+    let (mut context, [adult, student, _]) = three_people();
+    let (state, counties) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::School, 0.5);
+    context.set_setting_alpha(Setting::Work, 0.5);
+    context.set_itinerary_assignment(Itinerary::new([
+        (Setting::Home, 0.25),
+        (Setting::School, 0.25),
+        (Setting::Work, 0.50),
+    ]));
+
+    // Both live in county 0 and belong to Home and Work; only `student` has a School group.
+    for person in [adult, student] {
+        context.set_region(person, counties[0]);
+        let home = context.setting_group_for_key(Setting::Home, person);
+        context.add_setting_member(home, person);
+        let work = context.setting_group_for_key(Setting::Work, person);
+        context.add_setting_member(work, person);
+    }
+    let school = context.create_setting_group(Setting::School);
+    context.add_setting_member(school, student);
+
+    // Even before any itinerary modifier is registered, `itinerary()` masks out
+    // settings `adult` does not belong to.
+    let adult_before = context.itinerary::<Setting>(adult).unwrap();
+    assert!((adult_before.ratio(Setting::Home) - (1.0 / 3.0)).abs() < 1e-12);
+    assert_eq!(adult_before.ratio(Setting::School), 0.0);
+    assert!((adult_before.ratio(Setting::Work) - (2.0 / 3.0)).abs() < 1e-12);
+
+    // Statewide School -> Home redirect must not shift phantom School weight for `adult`.
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Mandate,
+        ItineraryModifier::new()
+            .redirect(Setting::School, Setting::Home, 1.0)
+            .for_residents_of([state]),
+    );
+
+    let adult_it = context.itinerary::<Setting>(adult).unwrap();
+    // Adult only has Home (0.25) and Work (0.50), renormalized to 1/3 and 2/3.
+    assert!((adult_it.ratio(Setting::Home) - (1.0 / 3.0)).abs() < 1e-12);
+    assert_eq!(adult_it.ratio(Setting::School), 0.0);
+    assert!((adult_it.ratio(Setting::Work) - (2.0 / 3.0)).abs() < 1e-12);
+
+    let student_it = context.itinerary::<Setting>(student).unwrap();
+    assert!((student_it.ratio(Setting::Home) - 0.50).abs() < 1e-12);
+    assert_eq!(student_it.ratio(Setting::School), 0.0);
+    assert!((student_it.ratio(Setting::Work) - 0.50).abs() < 1e-12);
+}
+
+#[test]
+fn keyed_deactivation_handles_overlapping_interventions_independently() {
+    let (mut context, [person, coworker, _]) = three_people();
+    context.set_setting_alpha(Setting::Work, 1.0);
+    let work = context.create_setting_group(Setting::Work);
+    context.add_setting_member(work, person);
+    context.add_setting_member(work, coworker);
+
+    assert!(context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 2);
+
+    // Two overlapping interventions deactivate `person` in Work:
+    // first Mandate deactivates `person`, then Advisory iterates all members
+    // (including already-inactive `person`) so `person` is held by both.
+    context.deactivate_setting_member_for(person, Setting::Work, Mandate);
+    context.deactivate_setting_member_for(person, Setting::Work, Mandate); // idempotent
+    assert_eq!(context.setting_group_active_members(work), vec![coworker]);
+    assert_eq!(context.setting_group_members(work).len(), 2);
+    for member in context.setting_group_members(work) {
+        if member == person {
+            context.deactivate_setting_member_for(member, Setting::Work, Advisory);
+        }
+    }
+    assert!(!context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 1);
+
+    // Clearing Mandate keeps `person` inactive because Advisory is still active.
+    context.activate_setting_member_for(person, Setting::Work, Mandate);
+    assert!(!context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 1);
+
+    // Clearing Advisory via `setting_group_members` finds and reactivates `person`.
+    for member in context.setting_group_members(work) {
+        context.activate_setting_member_for(member, Setting::Work, Advisory);
+    }
+    assert!(context.is_setting_member_active(person, Setting::Work));
+    assert_eq!(context.setting_group_size(coworker, Setting::Work), 2);
+    assert_eq!(context.setting_group_active_members(work).len(), 2);
+}
+
+#[test]
+fn setting_iterators_fused_sampling_and_bulk_helpers() {
+    let (mut context, [a, b, c]) = three_people();
+    let (_state, counties) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::Work, 1.0);
+    context.reserve_setting_members::<Setting>(3);
+
+    // `setting_group_for_key_in_region` sets region on creation and keeps it on reuse.
+    let home = context.setting_group_for_key_in_region(Setting::Home, "HH1", counties[0]);
+    let same_home = context.setting_group_for_key_in_region(Setting::Home, "HH1", counties[1]);
+    assert_eq!(home, same_home);
+    assert_eq!(context.setting_group_region(home), Some(counties[0]));
+
+    for person in [a, b, c] {
+        context.add_setting_member(home, person);
+    }
+    let pop_work = context.create_population_setting_group(Setting::Work);
+    context.deactivate_setting_member(c, Setting::Home);
+
+    let all: Vec<_> = context.setting_group_members_iter(home).collect();
+    let active: Vec<_> = context.setting_group_active_members_iter(home).collect();
+    assert_eq!(all.len(), 3);
+    assert_eq!(active.len(), 2);
+    assert!(!active.contains(&c));
+    assert_eq!(context.setting_group_members_iter(pop_work).count(), 3);
+    assert_eq!(
+        context.setting_group_active_members_iter(pop_work).count(),
+        3
+    );
+
+    // Fused sampling returns matching group and multiplier, and group contact draws another active member.
+    context.set_itinerary_assignment(Itinerary::new([(Setting::Home, 1.0)]));
+    let (setting, group, mult) = context
+        .sample_setting_with_multiplier::<Setting>(a)
+        .unwrap();
+    assert_eq!(setting, Setting::Home);
+    assert_eq!(group, home);
+    assert_eq!(mult, context.setting_group_multiplier(home));
+    assert_eq!(mult, 1.0);
+    assert_eq!(context.sample_setting_group_contact(a, home), Some(b));
+}
+
+#[test]
+fn where_setting_in_applies_to_deactivated_setting_members() {
+    let (mut context, [worker, _, _]) = three_people();
+    let (_state, counties) = regions(&mut context);
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::Work, 1.0);
+    context.set_setting_alpha(Setting::School, 1.0);
+    context.set_itinerary_assignment(Itinerary::new([
+        (Setting::Home, 0.25),
+        (Setting::Work, 0.50),
+        (Setting::School, 0.25),
+    ]));
+
+    let home = context.create_setting_group(Setting::Home);
+    let work = context.create_setting_group(Setting::Work);
+    let school = context.create_setting_group(Setting::School);
+    context.set_setting_group_region(work, counties[0]);
+    context.add_setting_member(home, worker);
+    context.add_setting_member(work, worker);
+    context.add_setting_member(school, worker);
+
+    // Deactivate `worker` in Work and redirect Work -> Home for workplaces in counties[0].
+    context.deactivate_setting_member_for(worker, Setting::Work, Mandate);
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        Mandate,
+        ItineraryModifier::new()
+            .redirect(Setting::Work, Setting::Home, 1.0)
+            .where_setting_in(Setting::Work, [counties[0]]),
+    );
+
+    let it = context.itinerary::<Setting>(worker).unwrap();
+    assert!((it.ratio(Setting::Home) - 0.75).abs() < 1e-12);
+    assert_eq!(it.ratio(Setting::Work), 0.0);
+    assert!((it.ratio(Setting::School) - 0.25).abs() < 1e-12);
+}

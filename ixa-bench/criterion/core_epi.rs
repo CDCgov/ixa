@@ -7,13 +7,23 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use ixa::core_epi::{
     AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InfectionManager, InvertibleRate, Itinerary,
-    RateAssignment, SettingsExt, TransmissionManager,
+    ItineraryModifier, RateAssignment, RegionsExt, SettingsExt, TransmissionManager,
+    TransmissionModifier,
 };
-use ixa::define_settings;
 use ixa::prelude::*;
+use ixa::{define_modifier, define_regions, define_settings};
 
 define_entity!(Person);
 define_settings!(Setting for Person);
+define_settings!(BenchSetting for Person { Home, School, Work, Community });
+define_regions!(BenchRegion {
+    State,
+    County,
+    Tract
+});
+define_property!(struct Masked(bool), Person, default_const = Masked(false));
+define_modifier!(BenchMandate);
+define_modifier!(BenchAdvisory);
 
 const PEOPLE: usize = 100_000;
 const HOUSEHOLD_SIZE: usize = 4;
@@ -331,5 +341,184 @@ fn bench_core_epi(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_core_epi, bench_empirical_rate);
+fn bench_modifiers(c: &mut Criterion) {
+    let mut context = Context::new();
+    context.init_random(42);
+    context.set_setting_alpha(BenchSetting::Home, 1.0);
+    context.set_setting_alpha(BenchSetting::School, 0.5);
+    context.set_setting_alpha(BenchSetting::Work, 0.5);
+    context.set_setting_alpha(BenchSetting::Community, 0.0);
+    context.create_population_setting_group(BenchSetting::Community);
+    context.set_itinerary_assignment(Itinerary::new([
+        (BenchSetting::Home, 0.4),
+        (BenchSetting::School, 0.2),
+        (BenchSetting::Work, 0.2),
+        (BenchSetting::Community, 0.2),
+    ]));
+
+    let state = context.region_for_key(BenchRegion::State, None, "18");
+    let counties: Vec<_> = (0..10)
+        .map(|i| context.region_for_key(BenchRegion::County, Some(state), format!("18{i:03}")))
+        .collect();
+    let tracts: Vec<_> = counties
+        .iter()
+        .enumerate()
+        .flat_map(|(ci, &county)| (0..10).map(move |ti| (county, format!("18{ci:03}{ti:04}"))))
+        .collect();
+    let tract_ids: Vec<_> = tracts
+        .iter()
+        .map(|(county, code)| context.region_for_key(BenchRegion::Tract, Some(*county), code))
+        .collect();
+
+    let mut people = Vec::with_capacity(1024);
+    for i in 0..1024 {
+        let person = context
+            .add_entity(with!(Person, Masked(i % 2 == 0)))
+            .unwrap();
+        let tract = tract_ids[i % tract_ids.len()];
+        context.set_region(person, tract);
+        let school = context.setting_group_for_key(BenchSetting::School, i % 20);
+        context.set_setting_group_region(school, tract);
+        context.add_setting_member(school, person);
+        people.push(person);
+    }
+
+    // State-level resident modifier (person is at Tract depth = 2).
+    InfectionManager::<Homogeneous>::set_modifier_for(
+        &mut context,
+        with!(Person, Masked(true)),
+        BenchMandate,
+        TransmissionModifier::new()
+            .infectiousness(0.5)
+            .for_residents_of([state]),
+    );
+    // State-level place + setting modifier.
+    InfectionManager::<Homogeneous>::set_modifier_for(
+        &mut context,
+        with!(Person, Masked(true)),
+        BenchAdvisory,
+        TransmissionModifier::new()
+            .infectiousness(0.6)
+            .in_settings([BenchSetting::School, BenchSetting::Work])
+            .in_regions([state]),
+    );
+    // Single itinerary modifier (school closure in state).
+    context.set_itinerary_modifier_for(
+        with!(Person),
+        BenchMandate,
+        ItineraryModifier::new()
+            .redirect(BenchSetting::School, BenchSetting::Home, 1.0)
+            .where_setting_in(BenchSetting::School, [state]),
+    );
+
+    let mut group = c.benchmark_group("core_epi_modifiers");
+    group.bench_function("general_state_modifier_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                sum += InfectionManager::<Homogeneous>::infectiousness_multiplier(
+                    black_box(&context),
+                    black_box(person),
+                );
+            }
+            sum
+        });
+    });
+    group.bench_function("attempt_state_setting_modifier_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                sum += InfectionManager::<Homogeneous>::setting_infectiousness_modifier(
+                    black_box(&context),
+                    black_box(person),
+                    black_box(BenchSetting::School),
+                );
+            }
+            sum
+        });
+    });
+    group.bench_function("itinerary_1_modifier_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                if let Some(it) = black_box(&context).itinerary::<BenchSetting>(black_box(person)) {
+                    sum += it.ratio(BenchSetting::Home);
+                }
+            }
+            sum
+        });
+    });
+
+    // Add a second itinerary modifier (work mobility for residents of state).
+    context.set_itinerary_modifier_for(
+        with!(Person, Masked(true)),
+        BenchAdvisory,
+        ItineraryModifier::new()
+            .redirect(BenchSetting::Work, BenchSetting::Home, 0.5)
+            .for_residents_of([state]),
+    );
+    group.bench_function("itinerary_2_modifiers_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                if let Some(it) = black_box(&context).itinerary::<BenchSetting>(black_box(person)) {
+                    sum += it.ratio(BenchSetting::Home);
+                }
+            }
+            sum
+        });
+    });
+
+    // Clear itinerary modifiers to benchmark the evaluate_forecast hot path
+    // (unfused vs fused lookups).
+    context.clear_itinerary_modifier::<BenchSetting, _>(BenchMandate);
+    context.clear_itinerary_modifier::<BenchSetting, _>(BenchAdvisory);
+    group.bench_function("proposal_unfused_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                let ctx = black_box(&context);
+                let p = black_box(person);
+                if let Some(setting) = ctx.sample_setting::<BenchSetting>(p) {
+                    sum += ctx.setting_multiplier(p, setting);
+                    if let Some(contact) = ctx.sample_setting_contact(p, setting) {
+                        black_box(contact);
+                    }
+                    if let Some(group) = ctx.setting_group(p, setting) {
+                        black_box(group);
+                    }
+                }
+            }
+            sum
+        });
+    });
+    group.bench_function("proposal_fused_1024", |b| {
+        b.iter(|| {
+            let mut sum = 0.0;
+            for &person in &people {
+                let ctx = black_box(&context);
+                let p = black_box(person);
+                if let Some((_setting, group, mult)) =
+                    ctx.sample_setting_with_multiplier::<BenchSetting>(p)
+                {
+                    sum += mult;
+                    if let Some(contact) = ctx.sample_setting_group_contact(p, group) {
+                        black_box(contact);
+                    }
+                    black_box(group);
+                }
+            }
+            sum
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_core_epi,
+    bench_empirical_rate,
+    bench_modifiers
+);
 criterion_main!(benches);
