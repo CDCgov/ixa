@@ -1,16 +1,19 @@
 use std::any::{Any, TypeId};
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::ops::Bound;
+use std::rc::Rc;
 
 use smallvec::SmallVec;
 
-use crate::core_epi::group_modifiers::{
-    Attempt, GroupModifiers, Side, Through, TransmissionModifier,
-};
+use crate::core_epi::group_modifiers::{GroupModifiers, Side};
 use crate::core_epi::modifier_kinds::{ActiveModifiers, ModifierKey, ModifierKind};
 use crate::core_epi::rate::{AnyInfectionRate, InvertibleRate, TransformedInvertibleRateFn};
 use crate::core_epi::regions::{region_depth, region_path, RegionId, NO_PATH};
 use crate::core_epi::settings::{region_of_setting, SettingKind};
+use crate::core_epi::transmission_modifier::{
+    Attempt, Factor, Limits, Scope, Through, TransmissionModifier,
+};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property_list::PropertyList;
 use crate::entity::{Entity, EntityId};
@@ -97,95 +100,68 @@ struct Assigned<D> {
     forecast_generation: u32,
 }
 
-/// A modifier factor computed per read from the context, the person, the
-/// time elapsed since the modifier was set and an argument `A` of the read:
-/// the infection details for susceptibility, nothing for infectiousness.
-type ModifierFn<E, A> = Box<dyn Fn(&Context, EntityId<E>, f64, &A) -> f64>;
-
-/// One modifier's factor: a constant, or a function of elapsed time.
-enum Factor<E: Entity, A> {
-    Constant(f64),
-    Fn {
-        f: ModifierFn<E, A>,
-        since: f64,
-        /// Declared upper bound on what `f` returns.
-        max: f64,
-    },
+/// The attempts a modifier on one person is limited to.
+struct AttemptLimits {
+    limits: Limits,
+    /// Regions the attempt must be located in or inside one of, if any.
+    places: Vec<RegionId>,
 }
 
-/// How a modifier came to be on a person. A person can have one of each
-/// under the same key, and the two multiply.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    /// Set directly: stays until removed.
-    Set,
-    /// Started by a schedule. `schedule` identifies the call that made it, so
-    /// that the end of an earlier schedule does not remove a later one. A
-    /// scheduled infectiousness modifier also ends with the infection.
-    Scheduled { schedule: u32 },
-}
-
-impl Scope {
-    fn is_scheduled(self) -> bool {
-        matches!(self, Scope::Scheduled { .. })
-    }
-}
-
-impl<E: Entity, A: 'static> Factor<E, A> {
-    /// A function factor set at `since`, checked in debug builds to return
-    /// finite values in `[0, max]`.
-    fn checked_fn(
-        kind: &'static str,
-        since: f64,
-        max: f64,
-        f: impl Fn(&Context, EntityId<E>, f64, &A) -> f64 + 'static,
-    ) -> Self {
-        let checked = move |context: &Context, person: EntityId<E>, elapsed: f64, argument: &A| {
-            let factor = f(context, person, elapsed, argument);
-            debug_assert!(
-                factor.is_finite() && (0.0..=max).contains(&factor),
-                "{kind} modifier must return finite values in [0, {max}], got {factor}"
-            );
-            factor
-        };
-        Factor::Fn {
-            f: Box::new(checked),
-            since,
-            max,
+impl AttemptLimits {
+    fn covers(&self, attempt: &Attempt) -> bool {
+        if !self.limits.covers(attempt.through) {
+            return false;
         }
+        self.places.is_empty()
+            || self
+                .places
+                .iter()
+                .any(|region| attempt.place.contains(&region.index()))
     }
 }
 
 struct Modifier<E: Entity, A> {
     key: ModifierKey,
-    scope: Scope,
+    /// Identifies the `set_modifier` call that installed this entry, so the
+    /// end of an earlier schedule does not remove a later one.
+    generation: u32,
+    /// Whether this modifier ends on reinfection.
+    infection_scoped: bool,
+    /// Set for a modifier read per attempt, which is not in the general
+    /// multipliers and the forecast.
+    attempt: Option<Rc<AttemptLimits>>,
     factor: Factor<E, A>,
+    /// When it took effect, which its step function or closure counts from.
+    since: f64,
 }
 
 /// Active modifiers on one person, keyed by modifier kind.
 struct Modifiers<E: Entity, A> {
     factors: Vec<Modifier<E, A>>,
-    /// Schedules that have not started yet, as the key and the number of the
-    /// call. Removing the key cancels them.
+    /// Schedules that have not started yet, as `(key, generation)`. Removing
+    /// the key cancels them.
     pending: Vec<(ModifierKey, u32)>,
-    /// Product of the constant factors and the function factors' maxima.
+    /// Product of the largest values of the factors that are not read per
+    /// attempt.
     bound_product: f64,
-    function_count: usize,
+    /// How many factors are read per attempt, and whether any of them names
+    /// regions.
+    attempt_count: usize,
+    attempt_places: bool,
 }
 
 impl<E: Entity, A> Modifiers<E, A> {
     fn recompute(&mut self) {
         self.bound_product = 1.0;
-        self.function_count = 0;
+        self.attempt_count = 0;
+        self.attempt_places = false;
         for modifier in &self.factors {
-            match &modifier.factor {
-                Factor::Constant(value) => {
-                    self.bound_product *= value;
+            match &modifier.attempt {
+                Some(attempt) => {
+                    self.attempt_count += 1;
+                    self.attempt_places |= !attempt.places.is_empty();
                 }
-                Factor::Fn { max, .. } => {
-                    self.bound_product *= max;
-                    self.function_count += 1;
-                }
+                None => self.bound_product *= modifier.factor.max(),
             }
         }
     }
@@ -195,7 +171,8 @@ impl<E: Entity, A> Modifiers<E, A> {
             factors: Vec::new(),
             pending: Vec::new(),
             bound_product: 1.0,
-            function_count: 0,
+            attempt_count: 0,
+            attempt_places: false,
         })
     }
 
@@ -212,18 +189,13 @@ impl<E: Entity, A> Modifiers<E, A> {
         }
     }
 
-    fn set(
-        map: &mut EntityMap<E, Self>,
-        person: EntityId<E>,
-        key: ModifierKey,
-        scope: Scope,
-        factor: Factor<E, A>,
-    ) {
+    fn set(map: &mut EntityMap<E, Self>, person: EntityId<E>, modifier: Modifier<E, A>) {
         let modifiers = Self::entry(map, person);
-        let modifier = Modifier { key, scope, factor };
-        match modifiers.factors.iter_mut().find(|existing| {
-            existing.key == key && existing.scope.is_scheduled() == scope.is_scheduled()
-        }) {
+        match modifiers
+            .factors
+            .iter_mut()
+            .find(|existing| existing.key == modifier.key)
+        {
             Some(existing) => *existing = modifier,
             None => modifiers.factors.push(modifier),
         }
@@ -242,8 +214,8 @@ impl<E: Entity, A> Modifiers<E, A> {
         Self::refresh(map, person);
     }
 
-    /// Remove every modifier `key` on `person`, set or scheduled, and cancel
-    /// its schedules that have not started.
+    /// Remove every modifier `key` on `person` and cancel its schedules that
+    /// have not started.
     fn remove_key(map: &mut EntityMap<E, Self>, person: EntityId<E>, key: ModifierKey) {
         if let Some(modifiers) = map.get_mut(person) {
             modifiers.factors.retain(|modifier| modifier.key != key);
@@ -254,14 +226,29 @@ impl<E: Entity, A> Modifiers<E, A> {
         Self::refresh(map, person);
     }
 
-    /// Record that the schedule numbered `schedule` will start `key` later.
+    /// Cancel any pending schedule of `key` on `person` from before `generation`.
+    fn cancel_earlier_pending(
+        map: &mut EntityMap<E, Self>,
+        person: EntityId<E>,
+        key: ModifierKey,
+        generation: u32,
+    ) {
+        if let Some(modifiers) = map.get_mut(person) {
+            modifiers.pending.retain(|&(pending_key, pending_gen)| {
+                pending_key != key || pending_gen >= generation
+            });
+        }
+        Self::refresh(map, person);
+    }
+
+    /// Record that the schedule numbered `generation` will start `key` later.
     fn add_pending(
         map: &mut EntityMap<E, Self>,
         person: EntityId<E>,
         key: ModifierKey,
-        schedule: u32,
+        generation: u32,
     ) {
-        Self::entry(map, person).pending.push((key, schedule));
+        Self::entry(map, person).pending.push((key, generation));
     }
 
     /// Forget a pending schedule at its start. Returns whether it was still
@@ -270,7 +257,7 @@ impl<E: Entity, A> Modifiers<E, A> {
         map: &mut EntityMap<E, Self>,
         person: EntityId<E>,
         key: ModifierKey,
-        schedule: u32,
+        generation: u32,
     ) -> bool {
         let Some(modifiers) = map.get_mut(person) else {
             return false;
@@ -278,27 +265,27 @@ impl<E: Entity, A> Modifiers<E, A> {
         let count_before = modifiers.pending.len();
         modifiers
             .pending
-            .retain(|&pending| pending != (key, schedule));
+            .retain(|&pending| pending != (key, generation));
         let was_pending = modifiers.pending.len() < count_before;
         Self::refresh(map, person);
         was_pending
     }
 
-    /// Whether `person` has modifier `key` from a schedule made after
-    /// `schedule`.
-    fn has_later_schedule(
+    /// Whether `person` has an active modifier `key` from a call made after
+    /// `generation`.
+    fn has_later_generation(
         map: &EntityMap<E, Self>,
         person: EntityId<E>,
         key: ModifierKey,
-        schedule: u32,
+        generation: u32,
     ) -> bool {
         let Some(modifiers) = map.get(person) else {
             return false;
         };
-        modifiers.factors.iter().any(|modifier| {
-            modifier.key == key
-                && matches!(modifier.scope, Scope::Scheduled { schedule: other } if other > schedule)
-        })
+        modifiers
+            .factors
+            .iter()
+            .any(|modifier| modifier.key == key && modifier.generation > generation)
     }
 
     /// Upper bound on `person`'s product while their modifiers are unchanged,
@@ -315,27 +302,44 @@ impl<E: Entity, A> Modifiers<E, A> {
         product.max(1.0)
     }
 
+    /// Whether `person` has factors read per attempt, and whether any of
+    /// them names regions.
+    fn attempt_summary(map: &EntityMap<E, Self>, person: EntityId<E>) -> (bool, bool) {
+        match map.get(person) {
+            Some(modifiers) => (modifiers.attempt_count > 0, modifiers.attempt_places),
+            None => (false, false),
+        }
+    }
+
+    /// Collect `person`'s `(kind, factor)` pairs now into `out`: with an
+    /// `attempt` those read per attempt that cover it, without one the
+    /// others.
     fn collect(
         map: &EntityMap<E, Self>,
         person: EntityId<E>,
         context: &Context,
         argument: &A,
+        attempt: Option<&Attempt>,
         out: &mut SmallVec<[(ModifierKey, f64); 8]>,
     ) {
         let Some(modifiers) = map.get(person) else {
             return;
         };
-        let now = if modifiers.function_count > 0 {
-            context.get_current_time()
-        } else {
-            0.0
-        };
+        if attempt.is_some() && modifiers.attempt_count == 0 {
+            return;
+        }
+        let now = context.get_current_time();
         for modifier in &modifiers.factors {
-            let value = match &modifier.factor {
-                Factor::Constant(value) => *value,
-                Factor::Fn { f, since, .. } => f(context, person, now - since, argument),
+            let applies = match (&modifier.attempt, attempt) {
+                (None, None) => true,
+                (Some(limits), Some(attempt)) => limits.covers(attempt),
+                _ => false,
             };
-            out.push((modifier.key, value));
+            if applies {
+                let elapsed = now - modifier.since;
+                let value = modifier.factor.at(context, person, elapsed, argument);
+                out.push((modifier.key, value));
+            }
         }
     }
 }
@@ -358,8 +362,8 @@ struct InfectionState<E: Entity, D> {
     schedule_count: u32,
     /// Whether `setup_transmission_loop` has run.
     loop_started: bool,
-    /// Modifiers set by property values with `set_modifier_for`.
-    group_modifiers: GroupModifiers<E>,
+    /// Modifiers set on a query of property values.
+    group_modifiers: GroupModifiers<E, D>,
     /// Upper bound on the product of the group
     /// infectiousness modifiers, and at least one. Every forecast is scaled
     /// by it.
@@ -489,49 +493,61 @@ where
     Some(assigned.forecast_generation)
 }
 
-fn assert_valid_factor(kind: &str, factor: f64) {
-    assert!(
-        factor.is_finite() && factor >= 0.0,
-        "{kind} modifier factor must be finite and non-negative, got {factor}"
-    );
-}
-
-/// Set infectiousness modifier `key` on `person` and refresh their bound.
-fn set_infectiousness_factor<M: 'static, C: InfectionManager<M>>(
-    context: &mut C,
-    person: EntityId<C::Entity>,
+/// The parts of a modifier on one person that are stored with each side.
+struct PersonEntry<E: Entity, D> {
     key: ModifierKey,
-    scope: Scope,
-    factor: Factor<C::Entity, ()>,
-) where
-    Context: InfectionManager<M, Entity = C::Entity>,
-{
-    let state = state_mut::<M, _>(context);
-    Modifiers::set(&mut state.modifiers, person, key, scope, factor);
-    refresh_modifier_bound::<M, _>(context, person);
+    generation: u32,
+    infection_scoped: bool,
+    attempt: Option<Rc<AttemptLimits>>,
+    infectiousness: Option<Factor<E, ()>>,
+    susceptibility: Option<Factor<E, D>>,
 }
 
-/// Keep only the infectiousness modifiers on `person` that `keep` accepts, and
-/// refresh their bound.
-fn retain_infectiousness_factors<M: 'static, C: InfectionManager<M>>(
+/// Install `entry` on `person` from now, replacing any previous entry for
+/// its key on both sides, and refresh the infectiousness bound.
+fn install_person_modifier<M: 'static, C: InfectionManager<M>>(
     context: &mut C,
     person: EntityId<C::Entity>,
-    keep: impl Fn(&Modifier<C::Entity, ()>) -> bool,
+    entry: PersonEntry<C::Entity, C::Details>,
 ) where
     Context: InfectionManager<M, Entity = C::Entity>,
 {
+    let since = context.get_current_time();
+    let key = entry.key;
     let state = state_mut::<M, _>(context);
-    Modifiers::retain(&mut state.modifiers, person, keep);
-    refresh_modifier_bound::<M, _>(context, person);
-}
-
-fn assert_end_not_before_start(start: f64, end: Option<f64>) {
-    if let Some(end) = end {
-        assert!(
-            end >= start,
-            "modifier end {end} is before its start {start}"
-        );
+    match entry.infectiousness {
+        Some(factor) => Modifiers::set(
+            &mut state.modifiers,
+            person,
+            Modifier {
+                key,
+                generation: entry.generation,
+                infection_scoped: entry.infection_scoped,
+                attempt: entry.attempt.clone(),
+                factor,
+                since,
+            },
+        ),
+        None => Modifiers::retain(&mut state.modifiers, person, |modifier| modifier.key != key),
     }
+    match entry.susceptibility {
+        Some(factor) => Modifiers::set(
+            &mut state.susceptibility_modifiers,
+            person,
+            Modifier {
+                key,
+                generation: entry.generation,
+                infection_scoped: entry.infection_scoped,
+                attempt: entry.attempt,
+                factor,
+                since,
+            },
+        ),
+        None => Modifiers::retain(&mut state.susceptibility_modifiers, person, |modifier| {
+            modifier.key != key
+        }),
+    }
+    refresh_modifier_bound::<M, _>(context, person);
 }
 
 /// Which of `person`'s infections is current, from zero; `None` if never
@@ -599,8 +615,9 @@ where
     combined
 }
 
-/// Combined value of `side`'s group modifiers that are read per attempt, for
-/// an attempt by or on `person` through `through` at `place`.
+/// Combined value of `side`'s modifiers that are read per attempt, the
+/// person's and those set on a query, for an attempt by or on `person`
+/// through `through` at `place`.
 fn attempt_modifier<M: 'static, C: InfectionManager<M>>(
     context: &C,
     person: EntityId<C::Entity>,
@@ -615,22 +632,239 @@ where
     let Some(state) = state::<M, _>(context) else {
         return 1.0;
     };
-    if !state.group_modifiers.has_attempt_modifiers(side) {
+    let (person_has_any, person_has_places) = match side {
+        Side::Infectiousness => Modifiers::attempt_summary(&state.modifiers, person),
+        Side::Susceptibility => Modifiers::attempt_summary(&state.susceptibility_modifiers, person),
+    };
+    if !person_has_any && !state.group_modifiers.has_attempt_modifiers(side) {
         return 1.0;
     }
     let ctx: &Context = context.as_ref();
-    let place = if state.group_modifiers.has_place_entries() {
+    let place = if person_has_places || state.group_modifiers.has_place_entries() {
         region_path(ctx, place(ctx))
     } else {
         NO_PATH
     };
     let attempt = Attempt { through, place };
-    let details = details.map(|details| details as &dyn Any);
     let mut entries = SmallVec::new();
+    if person_has_any {
+        match (side, details) {
+            (Side::Infectiousness, _) => Modifiers::collect(
+                &state.modifiers,
+                person,
+                ctx,
+                &(),
+                Some(&attempt),
+                &mut entries,
+            ),
+            (Side::Susceptibility, Some(details)) => Modifiers::collect(
+                &state.susceptibility_modifiers,
+                person,
+                ctx,
+                details,
+                Some(&attempt),
+                &mut entries,
+            ),
+            (Side::Susceptibility, None) => {}
+        }
+    }
     state
         .group_modifiers
         .collect(ctx, person, side, Some(attempt), details, &mut entries);
     combine_side(context, person, side, &entries)
+}
+
+/// Set `effect` under `key` on one person.
+fn set_person_modifier<M: 'static, C: InfectionManager<M>>(
+    context: &mut C,
+    person: EntityId<C::Entity>,
+    key: ModifierKey,
+    effect: TransmissionModifier<C::Entity, C::Details>,
+) where
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details>,
+{
+    let places = match &effect.scope {
+        Scope::Everywhere => Vec::new(),
+        Scope::Places(regions) => regions.clone(),
+        Scope::Residents(_) => {
+            panic!("for_residents_of is for a modifier set on a query, not on one person")
+        }
+    };
+    if effect.is_empty() {
+        remove_person_modifier::<M, _>(context, person, key);
+        return;
+    }
+    effect.assert_valid();
+    let scheduled_for = if effect.infection_scoped {
+        let Some(index) = infection_index::<M, _>(context, person) else {
+            return;
+        };
+        Some(index)
+    } else {
+        None
+    };
+    let now = context.get_current_time();
+    let (start_bound, end_bound) = effect.active;
+    let already_ended = match end_bound {
+        Bound::Included(end) => now > end,
+        Bound::Excluded(end) => now >= end,
+        Bound::Unbounded => false,
+    };
+    if already_ended {
+        remove_person_modifier::<M, _>(context, person, key);
+        return;
+    }
+    let future_start = match start_bound {
+        Bound::Included(start) | Bound::Excluded(start) if start > now => Some(start),
+        _ => None,
+    };
+    let end_time = match end_bound {
+        Bound::Included(end) | Bound::Excluded(end) => Some(end),
+        Bound::Unbounded => None,
+    };
+    let attempt = effect.is_per_attempt().then(|| {
+        Rc::new(AttemptLimits {
+            limits: effect.limits,
+            places,
+        })
+    });
+    let state = state_mut::<M, _>(context);
+    let generation = state.schedule_count;
+    state.schedule_count = state.schedule_count.wrapping_add(1);
+    let entry = PersonEntry {
+        key,
+        generation,
+        infection_scoped: effect.infection_scoped,
+        attempt,
+        infectiousness: effect.infectiousness,
+        susceptibility: effect.susceptibility,
+    };
+
+    if let Some(start) = future_start {
+        Modifiers::add_pending(&mut state.modifiers, person, key, generation);
+        context.add_passive_plan(start, move |ctx| {
+            let state = state_mut::<M, _>(ctx);
+            let cancelled = !Modifiers::take_pending(&mut state.modifiers, person, key, generation);
+            let superseded =
+                Modifiers::has_later_generation(&state.modifiers, person, key, generation)
+                    || Modifiers::has_later_generation(
+                        &state.susceptibility_modifiers,
+                        person,
+                        key,
+                        generation,
+                    );
+            if cancelled || superseded {
+                return;
+            }
+            if let Some(expected_infection) = scheduled_for {
+                if infection_index::<M, _>(ctx, person) != Some(expected_infection)
+                    || !InfectionManager::<M>::is_infectious(ctx, person)
+                {
+                    return;
+                }
+            }
+            install_person_modifier::<M, _>(ctx, person, entry);
+        });
+    } else {
+        Modifiers::cancel_earlier_pending(&mut state.modifiers, person, key, generation);
+        install_person_modifier::<M, _>(context, person, entry);
+    }
+
+    if let Some(end) = end_time {
+        // Gone already if a reinfection or a later call replaced it.
+        context.add_passive_plan(end, move |ctx| {
+            let state = state_mut::<M, _>(ctx);
+            Modifiers::retain(&mut state.modifiers, person, |entry| {
+                entry.key != key || entry.generation != generation
+            });
+            Modifiers::retain(&mut state.susceptibility_modifiers, person, |entry| {
+                entry.key != key || entry.generation != generation
+            });
+            refresh_modifier_bound::<M, _>(ctx, person);
+        });
+    }
+}
+
+fn remove_person_modifier<M: 'static, C: InfectionManager<M>>(
+    context: &mut C,
+    person: EntityId<C::Entity>,
+    key: ModifierKey,
+) where
+    Context: InfectionManager<M, Entity = C::Entity>,
+{
+    let state = state_mut::<M, _>(context);
+    Modifiers::remove_key(&mut state.modifiers, person, key);
+    Modifiers::remove_key(&mut state.susceptibility_modifiers, person, key);
+    refresh_modifier_bound::<M, _>(context, person);
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Who a modifier is set on with
+/// [`set_modifier`](InfectionManager::set_modifier): one person
+/// (`EntityId`), or everyone whose properties equal a query
+/// (`with!(Person, WearsMask(true))`, or `with!(Person)` for everyone).
+pub trait ModifierTarget<E: Entity>: sealed::Sealed {
+    #[doc(hidden)]
+    fn set_modifier<M: 'static, C, K: ModifierKind>(
+        self,
+        context: &mut C,
+        modifier: K,
+        effect: TransmissionModifier<E, C::Details>,
+    ) where
+        C: InfectionManager<M, Entity = E>,
+        Context: InfectionManager<M, Entity = E, Details = C::Details>;
+}
+
+impl<E: Entity> sealed::Sealed for EntityId<E> {}
+
+impl<E: Entity> ModifierTarget<E> for EntityId<E> {
+    fn set_modifier<M: 'static, C, K: ModifierKind>(
+        self,
+        context: &mut C,
+        modifier: K,
+        effect: TransmissionModifier<E, C::Details>,
+    ) where
+        C: InfectionManager<M, Entity = E>,
+        Context: InfectionManager<M, Entity = E, Details = C::Details>,
+    {
+        set_person_modifier::<M, C>(context, self, modifier.key(), effect);
+    }
+}
+
+impl<E: Entity, T> sealed::Sealed for EntityPropertyTuple<E, T> {}
+
+impl<E: Entity, T: PropertyList<E> + Eq + Hash> ModifierTarget<E> for EntityPropertyTuple<E, T> {
+    fn set_modifier<M: 'static, C, K: ModifierKind>(
+        self,
+        context: &mut C,
+        modifier: K,
+        effect: TransmissionModifier<E, C::Details>,
+    ) where
+        C: InfectionManager<M, Entity = E>,
+        Context: InfectionManager<M, Entity = E, Details = C::Details>,
+    {
+        let ctx: &Context = (*context).as_ref();
+        let regions = match &effect.scope {
+            Scope::Everywhere => &[][..],
+            Scope::Residents(regions) | Scope::Places(regions) => regions,
+        };
+        let levels: SmallVec<[usize; 8]> = regions
+            .iter()
+            .map(|&region| region_depth(ctx, region))
+            .collect();
+        let now = context.get_current_time();
+        state_mut::<M, _>(context).group_modifiers.set(
+            modifier.key(),
+            self.into_inner(),
+            effect,
+            &levels,
+            now,
+        );
+        refresh_group_bound::<M, _>(context);
+    }
 }
 
 /// Recompute the bound on the group infectiousness modifiers after they
@@ -749,9 +983,12 @@ where
                     previous.forecast_generation.wrapping_add(1),
                 )
             });
-        // Modifiers scheduled for the previous infection end with it.
+        // Modifiers scoped to the previous infection end with it.
         Modifiers::retain(&mut state.modifiers, person, |modifier| {
-            !modifier.scope.is_scheduled()
+            !modifier.infection_scoped
+        });
+        Modifiers::retain(&mut state.susceptibility_modifiers, person, |modifier| {
+            !modifier.infection_scoped
         });
         let modifier_bound = Modifiers::bound(&state.modifiers, person);
         let replaced = state.assigned.insert(
@@ -903,7 +1140,14 @@ where
             return 1.0;
         };
         let mut entries = SmallVec::new();
-        Modifiers::collect(&state.modifiers, person, self.as_ref(), &(), &mut entries);
+        Modifiers::collect(
+            &state.modifiers,
+            person,
+            self.as_ref(),
+            &(),
+            None,
+            &mut entries,
+        );
         state.group_modifiers.collect(
             self.as_ref(),
             person,
@@ -915,35 +1159,40 @@ where
         combine_side(self, person, Side::Infectiousness, &entries)
     }
 
-    /// Set what `modifier` does to everyone whose properties equal `target`
-    /// (`with!(Person, WearsMask(true))`, or `with!(Person)` for everyone),
-    /// read from their values at every attempt, and within the regions and
-    /// settings `effect` names. Setting it again for the same values and
-    /// region replaces it, and setting a [`TransmissionModifier`] with no
-    /// factors clears it. Entries of one kind keyed by different property
-    /// lists multiply.
-    fn set_modifier_for<K: ModifierKind, T: PropertyList<Self::Entity> + Eq + Hash>(
+    /// Set what `modifier` does to `target`: one person, or everyone whose
+    /// properties equal a query (`with!(Person, WearsMask(true))`, or
+    /// `with!(Person)` for everyone), read from their values at every
+    /// attempt. Setting it again for the same person, or the same values and
+    /// region, replaces it, and a [`TransmissionModifier`] with no factors
+    /// clears it. A person's modifier, and query entries of one kind keyed
+    /// by different property lists, all combine.
+    ///
+    /// A [`clock_time`](TransmissionModifier::clock_time) window on one
+    /// person starts and ends with passive plans, which do not keep the
+    /// simulation running on their own; where two windows of one kind
+    /// overlap, the later call takes precedence and the earlier one does not
+    /// resume after it.
+    ///
+    /// # Panics
+    ///
+    /// If `target` is a person and `effect` has
+    /// [`for_residents_of`](TransmissionModifier::for_residents_of), or
+    /// `target` is a query and `effect` has
+    /// [`for_current_infection`](TransmissionModifier::for_current_infection).
+    fn set_modifier<K: ModifierKind>(
         &mut self,
-        target: EntityPropertyTuple<Self::Entity, T>,
+        target: impl ModifierTarget<Self::Entity>,
         modifier: K,
-        effect: TransmissionModifier,
-    ) {
-        let context: &Context = self.as_ref();
-        let levels: SmallVec<[usize; 8]> = effect
-            .regions()
-            .iter()
-            .map(|&region| region_depth(context, region))
-            .collect();
-        state_mut::<M, _>(self)
-            .group_modifiers
-            .set::<T, Self::Details>(modifier.key(), target.into_inner(), effect, &levels);
-        refresh_group_bound::<M, _>(self);
+        effect: TransmissionModifier<Self::Entity, Self::Details>,
+    ) where
+        Context: InfectionManager<M, Details = Self::Details>,
+    {
+        target.set_modifier::<M, Self, K>(self, modifier, effect);
     }
 
-    /// Clear every entry of `modifier` set with
-    /// [`set_modifier_for`](Self::set_modifier_for), across all property
-    /// targets and regions. Per-person modifiers of the same kind are not
-    /// affected.
+    /// Clear every entry of `modifier` set on a query, across all property
+    /// lists and regions. Modifiers of the same kind set on one person are
+    /// not affected.
     fn clear_modifier<K: ModifierKind>(&mut self, modifier: K) {
         state_mut::<M, _>(self)
             .group_modifiers
@@ -951,8 +1200,9 @@ where
         refresh_group_bound::<M, _>(self);
     }
 
-    /// Product of the infectiousness factors on `person` that are read per
-    /// attempt and cover one in their group of `setting` (`1.0` if none).
+    /// Combined value of the infectiousness factors on `person`, their own
+    /// and those set on a query, that are read per attempt and cover one in
+    /// their group of `setting` (`1.0` if none).
     /// Nothing else applies them: a model that sets modifiers with
     /// [`in_settings`](TransmissionModifier::in_settings) or
     /// [`in_regions`](TransmissionModifier::in_regions) multiplies this
@@ -993,8 +1243,9 @@ where
         )
     }
 
-    /// Product of the infectiousness factors on `person` that are read per
-    /// attempt and cover one along an edge of `layer` (`1.0` if none).
+    /// Combined value of the infectiousness factors on `person`, their own
+    /// and those set on a query, that are read per attempt and cover one
+    /// along an edge of `layer` (`1.0` if none).
     /// `place` is the region the edge is located in, if the model gives its
     /// edges one, e.g. in their data. Nothing else applies these factors: a
     /// network model that sets modifiers with
@@ -1039,131 +1290,11 @@ where
         )
     }
 
-    /// Scale `person`'s infectiousness by a finite, non-negative `factor`
-    /// until `modifier` is removed; setting it again replaces it. It
-    /// belongs to the person, so it survives reinfection.
-    fn set_infectiousness_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-    ) {
-        assert_valid_factor("infectiousness", factor);
-        set_infectiousness_factor::<M, _>(
-            self,
-            person,
-            modifier.key(),
-            Scope::Set,
-            Factor::Constant(factor),
-        );
-    }
-
-    /// As [`set_infectiousness_modifier`](Self::set_infectiousness_modifier),
-    /// with a factor in `[0, 1]` computed at every read from the context, the
-    /// person and the time since it was set.
-    fn set_infectiousness_modifier_fn<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>, f64) -> f64 + 'static,
-    ) {
-        self.set_infectiousness_modifier_fn_with_max(person, modifier, 1.0, f);
-    }
-
-    /// As [`set_infectiousness_modifier_fn`](Self::set_infectiousness_modifier_fn)
-    /// for a function returning values in `[0, max]`. The person is forecast
-    /// at `max` throughout, so a loose `max` costs rejected proposals.
-    fn set_infectiousness_modifier_fn_with_max<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        max: f64,
-        f: impl Fn(&Context, EntityId<Self::Entity>, f64) -> f64 + 'static,
-    ) {
-        assert_valid_factor("infectiousness", max);
-        let since = self.get_current_time();
-        set_infectiousness_factor::<M, _>(
-            self,
-            person,
-            modifier.key(),
-            Scope::Set,
-            Factor::checked_fn(
-                "infectiousness",
-                since,
-                max,
-                move |context, person, elapsed, _| f(context, person, elapsed),
-            ),
-        );
-    }
-
-    /// Remove infectiousness `modifier` from `person`, whether set or
-    /// scheduled, and cancel schedules of it that have not started.
-    fn remove_infectiousness_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-    ) {
-        let state = state_mut::<M, _>(self);
-        Modifiers::remove_key(&mut state.modifiers, person, modifier.key());
-        refresh_modifier_bound::<M, _>(self, person);
-    }
-
-    /// Set `modifier` on `person`'s current infection at `start` and, if
-    /// given, remove it at `end`. It belongs to this infection: a reinfection
-    /// drops it, and it multiplies with the same kind set on the person. One
-    /// schedule of a kind is active at a time: where two overlap, the later
-    /// call's applies and the earlier one does not resume after it. The start and
-    /// end do not keep the simulation running on their own.
-    /// No-op if `person` was never infected.
-    ///
-    /// # Panics
-    ///
-    /// If `end` is before `start`.
-    fn schedule_infectiousness_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-        start: f64,
-        end: Option<f64>,
-    ) {
-        assert_valid_factor("infectiousness", factor);
-        assert_end_not_before_start(start, end);
-        let Some(scheduled_for) = infection_index::<M, _>(self, person) else {
-            return;
-        };
-        let key = modifier.key();
-        let state = state_mut::<M, _>(self);
-        let schedule = state.schedule_count;
-        let scope = Scope::Scheduled { schedule };
-        state.schedule_count = state.schedule_count.wrapping_add(1);
-        Modifiers::add_pending(&mut state.modifiers, person, key, schedule);
-        self.add_passive_plan(start, move |ctx| {
-            let state = state_mut::<M, _>(ctx);
-            let cancelled = !Modifiers::take_pending(&mut state.modifiers, person, key, schedule);
-            if cancelled || Modifiers::has_later_schedule(&state.modifiers, person, key, schedule) {
-                return;
-            }
-            if infection_index::<M, _>(ctx, person) == Some(scheduled_for)
-                && InfectionManager::<M>::is_infectious(ctx, person)
-            {
-                set_infectiousness_factor::<M, _>(
-                    ctx,
-                    person,
-                    key,
-                    scope,
-                    Factor::Constant(factor),
-                );
-            }
-        });
-        if let Some(end) = end {
-            // Gone already if a reinfection or a later schedule replaced it.
-            self.add_passive_plan(end, move |ctx| {
-                retain_infectiousness_factors::<M, _>(ctx, person, |modifier| {
-                    modifier.key != key || modifier.scope != scope
-                });
-            });
-        }
+    /// Remove `modifier` from `person` (both infectiousness and susceptibility)
+    /// and cancel any scheduled start of it that has not fired yet. Entries
+    /// of the same kind set on a query are not affected.
+    fn remove_modifier<K: ModifierKind>(&mut self, person: EntityId<Self::Entity>, modifier: K) {
+        remove_person_modifier::<M, _>(self, person, modifier.key());
     }
 
     /// Probability that an attempt by `infector` carrying `details` infects
@@ -1214,6 +1345,7 @@ where
             person,
             self.as_ref(),
             details,
+            None,
             &mut entries,
         );
         state.group_modifiers.collect(
@@ -1225,102 +1357,6 @@ where
             &mut entries,
         );
         combine_side(self, person, Side::Susceptibility, &entries)
-    }
-
-    /// Scale `person`'s susceptibility by a finite, non-negative `factor`
-    /// until `modifier` is removed; setting it again replaces it.
-    fn set_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-    ) {
-        assert_valid_factor("susceptibility", factor);
-        let state = state_mut::<M, _>(self);
-        Modifiers::set(
-            &mut state.susceptibility_modifiers,
-            person,
-            modifier.key(),
-            Scope::Set,
-            Factor::Constant(factor),
-        );
-    }
-
-    /// As [`set_susceptibility_modifier`](Self::set_susceptibility_modifier),
-    /// with a factor computed at every read from the context, the person,
-    /// the time since it was set and the details of the attempt, so it can
-    /// differ by variant.
-    fn set_susceptibility_modifier_fn<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>, f64, &Self::Details) -> f64 + 'static,
-    ) {
-        let since = self.get_current_time();
-        let state = state_mut::<M, _>(self);
-        Modifiers::set(
-            &mut state.susceptibility_modifiers,
-            person,
-            modifier.key(),
-            Scope::Set,
-            // No maximum: susceptibility has no forecast to bound.
-            Factor::checked_fn("susceptibility", since, f64::INFINITY, f),
-        );
-    }
-
-    /// Remove susceptibility `modifier` from `person`, whether set or
-    /// scheduled, and cancel schedules of it that have not started.
-    fn remove_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-    ) {
-        let state = state_mut::<M, _>(self);
-        Modifiers::remove_key(&mut state.susceptibility_modifiers, person, modifier.key());
-    }
-
-    /// Set susceptibility `modifier` on `person` at time `start` and, if
-    /// given, remove it at `end`. It multiplies with the same kind set on the
-    /// person. One schedule of a kind is active at a time: where two overlap, the
-    /// later call's applies and the earlier one does not resume after it. The
-    /// start and end do not keep the simulation running on their own.
-    ///
-    /// # Panics
-    ///
-    /// If `end` is before `start`.
-    fn schedule_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-        start: f64,
-        end: Option<f64>,
-    ) {
-        assert_valid_factor("susceptibility", factor);
-        assert_end_not_before_start(start, end);
-        let key = modifier.key();
-        let state = state_mut::<M, _>(self);
-        let schedule = state.schedule_count;
-        let scope = Scope::Scheduled { schedule };
-        state.schedule_count = state.schedule_count.wrapping_add(1);
-        Modifiers::add_pending(&mut state.susceptibility_modifiers, person, key, schedule);
-        self.add_passive_plan(start, move |ctx| {
-            let modifiers = &mut state_mut::<M, _>(ctx).susceptibility_modifiers;
-            let cancelled = !Modifiers::take_pending(modifiers, person, key, schedule);
-            if cancelled || Modifiers::has_later_schedule(modifiers, person, key, schedule) {
-                return;
-            }
-            Modifiers::set(modifiers, person, key, scope, Factor::Constant(factor));
-        });
-        if let Some(end) = end {
-            // Gone already if a later schedule replaced it or it was removed.
-            self.add_passive_plan(end, move |ctx| {
-                let state = state_mut::<M, _>(ctx);
-                Modifiers::retain(&mut state.susceptibility_modifiers, person, |modifier| {
-                    modifier.key != key || modifier.scope != scope
-                });
-            });
-        }
     }
 
     /// Called when `infectee` is infected, after their rate function is

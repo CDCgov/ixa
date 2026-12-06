@@ -8,12 +8,12 @@ use std::ops::{Bound, RangeBounds};
 
 use smallvec::SmallVec;
 
-use crate::core_epi::group_modifiers::parse_time_range;
 use crate::core_epi::modifier_kinds::ModifierKey;
 use crate::core_epi::regions::{
     entity_region_path, region_path, RegionId, RegionPath, MAX_REGION_LEVELS, NO_PATH, NO_REGION,
 };
 use crate::core_epi::settings::{region_of_setting, Itinerary, SettingKind, MAX_SETTINGS};
+use crate::core_epi::transmission_modifier::parse_time_range;
 use crate::entity::property_list::{values_for_entity, PropertyList};
 use crate::entity::EntityId;
 use crate::{Context, HashMap};
@@ -125,7 +125,7 @@ impl<S: SettingKind> ItineraryModifier<S> {
     /// If either bound is not finite, or if the start is after the end (or
     /// equal when either bound is excluded).
     #[must_use]
-    pub fn during(mut self, times: impl RangeBounds<f64>) -> Self {
+    pub fn clock_time(mut self, times: impl RangeBounds<f64>) -> Self {
         self.effect.active = parse_time_range(times);
         self
     }

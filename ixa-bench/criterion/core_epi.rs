@@ -384,7 +384,7 @@ fn bench_modifiers(c: &mut Criterion) {
     }
 
     // State-level resident modifier (person is at Tract depth = 2).
-    InfectionManager::<Homogeneous>::set_modifier_for(
+    InfectionManager::<Homogeneous>::set_modifier(
         &mut context,
         with!(Person, Masked(true)),
         BenchMandate,
@@ -393,7 +393,7 @@ fn bench_modifiers(c: &mut Criterion) {
             .for_residents_of([state]),
     );
     // State-level place + setting modifier.
-    InfectionManager::<Homogeneous>::set_modifier_for(
+    InfectionManager::<Homogeneous>::set_modifier(
         &mut context,
         with!(Person, Masked(true)),
         BenchAdvisory,

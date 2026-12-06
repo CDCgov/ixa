@@ -30,10 +30,10 @@ pub mod regions;
 pub mod settings;
 pub mod step_fn;
 pub mod transmission_manager;
+pub mod transmission_modifier;
 
-pub use group_modifiers::{ModifierValue, TransmissionModifier};
 pub use infection_manager::{
-    InfectionManager, InfectiousnessAssignedEvent, PastInfection, RateAssignment,
+    InfectionManager, InfectiousnessAssignedEvent, ModifierTarget, PastInfection, RateAssignment,
 };
 pub use itinerary_modifiers::ItineraryModifier;
 pub use modifier_kinds::{ActiveModifiers, ModifierId, ModifierKind, ModifiersExt};
@@ -47,3 +47,4 @@ pub use settings::{
 };
 pub use step_fn::StepFn;
 pub use transmission_manager::TransmissionManager;
+pub use transmission_modifier::{ModifierValue, TransmissionModifier};

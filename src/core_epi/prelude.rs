@@ -26,17 +26,17 @@
 //! context.init_random(42);
 //! let person = context.add_entity(Person).unwrap();
 //! context.set_setting_alpha(Setting::Household, 1.0);
-//! context.set_infectiousness_modifier(person, Mask, 0.5);
+//! context.set_modifier(person, Mask, TransmissionModifier::new().infectiousness(0.5));
 //! context.setup_transmission_loop();
 //! context.seed_infection(person);
 //! ```
-
+//!
 pub use super::{
     ActiveModifiers, AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InfectionManager,
     InfectiousnessAssignedEvent, InvertibleRate, Itinerary, ItineraryAssignment, ItineraryModifier,
-    ModifierId, ModifierKind, ModifierValue, ModifiersExt, PastInfection, RateAssignment, RegionId,
-    RegionLevel, RegionsExt, SettingGroupId, SettingKind, SettingsExt, StepFn,
-    TransformedInvertibleRateFn, TransmissionManager, TransmissionModifier, MAX_REGION_LEVELS,
-    MAX_SETTINGS,
+    ModifierId, ModifierKind, ModifierTarget, ModifierValue, ModifiersExt, PastInfection,
+    RateAssignment, RegionId, RegionLevel, RegionsExt, SettingGroupId, SettingKind, SettingsExt,
+    StepFn, TransformedInvertibleRateFn, TransmissionManager, TransmissionModifier,
+    MAX_REGION_LEVELS, MAX_SETTINGS,
 };
 pub use crate::{define_modifier, define_regions, define_settings};

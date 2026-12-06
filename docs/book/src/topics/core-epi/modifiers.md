@@ -5,9 +5,19 @@ a _kind_: setting a modifier of the same kind replaces the previous value, while
 modifiers of different kinds multiply. See `examples/core-epi-antiviral` for an
 antiviral intervention example.
 
-A modifier is set either on one person, or on everyone with given property
-values, optionally limited to regions and settings
-([modifiers by property, region and setting](#modifiers-by-property-region-and-setting)).
+One method sets every modifier: `set_modifier(target, kind, effect)`. The
+target is one person, or a `with!` query for everyone with given property
+values ([modifiers by property, region and setting](#modifiers-by-property-region-and-setting)).
+The effect is a `TransmissionModifier`, built the same way for both:
+
+| Option                                   | On one person | On a query         |
+| ---------------------------------------- | ------------- | ------------------ |
+| `infectiousness`, `susceptibility`       | yes           | yes                |
+| `infectiousness_fn`, `susceptibility_fn` | yes           | yes                |
+| `clock_time`                             | yes           | yes                |
+| `in_settings`, `in_layers`, `in_regions` | yes           | yes                |
+| `for_current_infection`                  | yes           | panics             |
+| `for_residents_of`                       | panics        | yes                |
 
 ## Modifier kinds
 
@@ -27,7 +37,7 @@ file. `add_modifier_kind` returns a `ModifierId`, which the same methods accept:
 // `interventions` holds a name and a factor each, e.g. ("ventilation", 0.8).
 for (name, factor) in interventions {
     let kind = context.add_modifier_kind(&name);
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         kind,
         TransmissionModifier::new().infectiousness(factor),
@@ -44,64 +54,81 @@ gives the name of one. Their names are shared by the whole context and adding
 a name twice panics, so add each kind in one place and look it up elsewhere
 with `modifier_kind_by_name`. Declared kinds have no name to collide with.
 
-A kind keys each sort of modifier separately: one kind can have a person's own
-infectiousness modifier, their own susceptibility modifier, and
-[modifiers by property](#modifiers-by-property-region-and-setting). All of them
-multiply, and each is removed or cleared by its own call.
+A kind keys a modifier set on a person separately from one
+[set on a query](#modifiers-by-property-region-and-setting). Both multiply,
+and each is removed or cleared by its own call.
 
-## Setting a modifier
+## Setting a modifier on a person
 
-`set_infectiousness_modifier` and `set_susceptibility_modifier` take effect
-immediately and persist until the matching `remove_` call, across any number of
-infections. They can be set before the person is ever infected.
+With a person as the target, `set_modifier` applies a `TransmissionModifier`
+to that person. By default it takes effect immediately and persists until
+`remove_modifier` is called (or until replaced by setting the same kind again,
+or cleared with `TransmissionModifier::new()`), across any number of
+infections. A single `TransmissionModifier` can set infectiousness,
+susceptibility, or both, and can be set before the person is ever infected.
 
 ```rust
 define_modifier!(Mask);
 define_modifier!(Vaccine);
 
-// Halves this person's infectiousness until removed.
-context.set_infectiousness_modifier(person, Mask, 0.5);
+// Halves this person's infectiousness and susceptibility until removed.
+context.set_modifier(
+    person,
+    Mask,
+    TransmissionModifier::new().infectiousness(0.5).susceptibility(0.5),
+);
 
 // Halves this person's susceptibility until removed.
-context.set_susceptibility_modifier(person, Vaccine, 0.5);
+context.set_modifier(person, Vaccine, TransmissionModifier::new().susceptibility(0.5));
 
-context.remove_infectiousness_modifier(person, Mask);
+context.remove_modifier(person, Mask);
 ```
 
 A factor can be any finite non-negative number, provided the resulting
 [susceptibility](infections.md#susceptibility) does not exceed `1.0`.
 
-## Scheduling a modifier
+## Time windows and infection scope
 
-The `schedule_` methods apply a modifier at a start time and optionally remove
-it at an end time. A schedule does not keep the simulation running: if nothing
-else is planned before its start or end, the simulation ends first.
+`clock_time` limits a `TransmissionModifier` to a window of simulation time,
+such as `.clock_time(14.0..194.0)`. Open-ended ranges (`10.0..`, `..60.0`) and
+inclusive bounds (`10.0..=60.0`) are accepted too. On a person, a future start
+or an end is scheduled as a passive plan, so it does not keep the simulation
+running on its own: if nothing else is planned before its start or end, the
+simulation ends first.
+
+`for_current_infection` scopes the modifier to the person's current infection
+(like a treatment): it is a no-op if they were never infected, starts only if
+they are still infectious with that infection when a future window opens, and
+ends if they are infected again.
 
 ```rust
 define_modifier!(Antiviral);
 define_modifier!(Vaccine);
 
-// Scales infectiousness to 25% from one day in, for the rest of the infection.
+// Scales infectiousness to 25% from one day in, for the rest of this infection.
 let now = context.get_current_time();
-context.schedule_infectiousness_modifier(person, Antiviral, 0.25, now + 1.0, None);
+context.set_modifier(
+    person,
+    Antiviral,
+    TransmissionModifier::new()
+        .infectiousness(0.25)
+        .clock_time(now + 1.0..)
+        .for_current_infection(),
+);
 
-// Halves susceptibility from day 14 to day 194.
-context.schedule_susceptibility_modifier(person, Vaccine, 0.5, 14.0, Some(194.0));
+// Halves susceptibility from day 14 to day 194 (survives reinfection).
+context.set_modifier(
+    person,
+    Vaccine,
+    TransmissionModifier::new()
+        .susceptibility(0.5)
+        .clock_time(14.0..194.0),
+);
 ```
 
-For both infectiousness and susceptibility:
-
-- If two scheduled modifiers of the same kind overlap, the more recently
-  scheduled one takes precedence.
-- A scheduled modifier multiplies with a modifier of the same kind set directly.
-- The matching `remove_` call removes both, and cancels any schedule of that
-  kind that has not started yet.
-
-A scheduled infectiousness modifier is scoped to the person's current infection
-(like a treatment): it starts only if they are still infectious with that
-infection, ends if they are infected again, and does nothing for someone never
-infected. A scheduled susceptibility modifier is scoped to the person, so it
-survives reinfection.
+When two scheduled modifiers of the same kind overlap on a person, the more
+recently set one takes precedence. Calling `remove_modifier` removes any active
+entry of that kind and cancels any scheduled start that has not fired yet.
 
 ## Raising infectiousness
 
@@ -112,7 +139,7 @@ reforecasts when a person's modifier increases.
 define_modifier!(Coughing);
 
 // Triples this person's infectiousness while they have a cough.
-context.set_infectiousness_modifier(person, Coughing, 3.0);
+context.set_modifier(person, Coughing, TransmissionModifier::new().infectiousness(3.0));
 ```
 
 If your model does not use `setup_transmission_loop`, you must
@@ -120,59 +147,73 @@ If your model does not use `setup_transmission_loop`, you must
 
 ## Factors that change over time
 
-The `set_*_fn` methods accept a closure evaluated on every read with the
-context, the person, and the time elapsed since the modifier was set.
-Susceptibility closures also receive the attempt's
-[details](infections.md#infection-details):
-
-```rust
-// Protection that wanes linearly over 180 days.
-context.set_susceptibility_modifier_fn(person, Vaccine, |_context, _person, elapsed, _details| {
-    (0.5 + 0.5 * elapsed / 180.0).min(1.0)
-});
-```
-
-`StepFn` represents a piecewise-constant factor:
+`StepFn` represents a piecewise-constant factor indexed by the time elapsed
+since the modifier took effect, and can be passed directly to `infectiousness`
+or `susceptibility`. A modifier takes effect when it is set, or at the start of
+its `clock_time` window if that is later, on a person and on a query alike:
 
 ```rust
 // 80% protection for 90 days, then 50%.
 let protection = StepFn::new(0.2).step_at(90.0, 0.5);
-context.set_susceptibility_modifier_fn(person, Vaccine, move |_context, _person, elapsed, _details| {
-    protection.at(elapsed)
-});
+context.set_modifier(
+    person,
+    Vaccine,
+    TransmissionModifier::new().susceptibility(protection),
+);
+```
+
+For arbitrary functions, `infectiousness_fn` and `susceptibility_fn` accept a
+closure evaluated on every read with the context, the person, and the time
+elapsed since the modifier took effect. Susceptibility closures also receive
+the attempt's [details](infections.md#infection-details):
+
+```rust
+// Protection that wanes linearly over 180 days.
+context.set_modifier(
+    person,
+    Vaccine,
+    TransmissionModifier::new().susceptibility_fn(|_context, _person, elapsed, _details| {
+        (0.5 + 0.5 * elapsed / 180.0).min(1.0)
+    }),
+);
 ```
 
 For a factor that follows the course of the infection, read
 `time_since_infection(person)` in the closure (`None` if never infected).
 
-An infectiousness closure must return values in `[0, 1]` because the loop cannot
-detect when it increases. If it can exceed `1.0`, declare an upper bound
-instead:
+An `infectiousness_fn` closure must return values in `[0, 1]` because the loop
+cannot detect when it increases. If it can exceed `1.0`, declare an upper bound
+with `infectiousness_fn_with_max` instead:
 
 ```rust
 // A cough that worsens over two days, to three times the usual rate.
-context.set_infectiousness_modifier_fn_with_max(person, Coughing, 3.0, |_context, _person, elapsed| {
-    (1.0 + elapsed).min(3.0)
-});
+context.set_modifier(
+    person,
+    Coughing,
+    TransmissionModifier::new().infectiousness_fn_with_max(3.0, |_context, _person, elapsed| {
+        (1.0 + elapsed).min(3.0)
+    }),
+);
 ```
 
 The person is forecast at that maximum throughout, so a loose bound causes more
-rejected proposals. If changes occur at known times, scheduling plain
-`set_infectiousness_modifier` calls is more efficient.
+rejected proposals. If changes occur at known times, scheduling constant
+modifiers with `clock_time` is more efficient.
 
 ## Modifiers by property, region and setting
 
-`set_modifier_for` sets a modifier on everyone whose properties have given
-values, in one call and with no pass over the people it covers. Who is covered
-is read from their properties at every attempt, so it follows a person whose
-values change. See `examples/core-epi-geography` for a complete model.
+With a `with!` query as the target, `set_modifier` sets a modifier on everyone
+whose properties have given values, in one call and with no pass over the
+people it covers. Who is covered is read from their properties at every
+attempt, so it follows a person whose values change. See
+`examples/core-epi-geography` for a complete model.
 
 ```rust
 define_modifier!(MaskMandate);
 define_property!(struct WearsMask(bool), Person, default_const = WearsMask(false));
 
 // Everyone who wears a mask: 40% as infectious, 60% as susceptible.
-context.set_modifier_for(
+context.set_modifier(
     with!(Person, WearsMask(true)),
     MaskMandate,
     TransmissionModifier::new()
@@ -181,18 +222,18 @@ context.set_modifier_for(
 );
 ```
 
-The target is a `with!` query: one or more property values, or `with!(Person)`
-for everyone. A `TransmissionModifier` holds a factor for each side; one left
-out is `1.0`.
+The query is one or more property values, or `with!(Person)` for everyone. A
+`TransmissionModifier` holds one factor for each side, so a later call for a
+side replaces an earlier one; a side left out is `1.0`.
 
 Setting the same kind again for the same values replaces the entry, and
 setting a `TransmissionModifier` with no factors clears that single entry.
 `clear_modifier` clears every entry of a kind at once, across all targets and
-regions, without affecting per-person modifiers:
+regions, without affecting modifiers set on one person:
 
 ```rust
 // Clear one entry.
-context.set_modifier_for(with!(Person, WearsMask(true)), MaskMandate, TransmissionModifier::new());
+context.set_modifier(with!(Person, WearsMask(true)), MaskMandate, TransmissionModifier::new());
 
 // Clear every entry of the kind.
 context.clear_modifier(MaskMandate);
@@ -204,70 +245,81 @@ kinds do. The order of the properties is part of the list:
 entries, so write each list one way.
 
 A factor that varies smoothly, or depends on something that is not a property
-value, does not fit an entry. Put a population-wide one such as seasonal
-forcing in
-[`contact_multiplier`](transmission.md#contact-structure), and one on
-susceptibility in [`base_susceptibility`](infections.md#susceptibility).
+value, is a closure, as on a person: `infectiousness_fn` and
+`susceptibility_fn` are called for each person the entry covers, with the time
+since the entry took effect.
+
+```rust
+// Seasonal forcing for everyone, between 0.6 and 1.
+context.set_modifier(
+    with!(Person),
+    Season,
+    TransmissionModifier::new().infectiousness_fn(|context, _person, _elapsed| {
+        let day = context.get_current_time();
+        0.8 + 0.2 * (std::f64::consts::TAU * day / 365.0).cos()
+    }),
+);
+```
+
+An infectiousness closure on a query that can exceed `1.0` needs
+`infectiousness_fn_with_max`, and [raises everyone's forecast](#factors-above-one)
+to that maximum.
 
 ### Factors over time
 
-`during` limits a modifier to a simulation-time window (not time since
-infection), covering infectiousness, susceptibility and `susceptibility_by`
-together:
+`clock_time` limits an entry to a window of simulation time (not time since
+infection), covering both sides together:
 
 ```rust
 // Active from day 10 until day 60.
-context.set_modifier_for(
+context.set_modifier(
     with!(Person, WearsMask(true)),
     MaskMandate,
     TransmissionModifier::new()
         .infectiousness(0.4)
         .susceptibility(0.6)
-        .during(10.0..60.0),
+        .clock_time(10.0..60.0),
 );
 ```
 
-Open-ended ranges (`10.0..`, `..60.0`) and inclusive bounds (`10.0..=60.0`) are
-accepted too.
-
-For a factor that changes across several stages, pass a `StepFn` of simulation
-time (not of the time since the call):
+For a factor that changes across several stages, pass a `StepFn`. As on a
+person, it counts from when the entry takes effect: the start of its
+`clock_time` window, or the time of the call if that is later.
 
 ```rust
-// A mandate from day 10, relaxed at day 40 and lifted at day 70.
-context.set_modifier_for(
+// A mandate from day 10, relaxed 30 days in and lifted at day 70.
+context.set_modifier(
     with!(Person, WearsMask(true)),
     MaskMandate,
     TransmissionModifier::new()
-        .infectiousness(StepFn::new(1.0).step_at(10.0, 0.4).step_at(40.0, 0.7).step_at(70.0, 1.0)),
+        .infectiousness(StepFn::new(0.4).step_at(30.0, 0.7))
+        .clock_time(10.0..70.0),
 );
 ```
 
-An intervention whose start is not known ahead, such as one triggered by a
-case count, can either set a `during` window when it starts or be cleared by a
-plan (`add_passive_plan` + `clear_modifier`) when it ends.
+So an intervention whose start is not known ahead, such as one triggered by a
+case count, is set when it starts with the same `StepFn`, and a `clock_time`
+window from then (or a plan with `clear_modifier`) ends it.
 
 ### Susceptibility by infection details
 
-`susceptibility_by` adds a factor computed from the
-[details](infections.md#infection-details) of each attempt, here a
-[variant](infections.md#variants). It multiplies with the `susceptibility`
-factor:
+The last argument of a `susceptibility_fn` closure is the
+[details](infections.md#infection-details) of the attempt, here a
+[variant](infections.md#variants):
 
 ```rust
 // Masks protect the wearer less against the escape variant.
-context.set_modifier_for(
+context.set_modifier(
     with!(Person, Masked(true)),
     Masking,
-    TransmissionModifier::new().susceptibility_by(|variant: &Variant| match variant {
-        Variant::Original => 0.6,
-        Variant::Escape => 0.8,
+    TransmissionModifier::new().susceptibility_fn(|_context, _person, _elapsed, variant| {
+        match variant {
+            Variant::Original => 0.6,
+            Variant::Escape => 0.8,
+        }
     }),
 );
 ```
-
-The closure's argument must be the model's `Details` type; another type panics
-when the modifier is set.
 
 ### Residents of a region
 
@@ -275,7 +327,7 @@ when the modifier is set.
 [regions](regions.md) named, or in a region inside one:
 
 ```rust
-context.set_modifier_for(
+context.set_modifier(
     with!(Person, WearsMask(true)),
     MaskMandate,
     TransmissionModifier::new()
@@ -313,6 +365,18 @@ TransmissionModifier::new()
     .in_regions([marion]);
 ```
 
+Both also work on one person, such as a mask this person wears only at school:
+
+```rust
+context.set_modifier(
+    person,
+    Mask,
+    TransmissionModifier::new()
+        .infectiousness(0.5)
+        .in_settings([Setting::School]),
+);
+```
+
 A modifier cannot name both the residents of regions and attempts in regions.
 When separate entries under the same kind and property list are active on a
 per-attempt read, the most specific scope wins: `in_regions` (innermost region
@@ -327,8 +391,9 @@ different factors in different settings or layers. In a network model,
 These modifiers depend on where an attempt happens, which only the model's
 [`evaluate_forecast`](settings.md#using-settings-in-the-loop) knows. They are
 not part of `infectiousness_multiplier` or `susceptibility_multiplier`: the
-model reads them with the setting it drew. A model that sets one and does not
-read it gets no effect from it.
+model reads them with the setting it drew, and the read combines the person's
+own with those set on a query. A model that sets one and does not read it gets
+no effect from it.
 
 The infector's side goes into the total given to `accept_proposal`:
 
@@ -401,11 +466,12 @@ either list. `in_layers` takes layers of one network, among its first 64.
 
 ### Factors above one
 
-An infectiousness factor above `1.0` that is not limited to settings, layers or
-places raises the forecast of everyone, covered or not, since who is covered can
-change with a property. A `StepFn` is forecast at its largest value throughout.
-For a short or narrow increase, a
-[per-person modifier](#raising-infectiousness) costs fewer rejected proposals.
+An infectiousness factor above `1.0` on a query that is not limited to
+settings, layers or places raises the forecast of everyone, covered or not,
+since who is covered can change with a property. A `StepFn` is forecast at its
+largest value throughout, and a closure at its declared maximum. For a short or
+narrow increase, a [modifier on one person](#raising-infectiousness) costs
+fewer rejected proposals.
 
 ## Custom combination rules
 
@@ -523,7 +589,7 @@ context.set_itinerary_modifier_for(
     ItineraryModifier::new()
         .redirect(Setting::School, Setting::Home, 1.0)
         .where_setting_in(Setting::School, [marion])
-        .during(10.0..40.0),
+        .clock_time(10.0..40.0),
 );
 
 // Residents of `marion` who work from home shift half of workplace time to home.

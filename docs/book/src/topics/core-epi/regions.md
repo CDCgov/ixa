@@ -129,7 +129,7 @@ inside it:
 
 ```rust
 // Residents of two counties who wear a mask are 40% as infectious.
-context.set_modifier_for(
+context.set_modifier(
     with!(Person, WearsMask(true)),
     MaskMandate,
     TransmissionModifier::new()

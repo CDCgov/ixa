@@ -71,12 +71,14 @@ impl InfectionManager<CoreEpiExample> for Context {
             self.set_property(infectee, Treatment::Antiviral);
             // Applies only if they are still infectious when treatment starts,
             // and lasts until this infection ends.
-            self.schedule_infectiousness_modifier(
+            let start = self.get_current_time() + antiviral_delay;
+            self.set_modifier(
                 infectee,
                 Antiviral,
-                antiviral_effect,
-                self.get_current_time() + antiviral_delay,
-                None,
+                TransmissionModifier::new()
+                    .infectiousness(antiviral_effect)
+                    .clock_time(start..)
+                    .for_current_infection(),
             );
         }
     }

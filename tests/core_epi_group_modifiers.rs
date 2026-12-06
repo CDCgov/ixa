@@ -47,7 +47,7 @@ fn three_people() -> (Context, [PersonId; 3]) {
 #[test]
 fn a_modifier_covers_the_people_whose_properties_match_now() {
     let (mut context, [masked, unmasked, elsewhere]) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1), WearsMask(true)),
         Mandate,
         TransmissionModifier::new()
@@ -69,15 +69,15 @@ fn a_modifier_covers_the_people_whose_properties_match_now() {
 fn kinds_and_property_lists_multiply_and_the_same_values_replace() {
     let (mut context, [masked, unmasked, elsewhere]) = three_people();
     let half = || TransmissionModifier::new().infectiousness(0.5);
-    context.set_modifier_for(with!(Person, County(1), WearsMask(true)), Mandate, half());
-    context.set_modifier_for(with!(Person, County(1)), Mandate, half());
-    context.set_modifier_for(with!(Person, County(1)), Advisory, half());
-    context.set_modifier_for(with!(Person), Advisory, half());
+    context.set_modifier(with!(Person, County(1), WearsMask(true)), Mandate, half());
+    context.set_modifier(with!(Person, County(1)), Mandate, half());
+    context.set_modifier(with!(Person, County(1)), Advisory, half());
+    context.set_modifier(with!(Person), Advisory, half());
     assert_eq!(context.infectiousness_multiplier(masked), 0.0625);
     assert_eq!(context.infectiousness_multiplier(unmasked), 0.125);
     assert_eq!(context.infectiousness_multiplier(elsewhere), 0.5);
 
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Mandate,
         TransmissionModifier::new().infectiousness(0.1),
@@ -88,17 +88,17 @@ fn kinds_and_property_lists_multiply_and_the_same_values_replace() {
 #[test]
 fn a_neutral_modifier_clears_the_entry() {
     let (mut context, [masked, _, elsewhere]) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Mandate,
         TransmissionModifier::new().susceptibility(0.5),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(2)),
         Mandate,
         TransmissionModifier::new().susceptibility(0.2),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Mandate,
         TransmissionModifier::new(),
@@ -106,7 +106,7 @@ fn a_neutral_modifier_clears_the_entry() {
     assert_eq!(context.susceptibility_multiplier(masked, &()), 1.0);
     assert_eq!(context.susceptibility_multiplier(elsewhere, &()), 0.2);
     // Clearing one that was never set is fine.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(9)),
         Advisory,
         TransmissionModifier::new(),
@@ -116,7 +116,7 @@ fn a_neutral_modifier_clears_the_entry() {
 #[test]
 fn a_modifier_limited_to_settings_is_read_only_for_those_settings() {
     let (mut context, [masked, unmasked, _]) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1), WearsMask(true)),
         Mandate,
         TransmissionModifier::new()
@@ -124,7 +124,7 @@ fn a_modifier_limited_to_settings_is_read_only_for_those_settings() {
             .susceptibility(0.25)
             .in_settings([Setting::School, Setting::Work]),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Advisory,
         TransmissionModifier::new().infectiousness(0.5),
@@ -155,9 +155,9 @@ fn a_modifier_limited_to_settings_is_read_only_for_those_settings() {
 }
 
 #[test]
-fn a_step_function_follows_simulation_time() {
+fn a_step_function_set_at_the_start_follows_simulation_time() {
     let (mut context, [masked, _, _]) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Mandate,
         TransmissionModifier::new()
@@ -186,7 +186,7 @@ fn a_factor_above_one_raises_the_forecast_until_it_is_cleared() {
     context.seed_infection(masked);
     assert_eq!(forecast_rate(&context, masked), 1.0);
     // A reduction leaves the forecast alone.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(2)),
         Mandate,
         TransmissionModifier::new().infectiousness(0.5),
@@ -194,7 +194,7 @@ fn a_factor_above_one_raises_the_forecast_until_it_is_cleared() {
     assert_eq!(forecast_rate(&context, masked), 1.0);
     // The largest value of a step function bounds it throughout, for
     // everyone: who is covered can change without a reforecast.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Advisory,
         TransmissionModifier::new().infectiousness(StepFn::new(1.0).step_at(5.0, 3.0)),
@@ -202,7 +202,7 @@ fn a_factor_above_one_raises_the_forecast_until_it_is_cleared() {
     assert_eq!(forecast_rate(&context, masked), 3.0);
     context.seed_infection(elsewhere);
     assert_eq!(forecast_rate(&context, elsewhere), 3.0);
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Advisory,
         TransmissionModifier::new(),
@@ -218,7 +218,7 @@ fn an_outbreak_with_a_factor_above_one_stays_within_its_forecast() {
         let county = (index % 3) as u8;
         context.add_entity(with!(Person, County(county))).unwrap();
     }
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Advisory,
         TransmissionModifier::new()
@@ -234,7 +234,7 @@ fn an_outbreak_with_a_factor_above_one_stays_within_its_forecast() {
 #[should_panic(expected = "must stay at or below 1")]
 fn a_setting_modifier_above_one_panics() {
     let (mut context, _) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Mandate,
         TransmissionModifier::new()
@@ -246,7 +246,8 @@ fn a_setting_modifier_above_one_panics() {
 #[test]
 #[should_panic(expected = "must be finite and non-negative")]
 fn a_negative_factor_panics() {
-    let _ = TransmissionModifier::new().susceptibility(StepFn::new(1.0).step_at(1.0, -0.5));
+    let _ =
+        TransmissionModifier::<Person>::new().susceptibility(StepFn::new(1.0).step_at(1.0, -0.5));
 }
 
 /// A state holding two counties, and a county in another state.
@@ -320,7 +321,7 @@ fn a_modifier_for_residents_covers_each_region_and_what_is_inside_it() {
     context.set_property(outside, WearsMask(true));
 
     // A set of counties: one entry each.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Mandate,
         TransmissionModifier::new()
@@ -332,7 +333,7 @@ fn a_modifier_for_residents_covers_each_region_and_what_is_inside_it() {
     assert_eq!(context.infectiousness_multiplier(outside), 1.0);
 
     // Another strength in one of them replaces only that one.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Mandate,
         TransmissionModifier::new()
@@ -344,7 +345,7 @@ fn a_modifier_for_residents_covers_each_region_and_what_is_inside_it() {
 
     // The state covers its counties, but a more specific county entry
     // overrides it for the same kind and property list.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Mandate,
         TransmissionModifier::new()
@@ -356,7 +357,7 @@ fn a_modifier_for_residents_covers_each_region_and_what_is_inside_it() {
     assert_eq!(context.infectiousness_multiplier(outside), 1.0);
 
     // Clearing the first county falls back to the state entry.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Mandate,
         TransmissionModifier::new().for_residents_of([counties[0]]),
@@ -365,7 +366,7 @@ fn a_modifier_for_residents_covers_each_region_and_what_is_inside_it() {
     assert_eq!(context.infectiousness_multiplier(in_second), 0.2);
 
     // Clearing the state too leaves only the second county.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Mandate,
         TransmissionModifier::new().for_residents_of([state]),
@@ -374,7 +375,7 @@ fn a_modifier_for_residents_covers_each_region_and_what_is_inside_it() {
     assert_eq!(context.infectiousness_multiplier(in_second), 0.2);
 
     // A different kind on the state still multiplies with the county entry.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Advisory,
         TransmissionModifier::new()
@@ -411,7 +412,7 @@ fn a_modifier_in_regions_covers_attempts_in_groups_located_there() {
     assert_eq!(context.setting_group_region(local_work), Some(counties[1]));
 
     // Masks at work anywhere in the state, for everyone.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -441,7 +442,7 @@ fn a_modifier_in_regions_covers_attempts_in_groups_located_there() {
     assert_eq!(context.infectiousness_multiplier(local), 1.0);
 
     // Without `in_settings` it covers every kind of setting in the region.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Advisory,
         TransmissionModifier::new()
@@ -474,11 +475,11 @@ fn factors_above_one_on_nested_regions_bound_by_the_largest() {
             .infectiousness(factor)
             .for_residents_of([region])
     };
-    context.set_modifier_for(with!(Person), Advisory, boost(2.0, counties[0]));
-    context.set_modifier_for(with!(Person), Advisory, boost(1.5, counties[1]));
+    context.set_modifier(with!(Person), Advisory, boost(2.0, counties[0]));
+    context.set_modifier(with!(Person), Advisory, boost(1.5, counties[1]));
     // Only one entry in the table applies, so the bound is the max across all levels.
     assert_eq!(forecast_rate(&context, person), 2.0);
-    context.set_modifier_for(with!(Person), Advisory, boost(3.0, state));
+    context.set_modifier(with!(Person), Advisory, boost(3.0, state));
     assert_eq!(forecast_rate(&context, person), 3.0);
     // County overrides state for the person living in counties[0].
     assert_eq!(context.infectiousness_multiplier(person), 2.0);
@@ -489,7 +490,7 @@ fn factors_above_one_on_nested_regions_bound_by_the_largest() {
 fn residents_and_places_together_panic() {
     let mut context = Context::new();
     let (state, _) = regions(&mut context);
-    let _ = TransmissionModifier::new()
+    let _ = TransmissionModifier::<Person>::new()
         .for_residents_of([state])
         .in_regions([state]);
 }
@@ -500,7 +501,7 @@ fn a_modifier_in_layers_covers_attempts_along_those_layers() {
     let (state, counties) = regions(&mut context);
     context.set_region(masked, counties[0]);
     context.set_region(unmasked, counties[2]);
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Mandate,
         TransmissionModifier::new()
@@ -537,7 +538,7 @@ fn a_modifier_in_layers_covers_attempts_along_those_layers() {
     assert_eq!(context.infectiousness_multiplier(masked), 1.0);
 
     // Residents of a region, along one layer.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Advisory,
         TransmissionModifier::new()
@@ -563,7 +564,7 @@ fn a_modifier_in_layers_covers_attempts_along_those_layers() {
 fn a_modifier_in_regions_covers_edges_located_there() {
     let (mut context, [person, _, _]) = three_people();
     let (state, counties) = regions(&mut context);
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -591,7 +592,7 @@ fn a_modifier_in_regions_alone_covers_settings_and_layers_there() {
     let work = context.create_setting_group(Setting::Work);
     context.set_setting_group_region(work, counties[0]);
     context.add_setting_member(work, person);
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -611,7 +612,7 @@ fn a_modifier_in_regions_alone_covers_settings_and_layers_there() {
 #[test]
 fn a_modifier_in_settings_and_layers_covers_either() {
     let (mut context, [person, _, _]) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -640,7 +641,7 @@ fn a_modifier_in_settings_and_layers_covers_either() {
 #[test]
 fn a_modifier_in_settings_does_not_cover_another_setting_type() {
     let (mut context, [person, _, _]) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -662,7 +663,7 @@ fn a_modifier_in_settings_does_not_cover_another_setting_type() {
 fn replacing_general_with_per_attempt_entry_updates_both_paths() {
     let (mut context, [person, _, _]) = three_people();
     // Start as a general modifier.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -677,7 +678,7 @@ fn replacing_general_with_per_attempt_entry_updates_both_paths() {
     );
 
     // Replace the same key with a per-attempt modifier.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -696,7 +697,7 @@ fn replacing_general_with_per_attempt_entry_updates_both_paths() {
     );
 
     // Replace back with a general modifier.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new().susceptibility(0.75),
@@ -716,14 +717,14 @@ fn empty_region_lists_are_no_ops_and_repeated_region_calls_replace() {
     context.set_region(person, counties[0]);
     context.set_region(other, counties[1]);
 
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
             .infectiousness(0.5)
             .for_residents_of([]),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Advisory,
         TransmissionModifier::new()
@@ -737,7 +738,7 @@ fn empty_region_lists_are_no_ops_and_repeated_region_calls_replace() {
     );
 
     // Calling for_residents_of twice replaces the first list.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -766,14 +767,14 @@ fn clear_modifier_removes_all_entries_of_that_kind_only() {
     context.seed_infection(masked);
 
     // Multiple entries of Mandate across different targets, regions, and settings.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         Mandate,
         TransmissionModifier::new()
             .infectiousness(2.0)
             .for_residents_of([counties[0]]),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
@@ -782,12 +783,16 @@ fn clear_modifier_removes_all_entries_of_that_kind_only() {
             .for_residents_of([state]),
     );
     // Another kind and a per-person Mandate should survive clear_modifier(Mandate).
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Advisory,
         TransmissionModifier::new().infectiousness(0.5),
     );
-    context.set_infectiousness_modifier(masked, Mandate, 0.25);
+    context.set_modifier(
+        masked,
+        Mandate,
+        TransmissionModifier::new().infectiousness(0.25),
+    );
 
     assert_eq!(forecast_rate(&context, masked), 2.0);
     assert_eq!(context.infectiousness_multiplier(masked), 2.0 * 0.5 * 0.25);
@@ -807,23 +812,22 @@ fn clear_modifier_removes_all_entries_of_that_kind_only() {
 }
 
 #[test]
-fn during_limits_both_sides_and_susceptibility_by_to_simulation_time() {
+fn clock_time_limits_both_sides_to_simulation_time() {
     let (mut context, [masked, _, _]) = three_people();
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Mandate,
         TransmissionModifier::new()
             .infectiousness(0.5)
-            .susceptibility(0.4)
-            .susceptibility_by(|_: &()| 0.5)
-            .during(10.0..20.0),
+            .susceptibility_fn(|_, _, _, ()| 0.2)
+            .clock_time(10.0..20.0),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, County(1)),
         Advisory,
         TransmissionModifier::new()
             .infectiousness(0.5)
-            .during(15.0..),
+            .clock_time(15.0..),
     );
     let seen = Rc::new(RefCell::new(Vec::new()));
     for time in [5.0, 10.0, 15.0, 20.0] {
@@ -844,47 +848,47 @@ fn during_limits_both_sides_and_susceptibility_by_to_simulation_time() {
 
 #[test]
 #[should_panic(expected = "must be before end")]
-fn during_rejects_empty_half_open_range() {
-    let _ = TransmissionModifier::new()
+fn clock_time_rejects_empty_half_open_range() {
+    let _ = TransmissionModifier::<Person>::new()
         .infectiousness(0.5)
-        .during(10.0..10.0);
+        .clock_time(10.0..10.0);
 }
 
 #[test]
 #[should_panic(expected = "time bound must be finite")]
-fn during_rejects_non_finite_bound() {
-    let _ = TransmissionModifier::new()
+fn clock_time_rejects_non_finite_bound() {
+    let _ = TransmissionModifier::<Person>::new()
         .infectiousness(0.5)
-        .during(f64::NAN..20.0);
+        .clock_time(f64::NAN..20.0);
 }
 
 #[test]
-fn a_local_during_modifier_overrides_a_broader_one_then_hands_back() {
+fn a_local_clock_time_modifier_overrides_a_broader_one_then_hands_back() {
     let (mut context, [person, _, outside]) = three_people();
     let (state, counties) = regions(&mut context);
     context.set_region(person, counties[0]);
     context.set_region(outside, counties[2]);
 
     // Global baseline, state override, and timed county override of the same kind.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new().infectiousness(0.8),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
             .infectiousness(0.6)
             .for_residents_of([state]),
     );
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         Mandate,
         TransmissionModifier::new()
             .infectiousness(0.4)
             .for_residents_of([counties[0]])
-            .during(10.0..20.0),
+            .clock_time(10.0..20.0),
     );
 
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -979,7 +983,7 @@ fn itinerary_modifiers_redirect_weights_by_property_region_and_setting_place() {
 }
 
 #[test]
-fn itinerary_modifiers_layer_overflowing_redirects_and_respect_during() {
+fn itinerary_modifiers_layer_overflowing_redirects_and_respect_clock_time() {
     let (mut context, [person, _, _]) = three_people();
     let (state, counties) = regions(&mut context);
     context.set_region(person, counties[0]);
@@ -1002,7 +1006,7 @@ fn itinerary_modifiers_layer_overflowing_redirects_and_respect_during() {
         ItineraryModifier::new()
             .redirect(Setting::School, Setting::Home, 0.8)
             .for_residents_of([counties[0]])
-            .during(10.0..20.0),
+            .clock_time(10.0..20.0),
     );
 
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -1212,4 +1216,331 @@ fn where_setting_in_applies_to_deactivated_setting_members() {
     assert!((it.ratio(Setting::Home) - 0.75).abs() < 1e-12);
     assert_eq!(it.ratio(Setting::Work), 0.0);
     assert!((it.ratio(Setting::School) - 0.25).abs() < 1e-12);
+}
+
+/// Read `read` at each of `times` and return what it gave.
+fn values_at(
+    context: &mut Context,
+    times: &[f64],
+    read: impl Fn(&Context) -> f64 + Clone + 'static,
+) -> Rc<RefCell<Vec<f64>>> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    for &time in times {
+        let seen = Rc::clone(&seen);
+        let read = read.clone();
+        context.add_plan(time, move |context| seen.borrow_mut().push(read(context)));
+    }
+    seen
+}
+
+#[test]
+fn a_step_function_on_a_query_counts_from_when_the_modifier_took_effect() {
+    let (mut context, [person, _, _]) = three_people();
+    let steps = || StepFn::new(0.5).step_at(2.0, 0.25);
+    // Set at time 5, so the step is at 7.
+    context.add_plan(5.0, move |context| {
+        context.set_modifier(
+            with!(Person, County(1)),
+            Mandate,
+            TransmissionModifier::new().infectiousness(steps()),
+        );
+    });
+    // Set now for a window that opens at 10, so the step is at 12.
+    context.set_modifier(
+        with!(Person, County(1)),
+        Advisory,
+        TransmissionModifier::new()
+            .susceptibility(steps())
+            .clock_time(10.0..),
+    );
+    let times = [4.0, 6.0, 8.0, 11.0, 13.0];
+    let infectiousness = values_at(&mut context, &times, move |context| {
+        context.infectiousness_multiplier(person)
+    });
+    let susceptibility = values_at(&mut context, &times, move |context| {
+        context.susceptibility_multiplier(person, &())
+    });
+    context.execute();
+    assert_eq!(*infectiousness.borrow(), [1.0, 0.5, 0.25, 0.25, 0.25]);
+    assert_eq!(*susceptibility.borrow(), [1.0, 1.0, 1.0, 0.5, 0.25]);
+}
+
+#[test]
+fn a_closure_on_a_query_reads_the_person_and_the_time_since_it_took_effect() {
+    let (mut context, [masked, unmasked, elsewhere]) = three_people();
+    context.set_modifier(
+        with!(Person, County(1)),
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness_fn(|context, person, elapsed| {
+                let WearsMask(wears_mask) = context.get_property(person);
+                if wears_mask && elapsed >= 2.0 {
+                    0.25
+                } else {
+                    0.5
+                }
+            })
+            .susceptibility_fn(|_, _, elapsed, ()| if elapsed < 2.0 { 0.5 } else { 1.0 }),
+    );
+    let times = [1.0, 3.0];
+    let of_masked = values_at(&mut context, &times, move |context| {
+        context.infectiousness_multiplier(masked)
+    });
+    let of_unmasked = values_at(&mut context, &times, move |context| {
+        context.infectiousness_multiplier(unmasked)
+    });
+    let of_elsewhere = values_at(&mut context, &times, move |context| {
+        context.infectiousness_multiplier(elsewhere)
+    });
+    let susceptibility = values_at(&mut context, &times, move |context| {
+        context.susceptibility_multiplier(masked, &())
+    });
+    context.execute();
+    assert_eq!(*of_masked.borrow(), [0.5, 0.25]);
+    assert_eq!(*of_unmasked.borrow(), [0.5, 0.5]);
+    assert_eq!(*of_elsewhere.borrow(), [1.0, 1.0]);
+    assert_eq!(*susceptibility.borrow(), [0.5, 1.0]);
+}
+
+#[test]
+fn a_closure_with_a_max_on_a_query_is_forecast_at_its_max() {
+    let (mut context, [person, _, _]) = three_people();
+    context.seed_infection(person);
+    context.set_modifier(
+        with!(Person, County(1)),
+        Advisory,
+        TransmissionModifier::new().infectiousness_fn_with_max(3.0, |_, _, elapsed| {
+            if elapsed < 1.0 {
+                1.0
+            } else {
+                3.0
+            }
+        }),
+    );
+    assert_eq!(context.infectiousness_multiplier(person), 1.0);
+    assert_eq!(forecast_rate(&context, person), 3.0);
+    context.set_modifier(
+        with!(Person, County(1)),
+        Advisory,
+        TransmissionModifier::new(),
+    );
+    assert_eq!(forecast_rate(&context, person), 1.0);
+}
+
+#[test]
+fn an_outbreak_with_a_closure_above_one_on_a_query_stays_within_its_forecast() {
+    let mut context = Context::new();
+    context.init_random(3);
+    for index in 0..300u32 {
+        let county = (index % 3) as u8;
+        context.add_entity(with!(Person, County(county))).unwrap();
+    }
+    context.set_modifier(
+        with!(Person, County(1)),
+        Advisory,
+        TransmissionModifier::new().infectiousness_fn_with_max(2.5, |_, _, elapsed| {
+            if elapsed < 2.0 {
+                0.2
+            } else if elapsed < 6.0 {
+                2.5
+            } else {
+                0.5
+            }
+        }),
+    );
+    context.setup_transmission_loop();
+    context.seed_infections(Person, 3);
+    // The loop panics if an attempt's rate is above what it was forecast at.
+    context.execute();
+}
+
+#[test]
+fn a_persons_modifier_limited_to_settings_is_read_only_for_those_settings() {
+    let (mut context, [person, other, _]) = three_people();
+    context.set_modifier(
+        person,
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness(0.5)
+            .susceptibility(0.25)
+            .in_settings([Setting::School]),
+    );
+    assert_eq!(context.infectiousness_multiplier(person), 1.0);
+    assert_eq!(context.susceptibility_multiplier(person, &()), 1.0);
+    assert_eq!(
+        context.setting_infectiousness_modifier(person, Setting::School),
+        0.5
+    );
+    assert_eq!(
+        context.setting_susceptibility_modifier(person, Setting::School, &()),
+        0.25
+    );
+    assert_eq!(
+        context.setting_infectiousness_modifier(person, Setting::Home),
+        1.0
+    );
+    assert_eq!(
+        context.setting_infectiousness_modifier(other, Setting::School),
+        1.0
+    );
+
+    // It combines with an entry set on a query.
+    context.set_modifier(
+        with!(Person, County(1)),
+        Advisory,
+        TransmissionModifier::new()
+            .infectiousness(0.5)
+            .in_settings([Setting::School]),
+    );
+    assert_eq!(
+        context.setting_infectiousness_modifier(person, Setting::School),
+        0.25
+    );
+    assert_eq!(
+        context.setting_infectiousness_modifier(other, Setting::School),
+        0.5
+    );
+
+    // Setting the kind again without a limit moves it to the general
+    // multiplier.
+    context.set_modifier(
+        person,
+        Mandate,
+        TransmissionModifier::new().infectiousness(0.5),
+    );
+    assert_eq!(context.infectiousness_multiplier(person), 0.5);
+    assert_eq!(
+        context.setting_infectiousness_modifier(person, Setting::School),
+        0.5
+    );
+    assert_eq!(
+        context.setting_susceptibility_modifier(person, Setting::School, &()),
+        1.0
+    );
+    context.remove_modifier(person, Mandate);
+    assert_eq!(context.infectiousness_multiplier(person), 1.0);
+}
+
+#[test]
+fn a_persons_modifier_in_layers_and_regions_covers_attempts_there() {
+    let (mut context, [person, other, _]) = three_people();
+    let (state, counties) = regions(&mut context);
+    context.set_modifier(
+        person,
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness(0.5)
+            .in_layers([Contact::Coworker])
+            .in_regions([state]),
+    );
+    assert_eq!(context.infectiousness_multiplier(person), 1.0);
+    assert_eq!(
+        context.layer_infectiousness_modifier(person, Contact::Coworker, Some(counties[0])),
+        0.5
+    );
+    // Outside the state, nowhere, another layer, another person.
+    assert_eq!(
+        context.layer_infectiousness_modifier(person, Contact::Coworker, Some(counties[2])),
+        1.0
+    );
+    assert_eq!(
+        context.layer_infectiousness_modifier(person, Contact::Coworker, None),
+        1.0
+    );
+    assert_eq!(
+        context.layer_infectiousness_modifier(person, Contact::Family, Some(counties[0])),
+        1.0
+    );
+    assert_eq!(
+        context.layer_infectiousness_modifier(other, Contact::Coworker, Some(counties[0])),
+        1.0
+    );
+
+    // Regions alone cover settings and layers located there.
+    context.set_setting_alpha(Setting::Home, 1.0);
+    context.set_setting_alpha(Setting::Work, 1.0);
+    let home = context.create_setting_group(Setting::Home);
+    context.set_setting_group_region(home, counties[0]);
+    context.add_setting_member(home, person);
+    let work = context.create_setting_group(Setting::Work);
+    context.set_setting_group_region(work, counties[1]);
+    context.add_setting_member(work, person);
+    context.set_modifier(
+        person,
+        Advisory,
+        TransmissionModifier::new()
+            .susceptibility(0.25)
+            .in_regions([counties[1]]),
+    );
+    assert_eq!(context.susceptibility_multiplier(person, &()), 1.0);
+    assert_eq!(
+        context.setting_susceptibility_modifier(person, Setting::Work, &()),
+        0.25
+    );
+    assert_eq!(
+        context.setting_susceptibility_modifier(person, Setting::Home, &()),
+        1.0
+    );
+    assert_eq!(
+        context.layer_susceptibility_modifier(person, Contact::Family, Some(counties[1]), &()),
+        0.25
+    );
+}
+
+#[test]
+fn a_persons_modifier_limited_to_settings_follows_its_clock_time() {
+    let (mut context, [person, _, _]) = three_people();
+    context.set_modifier(
+        person,
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness(StepFn::new(0.5).step_at(2.0, 0.25))
+            .in_settings([Setting::School])
+            .clock_time(5.0..10.0),
+    );
+    let seen = values_at(&mut context, &[4.0, 6.0, 8.0, 11.0], move |context| {
+        context.setting_infectiousness_modifier(person, Setting::School)
+    });
+    context.execute();
+    assert_eq!(*seen.borrow(), [1.0, 0.5, 0.25, 1.0]);
+}
+
+#[test]
+#[should_panic(expected = "must stay at or below 1")]
+fn a_persons_setting_modifier_above_one_panics() {
+    let (mut context, [person, _, _]) = three_people();
+    context.set_modifier(
+        person,
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness(1.5)
+            .in_settings([Setting::School]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "for_residents_of is for a modifier set on a query")]
+fn residents_of_a_region_on_one_person_panics() {
+    let (mut context, [person, _, _]) = three_people();
+    let (state, _) = regions(&mut context);
+    context.set_modifier(
+        person,
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness(0.5)
+            .for_residents_of([state]),
+    );
+}
+
+#[test]
+#[should_panic(expected = "for_current_infection is for a modifier set on one person")]
+fn the_current_infection_on_a_query_panics() {
+    let (mut context, _) = three_people();
+    context.set_modifier(
+        with!(Person),
+        Mandate,
+        TransmissionModifier::new()
+            .infectiousness(0.5)
+            .for_current_infection(),
+    );
 }

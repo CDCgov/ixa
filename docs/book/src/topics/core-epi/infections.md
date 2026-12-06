@@ -219,12 +219,16 @@ closure can also depend on the variant:
 
 ```rust
 // A vaccine that protects better against the original variant.
-context.set_susceptibility_modifier_fn(person, Vaccine, |_context, _person, _elapsed, variant| {
-    match variant {
-        Variant::Original => 0.2,
-        Variant::Escape => 0.7,
-    }
-});
+context.set_modifier(
+    person,
+    Vaccine,
+    TransmissionModifier::new().susceptibility_fn(
+        |_context, _person, _elapsed, variant: &Variant| match variant {
+            Variant::Original => 0.2,
+            Variant::Escape => 0.7,
+        },
+    ),
+);
 ```
 
 For an infectiousness modifier, the infector's variant is

@@ -107,10 +107,14 @@ fn main() {
     for _ in 0..POPULATION {
         let person = context.add_entity(Person).unwrap();
         if context.sample_bool(VaccineRng, VACCINE_COVERAGE) {
-            context.set_susceptibility_modifier_fn(
+            context.set_modifier(
                 person,
                 Vaccinated,
-                |_context, _person, _elapsed, variant| variant.vaccinated_susceptibility(),
+                TransmissionModifier::new().susceptibility_fn(
+                    |_context, _person, _elapsed, variant: &Variant| {
+                        variant.vaccinated_susceptibility()
+                    },
+                ),
             );
         }
     }

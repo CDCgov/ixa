@@ -206,20 +206,20 @@ fn set_interventions(context: &mut Context) {
 
     // By where the workplace is: mask wearers, on ties located in two
     // counties, from day 10 to day 60.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         WorkMasks,
         TransmissionModifier::new()
             .infectiousness(0.4)
             .susceptibility(0.6)
-            .during(10.0..60.0)
+            .clock_time(10.0..60.0)
             .in_layers([Contact::Workplace])
             .in_regions([counties[0], counties[1]]),
     );
 
     // By where the person lives: residents of the third county, on their
     // school ties wherever the school is.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         SchoolMasks,
         TransmissionModifier::new()

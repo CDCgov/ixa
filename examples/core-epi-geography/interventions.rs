@@ -50,30 +50,23 @@ pub fn setup(context: &mut Context) {
     }
     let counties = context.regions_at(Region::County).to_vec();
 
-    // The mandate's dates are known, so its whole course is one step
-    // function: nothing switches it on or off later.
-    context.set_modifier_for(
+    // The mandate's dates are known, so its whole course is set here:
+    // nothing switches it on or off later. The step functions count from
+    // the start of the window.
+    let relaxed_after = MASK_RELAXED - MASK_START;
+    context.set_modifier(
         with!(Person, WearsMask(true)),
         MaskMandate,
         TransmissionModifier::new()
-            .infectiousness(
-                StepFn::new(1.0)
-                    .step_at(MASK_START, 0.4)
-                    .step_at(MASK_RELAXED, 0.7)
-                    .step_at(MASK_END, 1.0),
-            )
-            .susceptibility(
-                StepFn::new(1.0)
-                    .step_at(MASK_START, 0.6)
-                    .step_at(MASK_RELAXED, 0.8)
-                    .step_at(MASK_END, 1.0),
-            )
+            .infectiousness(StepFn::new(0.4).step_at(relaxed_after, 0.7))
+            .susceptibility(StepFn::new(0.6).step_at(relaxed_after, 0.8))
+            .clock_time(MASK_START..MASK_END)
             .for_residents_of([counties[0], counties[1]])
             .in_settings([Setting::School, Setting::Workplace, Setting::Community]),
     );
 
     // By where the school is, not where its pupils live.
-    context.set_modifier_for(
+    context.set_modifier(
         with!(Person),
         SchoolMasks,
         TransmissionModifier::new()
@@ -102,7 +95,7 @@ pub fn record_case(context: &mut Context, person: PersonId) {
     // by a plan. The state covers everyone living in its counties.
     let state = context.regions_at(Region::State)[0];
     let followers = with!(Person, StaysHome(true));
-    context.set_modifier_for(
+    context.set_modifier(
         followers,
         StayHomeAdvisory,
         TransmissionModifier::new()
