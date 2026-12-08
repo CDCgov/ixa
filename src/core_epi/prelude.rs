@@ -14,6 +14,7 @@
 //! impl InfectionManager<Flu> for Context {
 //!     type Entity = Person;
 //!     type Details = ();
+//!     type Place = ();
 //!
 //!     fn draw_infectiousness_rate_fn(&mut self, _person: PersonId, _details: &()) -> RateAssignment {
 //!         ConstantRateFn::new(0.4, 5.0).into()
@@ -26,15 +27,17 @@
 //! context.init_random(42);
 //! let person = context.add_entity(Person).unwrap();
 //! context.set_setting_alpha(Setting::Household, 1.0);
-//! context.set_infectiousness_modifier(person, Mask, 0.5);
+//! context.set_modifier(person, Mask, TransmissionModifier::new().infectiousness(0.5));
 //! context.setup_transmission_loop();
 //! context.seed_infection(person);
 //! ```
 
 pub use super::{
-    AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InfectionManager,
-    InfectiousnessAssignedEvent, InvertibleRate, Itinerary, ItineraryAssignment, ModifierId,
-    ModifierKind, ModifiersExt, PastInfection, RateAssignment, SettingGroupId, SettingKind,
-    SettingsExt, StepFn, TransformedInvertibleRateFn, TransmissionManager, MAX_SETTINGS,
+    ActiveModifiers, AnyInfectionRate, ClearModifier, ClearPolicy, Combine, ConstantRateFn,
+    ContactAttempt, EmpiricalRateFn, InfectionManager, InfectiousnessAssignedEvent, InvertibleRate,
+    Itinerary, ItineraryAssignment, ModifierGroup, ModifierHandle, ModifierId, ModifierKind,
+    ModifierValue, ModifiersExt, PastInfection, PolicyHandle, RateAssignment, SettingGroupId,
+    SettingKind, SettingsExt, StepFn, TransformedInvertibleRateFn, TransmissibilityExt,
+    TransmissionManager, TransmissionModifier, MAX_SETTINGS,
 };
-pub use crate::{define_modifier, define_settings};
+pub use crate::{define_modifier, define_modifier_group, define_settings};

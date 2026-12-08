@@ -45,6 +45,8 @@ impl InfectionManager<Flu> for Context {
     type Entity = Person;
     // No extra per-infection data; see "Infection details".
     type Details = ();
+    // No per-attempt place (setting, network edge, etc.); see "Place".
+    type Place = ();
 
     // How infectious this person is over the course of their infection.
     fn draw_infectiousness_rate_fn(&mut self, _person: PersonId, _details: &()) -> RateAssignment {
@@ -53,7 +55,13 @@ impl InfectionManager<Flu> for Context {
     }
 
     // Set properties or record infections here.
-    fn on_infected(&mut self, _infector: Option<PersonId>, infectee: PersonId, _details: ()) {
+    fn on_infected(
+        &mut self,
+        _infector: Option<PersonId>,
+        infectee: PersonId,
+        _details: (),
+        _place: Option<()>,
+    ) {
         self.set_property(infectee, InfectionStatus::Infected);
     }
 }
@@ -96,7 +104,8 @@ impl TransmissionManager<Rsv> for Context {}
 ```
 
 [Settings](core-epi/settings.md) belong to the entity, so both pathogens share
-them.
+them. For nested zones and overlapping jurisdictions, see
+[Hierarchies](hierarchies.md).
 
 When multiple pathogens are in scope, unqualified method calls are ambiguous;
 use fully qualified syntax with the trait and marker type:

@@ -1,10 +1,10 @@
-//! Modifier kinds: the keys of infectiousness and susceptibility modifiers.
+//! Modifier kinds, handles, and active-modifier combinators.
 
 use std::any::TypeId;
 
 use crate::{define_data_plugin, Context, ContextBase};
 
-/// What keys a modifier: a type declared with
+/// What keys a modifier or policy: a type declared with
 /// [`define_modifier!`](crate::define_modifier), or a [`ModifierId`] added at
 /// run time.
 ///
@@ -38,18 +38,123 @@ pub trait ModifierKind: Copy + 'static {
 
 /// Identifies a modifier kind, declared or added at run time.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModifierKey(Key);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Declared(TypeId),
     RunTime(u32),
 }
 
-/// Declares a modifier kind: a unit type passed by value to the modifier
-/// methods of [`InfectionManager`](crate::core_epi::InfectionManager). Each
-/// module can declare its own.
+/// Handle returned by [`InfectionManager::set_modifier`](crate::core_epi::InfectionManager::set_modifier)
+/// identifying that specific per-person installation. Pass it to
+/// [`InfectionManager::clear_modifier`](crate::core_epi::InfectionManager::clear_modifier)
+/// to remove only that installation without affecting newer replacements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModifierHandle(pub(super) Option<PersonModifierRef>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PersonModifierRef {
+    pub(super) person: usize,
+    pub(super) key: ModifierKey,
+    pub(super) generation: u32,
+}
+
+impl ModifierHandle {
+    pub(super) const EMPTY: Self = Self(None);
+
+    pub(super) fn new(person: usize, key: ModifierKey, generation: u32) -> Self {
+        Self(Some(PersonModifierRef {
+            person,
+            key,
+            generation,
+        }))
+    }
+}
+
+/// What [`InfectionManager::clear_modifier`](crate::core_epi::InfectionManager::clear_modifier)
+/// clears: either all per-person entries of a kind or one [`ModifierHandle`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum ClearModifierTarget {
+    Kind(ModifierKey),
+    Handle(ModifierHandle),
+}
+
+/// What can be passed to
+/// [`InfectionManager::clear_modifier`](crate::core_epi::InfectionManager::clear_modifier):
+/// a modifier kind (clearing that kind on every person) or a [`ModifierHandle`]
+/// (clearing only that installation).
+pub trait ClearModifier: Copy + 'static {
+    #[doc(hidden)]
+    fn clear_modifier_target(self) -> ClearModifierTarget;
+}
+
+impl ClearModifier for ModifierHandle {
+    fn clear_modifier_target(self) -> ClearModifierTarget {
+        ClearModifierTarget::Handle(self)
+    }
+}
+
+impl<K: ModifierKind> ClearModifier for K {
+    fn clear_modifier_target(self) -> ClearModifierTarget {
+        ClearModifierTarget::Kind(self.key())
+    }
+}
+
+/// Handle returned by [`InfectionManager::set_policy`](crate::core_epi::InfectionManager::set_policy)
+/// identifying that specific policy installation. Pass it to
+/// [`InfectionManager::clear_policy`](crate::core_epi::InfectionManager::clear_policy)
+/// to remove only that installation without affecting newer replacements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PolicyHandle(pub(super) Option<PolicyRef>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PolicyRef {
+    pub(super) key: ModifierKey,
+    pub(super) generation: u32,
+}
+
+impl PolicyHandle {
+    pub(super) const EMPTY: Self = Self(None);
+
+    pub(super) fn new(key: ModifierKey, generation: u32) -> Self {
+        Self(Some(PolicyRef { key, generation }))
+    }
+}
+
+/// What [`InfectionManager::clear_policy`](crate::core_epi::InfectionManager::clear_policy)
+/// clears: either a policy kind or one [`PolicyHandle`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum ClearPolicyTarget {
+    Kind(ModifierKey),
+    Handle(PolicyHandle),
+}
+
+/// What can be passed to
+/// [`InfectionManager::clear_policy`](crate::core_epi::InfectionManager::clear_policy):
+/// a modifier kind or a [`PolicyHandle`].
+pub trait ClearPolicy: Copy + 'static {
+    #[doc(hidden)]
+    fn clear_policy_target(self) -> ClearPolicyTarget;
+}
+
+impl ClearPolicy for PolicyHandle {
+    fn clear_policy_target(self) -> ClearPolicyTarget {
+        ClearPolicyTarget::Handle(self)
+    }
+}
+
+impl<K: ModifierKind> ClearPolicy for K {
+    fn clear_policy_target(self) -> ClearPolicyTarget {
+        ClearPolicyTarget::Kind(self.key())
+    }
+}
+
+/// Declares a modifier kind: a unit type passed by value to the modifier and
+/// policy methods of [`InfectionManager`](crate::core_epi::InfectionManager).
 ///
 /// ```
 /// ixa::define_modifier!(
@@ -71,15 +176,177 @@ macro_rules! define_modifier {
 
 /// A modifier kind added at run time with
 /// [`add_modifier_kind`](ModifiersExt::add_modifier_kind), e.g. for an
-/// intervention named in a parameters file. It belongs to the context that
-/// made it: on another context it is whichever kind was added in the same
-/// position there, so do not keep one across runs.
+/// intervention named in a parameters file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModifierId(u32);
 
 impl ModifierKind for ModifierId {
     fn key(self) -> ModifierKey {
         ModifierKey(Key::RunTime(self.0))
+    }
+}
+
+/// How active modifiers sharing a [`ModifierGroup`] combine when more than one
+/// applies to the same attempt. Distinct groups (and ungrouped modifiers)
+/// still combine separately (multiplying by default).
+#[derive(Clone, Copy, Debug)]
+pub enum Combine {
+    /// Multiply all active factors in the group.
+    Multiply,
+    /// Keep the smallest (strictest) active factor in the group.
+    Min,
+    /// Keep the largest active factor in the group.
+    Max,
+    /// Keep only entries with the highest `.priority(...)` (ties multiply).
+    /// A higher-priority entry with factor `1.0` cancels lower-priority
+    /// entries in the same group.
+    HighestPriority,
+    /// Combine the active factors in the group with a custom function.
+    Custom(fn(&[f64]) -> f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[doc(hidden)]
+pub struct ModifierGroupKey(TypeId);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ModifierGroupSpec {
+    pub(super) key: ModifierGroupKey,
+    pub(super) combine: Combine,
+}
+
+/// A named group of modifiers that share a [`Combine`] rule (for example,
+/// masking policies across overlapping jurisdictions). Declared with
+/// [`define_modifier_group!`].
+pub trait ModifierGroup: Copy + 'static {
+    /// How active entries in this group combine.
+    fn combine(self) -> Combine;
+
+    #[doc(hidden)]
+    fn key(self) -> ModifierGroupKey {
+        ModifierGroupKey(TypeId::of::<Self>())
+    }
+}
+
+/// Declare a modifier group with a [`Combine`] rule.
+///
+/// Modifiers and policies tagged with `.group(GroupName)` resolve collisions
+/// inside that group according to its rule, while separate groups still
+/// multiply together.
+///
+/// ```
+/// use ixa::core_epi::prelude::*;
+///
+/// ixa::define_modifier_group!(
+///     /// Regional masking rules; higher priority overrides lower priority.
+///     pub Masking,
+///     Combine::HighestPriority
+/// );
+/// let _ = Masking.combine();
+/// ```
+#[macro_export]
+macro_rules! define_modifier_group {
+    ($(#[$attribute:meta])* $vis:vis $name:ident, $combine:expr) => {
+        $(#[$attribute])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        $vis struct $name;
+
+        impl $crate::core_epi::ModifierGroup for $name {
+            fn combine(self) -> $crate::core_epi::Combine {
+                $combine
+            }
+        }
+    };
+}
+
+/// Active modifiers and policies on a person for one read, passed to
+/// [`InfectionManager::combine_infectiousness_modifiers`](crate::core_epi::InfectionManager::combine_infectiousness_modifiers)
+/// and
+/// [`InfectionManager::combine_susceptibility_modifiers`](crate::core_epi::InfectionManager::combine_susceptibility_modifiers).
+#[derive(Debug)]
+pub struct ActiveModifiers<'a> {
+    entries: &'a [(ModifierKey, f64)],
+}
+
+impl<'a> ActiveModifiers<'a> {
+    #[inline]
+    pub(super) fn new(entries: &'a [(ModifierKey, f64)]) -> Self {
+        Self { entries }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether any active entry has kind `kind`.
+    #[inline]
+    pub fn contains<K: ModifierKind>(&self, kind: K) -> bool {
+        let key = kind.key();
+        self.entries.iter().any(|&(entry_key, _)| entry_key == key)
+    }
+
+    /// Factor of `kind`, if active. If both a per-person modifier and a policy
+    /// share `kind`, returns their product.
+    #[inline]
+    pub fn get<K: ModifierKind>(&self, kind: K) -> Option<f64> {
+        let key = kind.key();
+        let mut found = false;
+        let mut product = 1.0;
+        for &(entry_key, factor) in self.entries {
+            if entry_key == key {
+                found = true;
+                product *= factor;
+            }
+        }
+        found.then_some(product)
+    }
+
+    /// Every active factor.
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = f64> + '_ {
+        self.entries.iter().map(|&(_, factor)| factor)
+    }
+
+    /// Product of every active factor (`1.0` if empty).
+    #[inline]
+    pub fn product(&self) -> f64 {
+        self.values().product()
+    }
+
+    /// Product of every active factor except those of `kind` (`1.0` if none).
+    #[inline]
+    pub fn product_without<K: ModifierKind>(&self, kind: K) -> f64 {
+        let key = kind.key();
+        self.entries
+            .iter()
+            .filter(|&&(entry_key, _)| entry_key != key)
+            .map(|&(_, factor)| factor)
+            .product()
+    }
+
+    /// Smallest active factor (`1.0` if empty).
+    #[inline]
+    pub fn min(&self) -> f64 {
+        self.values().reduce(f64::min).unwrap_or(1.0)
+    }
+
+    /// Largest active factor (`1.0` if empty).
+    #[inline]
+    pub fn max(&self) -> f64 {
+        self.values().reduce(f64::max).unwrap_or(1.0)
+    }
+
+    /// Additive reduction: `(1.0 - sum(1.0 - factor)).max(0.0)`.
+    #[inline]
+    pub fn additive_reduction(&self) -> f64 {
+        let reduction: f64 = self.values().map(|factor| 1.0 - factor).sum();
+        (1.0 - reduction).max(0.0)
     }
 }
 
@@ -104,9 +371,7 @@ pub trait ModifiersExt: ContextBase {
     ///
     /// # Panics
     ///
-    /// If the name is taken: names are shared by the whole context, so add
-    /// each kind in one place and look it up elsewhere with
-    /// [`modifier_kind_by_name`](Self::modifier_kind_by_name).
+    /// If the name is taken.
     fn add_modifier_kind(&mut self, name: &str) -> ModifierId {
         assert!(
             self.modifier_kind_by_name(name).is_none(),
@@ -137,8 +402,7 @@ pub trait ModifiersExt: ContextBase {
     ///
     /// # Panics
     ///
-    /// If `modifier` is from another context and this one has no kind in
-    /// its position.
+    /// If `modifier` was not added to this context.
     fn modifier_name(&self, modifier: ModifierId) -> &str {
         match self.get_data(ModifierKindsPlugin).get(modifier.0 as usize) {
             Some(name) => name,

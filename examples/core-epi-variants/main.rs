@@ -54,6 +54,7 @@ define_property!(struct InfectionCount(u8), Person, default_const = InfectionCou
 impl InfectionManager<CoreEpiExample> for Context {
     type Entity = Person;
     type Details = Variant;
+    type Place = ();
 
     fn draw_infectiousness_rate_fn(
         &mut self,
@@ -79,7 +80,13 @@ impl InfectionManager<CoreEpiExample> for Context {
         }
     }
 
-    fn on_infected(&mut self, _infector: Option<PersonId>, infectee: PersonId, _variant: Variant) {
+    fn on_infected(
+        &mut self,
+        _infector: Option<PersonId>,
+        infectee: PersonId,
+        _variant: Variant,
+        _place: Option<()>,
+    ) {
         let InfectionCount(count) = self.get_property(infectee);
         self.set_property(infectee, InfectionCount(count + 1));
     }
@@ -107,10 +114,14 @@ fn main() {
     for _ in 0..POPULATION {
         let person = context.add_entity(Person).unwrap();
         if context.sample_bool(VaccineRng, VACCINE_COVERAGE) {
-            context.set_susceptibility_modifier_fn(
+            context.set_modifier(
                 person,
                 Vaccinated,
-                |_context, _person, _elapsed, variant| variant.vaccinated_susceptibility(),
+                TransmissionModifier::new().susceptibility_fn(
+                    |_context, _person, _elapsed, variant: &Variant| {
+                        variant.vaccinated_susceptibility()
+                    },
+                ),
             );
         }
     }

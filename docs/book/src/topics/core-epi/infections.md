@@ -35,13 +35,13 @@ context.load_infectiousness_rate_library(vec![
 
 Methods for inspecting a person's infectiousness:
 
-| Method                             | Returns                                            |
-| ---------------------------------- | -------------------------------------------------- |
-| `infection_time(person)`           | Start time of the current infection                |
-| `infectiousness_duration(person)`  | Duration of the current infection's rate function  |
-| `infectiousness_end_time(person)`  | Time when the rate function ends                   |
-| `is_infectious(person)`            | Whether the rate function has not yet ended        |
-| `intrinsic_infectiousness(person)` | Current infectiousness rate, including modifiers   |
+| Method                            | Returns                                             |
+| --------------------------------- | --------------------------------------------------- |
+| `infection_time(person)`          | Start time of the current infection                 |
+| `infectiousness_duration(person)` | Duration of the current infection's rate function   |
+| `infectiousness_end_time(person)` | Time when the rate function ends                    |
+| `is_infectious(person)`           | Whether the rate function has not yet ended         |
+| `infectiousness_rate(person)`     | Current base infectiousness rate, before modifiers  |
 
 All methods except `is_infectious` return `None` if the person has never been
 infected.
@@ -51,7 +51,13 @@ example, adding a `Recovered` status to the
 [minimal example](../core-epi.md#a-minimal-example):
 
 ```rust
-fn on_infected(&mut self, _infector: Option<PersonId>, infectee: PersonId, _details: ()) {
+fn on_infected(
+    &mut self,
+    _infector: Option<PersonId>,
+    infectee: PersonId,
+    _details: (),
+    _place: Option<()>,
+) {
     self.set_property(infectee, InfectionStatus::Infected);
     let recovery_time = self.infectiousness_end_time(infectee).unwrap();
     self.add_plan(recovery_time, move |context| {
@@ -62,7 +68,7 @@ fn on_infected(&mut self, _infector: Option<PersonId>, infectee: PersonId, _deta
 
 To infect someone with a specific rate function rather than drawing one (for
 example, for an imported case or in a test), pass the rate function and
-[details](#infection-details) directly:
+[details](#infection-details-vs-place) directly:
 
 ```rust
 context.set_infectiousness_rate_fn(person, ConstantRateFn::new(0.5, 4.0), ());
@@ -70,48 +76,60 @@ context.set_infectiousness_rate_fn(person, ConstantRateFn::new(0.5, 4.0), ());
 
 This starts their transmission loop without calling `on_infected`.
 
-## Infection details
+## Infection details vs. place
 
-Besides the contact, [`sample_contact`](transmission.md#contact-structure)
-returns the _details_ of the infection the attempt would cause: any extra
-metadata the model tracks beyond who and when, such as the setting or
-[variant](#variants). The type is `InfectionManager::Details`; use `()` if none
-is needed. The details are passed to:
+Each [`ContactAttempt`](transmission.md#contact-structure-and-place)
+carries two pieces of metadata:
 
-- `susceptibility(contact, Some(infector), &details)`, which decides whether the
-  attempt infects;
-- `draw_infectiousness_rate_fn(contact, &details)`;
-- `on_infected(infector, infectee, details)`.
+- **`InfectionManager::Details`**: properties of the **infection itself** (such
+  as a [variant](#variants), or `()`). `Details` is stored on the infection and
+  on `PastInfection`, read with `infection_details(person)`, and passed to
+  `base_susceptibility`, susceptibility modifiers, `draw_infectiousness_rate_fn`,
+  and `on_infected`. Seeds carry `Details::default()` (or explicit details via
+  `seed_infections_with`).
+- **`InfectionManager::Place`**: transient metadata about **how or
+  where the contact attempt occurred** (such as `(Setting, SettingGroupId<Setting>)` or
+  a hybrid contact enum, or `()`). It is passed to modifiers, policies, and
+  `on_infected` (`None` for seeds), and is not stored on past infections.
 
-Details are stored on the infection and can be read with
-`infection_details(person)`.
-
-The default `sample_contact` obtains details from `details_from(infector)`,
-which returns `Details::default()` unless overridden.
+For example, recording which setting each transmission happened in uses
+`Place` while leaving `Details = ()`:
 
 ```rust
 impl InfectionManager<Flu> for Context {
     type Entity = Person;
-    type Details = Option<Setting>;
+    type Details = ();
+    type Place = (Setting, SettingGroupId<Setting>);
 
-    fn on_infected(&mut self, infector: Option<PersonId>, infectee: PersonId, details: Option<Setting>) {
-        /* for example, write a row of a transmission report */
+    fn on_infected(
+        &mut self,
+        infector: Option<PersonId>,
+        infectee: PersonId,
+        _details: (),
+        place: Option<(Setting, SettingGroupId<Setting>)>,
+    ) {
+        if let Some((setting, _group)) = place {
+            /* for example, record the setting in a transmission report */
+        }
     }
 }
 ```
 
-`seed_infection` and `seed_infections` use `Details::default()`; use
-`seed_infections_with(query, n, details)` to specify details explicitly.
+The default `sample_contact` obtains `Details` from `details_from(infector)`,
+which returns `Details::default()` unless overridden.
 
 ## Susceptibility
 
-`susceptibility(person, infector, &details)` returns the probability that a
-transmission attempt infects `person`, computed as `base_susceptibility`
-multiplied by any susceptibility [modifiers](modifiers.md). Both `susceptibility`
-and `base_susceptibility` receive the infector and attempt
-[details](#infection-details), allowing susceptibility to depend on the infector
-or [variant](#variants). The transmission loop always passes `Some(infector)`;
-pass `None` when querying susceptibility without a specific infector.
+`susceptibility(person, infector, &details)` (and `susceptibility_at(person,
+infector, &details, &place)` when a place is present)
+returns the probability that a transmission attempt infects `person`, computed
+as `base_susceptibility` multiplied by active susceptibility
+[modifiers and policies](modifiers.md). Both `susceptibility` and
+`base_susceptibility` receive the infector and attempt
+[details](#infection-details-vs-place), allowing susceptibility to
+depend on the infector or [variant](#variants). The transmission loop always
+passes `Some(infector)`; pass `None` when querying susceptibility without a
+specific infector.
 
 The default `base_susceptibility` gives permanent immunity:
 
@@ -162,7 +180,7 @@ fn base_susceptibility(&self, person: PersonId, _infector: Option<PersonId>, _de
 ## Variants
 
 To model multiple variants of a single pathogen, use the variant as the model's
-[infection details](#infection-details):
+[infection details](#infection-details-vs-place):
 
 ```rust
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -175,6 +193,7 @@ enum Variant {
 impl InfectionManager<Flu> for Context {
     type Entity = Person;
     type Details = Variant;
+    type Place = ();
 
     // Each variant has its own course of infection.
     fn draw_infectiousness_rate_fn(&mut self, _person: PersonId, variant: &Variant) -> RateAssignment {
@@ -214,17 +233,21 @@ Introduce a variant by seeding it:
 context.seed_infections_with(Person, 5, Variant::Escape);
 ```
 
-A [susceptibility modifier](modifiers.md#factors-that-change-over-time)
+A [susceptibility modifier](modifiers.md#time-windows-and-time-varying-factors)
 closure can also depend on the variant:
 
 ```rust
 // A vaccine that protects better against the original variant.
-context.set_susceptibility_modifier_fn(person, Vaccine, |_context, _person, _elapsed, variant| {
-    match variant {
-        Variant::Original => 0.2,
-        Variant::Escape => 0.7,
-    }
-});
+context.set_modifier(
+    person,
+    Vaccine,
+    TransmissionModifier::new().susceptibility_fn(
+        |_context, _person, _elapsed, variant: &Variant| match variant {
+            Variant::Original => 0.2,
+            Variant::Escape => 0.7,
+        },
+    ),
+);
 ```
 
 For an infectiousness modifier, the infector's variant is
@@ -247,6 +270,7 @@ had, and `past_infections(person)` lists the ones before the current one:
 impl InfectionManager<Flu> for Context {
     type Entity = Person;
     type Details = Variant;
+    type Place = ();
 
     // Immune to every variant the person has had.
     fn base_susceptibility(&self, person: PersonId, _infector: Option<PersonId>, variant: &Variant) -> f64 {

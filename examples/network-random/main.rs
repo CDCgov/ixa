@@ -29,6 +29,7 @@ struct Pathogen;
 impl InfectionManager<Pathogen> for Context {
     type Entity = Person;
     type Details = ();
+    type Place = ();
 
     // Give everyone the exact same infectiousness and infectious period
     fn draw_infectiousness_rate_fn(
@@ -45,6 +46,7 @@ impl InfectionManager<Pathogen> for Context {
         _infector: Option<EntityId<Self::Entity>>,
         infectee: EntityId<Self::Entity>,
         _details: Self::Details,
+        _place: Option<Self::Place>,
     ) {
         self.set_property(infectee, Infected(true))
     }
@@ -60,9 +62,9 @@ impl TransmissionManager<Pathogen> for Context {
     fn sample_contact(
         &self,
         person: EntityId<Self::Entity>,
-    ) -> Option<(EntityId<Self::Entity>, Self::Details)> {
+    ) -> Option<ContactAttempt<Self::Entity, Self::Details, Self::Place>> {
         self.sample_edge(NetworkRng, Contact, person)
-            .map(|edge| (edge.neighbor, ()))
+            .map(|edge| ContactAttempt::new(edge.neighbor, ()))
     }
 }
 

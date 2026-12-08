@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+
 /// A piecewise constant function of time: `initial` until the first step,
 /// then each step's value from its time on. Built with
 /// [`StepFn::new(initial).step_at(t, v)`](StepFn::step_at); times must be
@@ -5,14 +7,14 @@
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepFn {
     initial: f64,
-    steps: Vec<(f64, f64)>,
+    steps: SmallVec<[(f64, f64); 2]>,
 }
 
 impl StepFn {
     pub fn new(initial: f64) -> Self {
         Self {
             initial,
-            steps: Vec::new(),
+            steps: SmallVec::new(),
         }
     }
 
@@ -35,12 +37,18 @@ impl StepFn {
     }
 
     /// The value at time `t`.
+    #[inline]
     pub fn at(&self, t: f64) -> f64 {
         self.steps
             .iter()
             .rev()
             .find(|&&(start, _)| start <= t)
             .map_or(self.initial, |&(_, v)| v)
+    }
+
+    /// Every value this function takes: the initial value and each step's.
+    pub(super) fn values(&self) -> impl Iterator<Item = f64> + '_ {
+        std::iter::once(self.initial).chain(self.steps.iter().map(|&(_, v)| v))
     }
 }
 

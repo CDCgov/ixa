@@ -6,8 +6,8 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use ixa::core_epi::{
-    AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InfectionManager, InvertibleRate, Itinerary,
-    RateAssignment, SettingsExt, TransmissionManager,
+    AnyInfectionRate, ConstantRateFn, ContactAttempt, EmpiricalRateFn, InfectionManager,
+    InvertibleRate, Itinerary, RateAssignment, SettingsExt, TransmissionManager,
 };
 use ixa::define_settings;
 use ixa::prelude::*;
@@ -30,6 +30,7 @@ macro_rules! impl_infection_manager {
         impl InfectionManager<$model> for Context {
             type Entity = Person;
             type Details = ();
+            type Place = ();
 
             fn draw_infectiousness_rate_fn(
                 &mut self,
@@ -53,9 +54,12 @@ impl TransmissionManager<FixedSettings> for Context {
         self.current_setting_multiplier::<Setting>(person)
     }
 
-    fn sample_contact(&self, person: PersonId) -> Option<(PersonId, ())> {
+    fn sample_contact(&self, person: PersonId) -> Option<ContactAttempt<Person>> {
         let setting = self.sample_setting_by_rate::<Setting>(person)?;
-        Some((self.sample_setting_contact(person, setting)?, ()))
+        Some(ContactAttempt::new(
+            self.sample_setting_contact(person, setting)?,
+            (),
+        ))
     }
 }
 
@@ -64,16 +68,18 @@ impl TransmissionManager<ChangingSettings> for Context {
         self.max_setting_multiplier::<Setting>(person)
     }
 
-    fn evaluate_forecast(&self, person: PersonId, forecast: f64) -> Option<(PersonId, ())> {
+    fn evaluate_forecast(&self, person: PersonId, forecast: f64) -> Option<ContactAttempt<Person>> {
         let setting = self.sample_setting::<Setting>(person)?;
-        let intrinsic =
-            InfectionManager::<ChangingSettings>::intrinsic_infectiousness(self, person)?;
+        let intrinsic = InfectionManager::<ChangingSettings>::infectiousness_rate(self, person)?;
         let total = intrinsic * self.setting_multiplier(person, setting);
         if !TransmissionManager::<ChangingSettings>::accept_proposal(self, person, total, forecast)
         {
             return None;
         }
-        Some((self.sample_setting_contact(person, setting)?, ()))
+        Some(ContactAttempt::new(
+            self.sample_setting_contact(person, setting)?,
+            (),
+        ))
     }
 }
 

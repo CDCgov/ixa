@@ -45,6 +45,7 @@ define_property!(
 impl InfectionManager<CoreEpiExample> for Context {
     type Entity = Person;
     type Details = ();
+    type Place = ();
 
     fn draw_infectiousness_rate_fn(
         &mut self,
@@ -59,7 +60,13 @@ impl InfectionManager<CoreEpiExample> for Context {
         ConstantRateFn::new(params.intrinsic_infectiousness, duration).into()
     }
 
-    fn on_infected(&mut self, _infector: Option<PersonId>, infectee: PersonId, _details: ()) {
+    fn on_infected(
+        &mut self,
+        _infector: Option<PersonId>,
+        infectee: PersonId,
+        _details: (),
+        _place: Option<()>,
+    ) {
         self.set_property(infectee, InfectionStatus::Infected);
         let &Parameters {
             antiviral_coverage,
@@ -69,15 +76,17 @@ impl InfectionManager<CoreEpiExample> for Context {
         } = self.get_parameters();
         if self.sample_bool(AntiviralRng, antiviral_coverage) {
             self.set_property(infectee, Treatment::Antiviral);
-            // Applies only if they are still infectious when treatment starts,
-            // and lasts until this infection ends.
-            self.schedule_infectiousness_modifier(
-                infectee,
-                Antiviral,
-                antiviral_effect,
-                self.get_current_time() + antiviral_delay,
-                None,
-            );
+            let start = self.get_current_time() + antiviral_delay;
+            let end = self.infectiousness_end_time(infectee).unwrap();
+            if start < end {
+                self.set_modifier(
+                    infectee,
+                    Antiviral,
+                    TransmissionModifier::new()
+                        .infectiousness(antiviral_effect)
+                        .clock_time(start..end),
+                );
+            }
         }
     }
 }

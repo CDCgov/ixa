@@ -32,6 +32,7 @@ define_property!(
 impl InfectionManager<CoreEpiExample> for Context {
     type Entity = Person;
     type Details = ();
+    type Place = ();
 
     fn draw_infectiousness_rate_fn(
         &mut self,
@@ -46,7 +47,13 @@ impl InfectionManager<CoreEpiExample> for Context {
         ConstantRateFn::new(params.intrinsic_infectiousness, duration).into()
     }
 
-    fn on_infected(&mut self, _infector: Option<PersonId>, infectee: PersonId, _details: ()) {
+    fn on_infected(
+        &mut self,
+        _infector: Option<PersonId>,
+        infectee: PersonId,
+        _details: (),
+        _place: Option<()>,
+    ) {
         self.set_property(infectee, InfectionStatus::Infected);
     }
 }

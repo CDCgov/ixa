@@ -1,12 +1,19 @@
 use std::any::{Any, TypeId};
 use std::marker::PhantomData;
+use std::ops::{Bound, RangeBounds};
 
-use crate::core_epi::modifier_kinds::{ModifierKey, ModifierKind};
+use smallvec::SmallVec;
+
+use crate::core_epi::modifier_kinds::{
+    ActiveModifiers, ClearModifier, ClearModifierTarget, ClearPolicy, ClearPolicyTarget, Combine,
+    ModifierGroupKey, ModifierGroupSpec, ModifierHandle, ModifierKey, ModifierKind,
+    PersonModifierRef, PolicyHandle, PolicyRef,
+};
 use crate::core_epi::rate::{AnyInfectionRate, InvertibleRate, TransformedInvertibleRateFn};
+use crate::core_epi::transmission_modifier::{Condition, Factor, TransmissionModifier};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::{Entity, EntityId};
-use crate::prelude::*;
-use crate::{ContextBase, HashMap, IxaEvent};
+use crate::{Context, ContextBase, HashMap, IxaEvent};
 
 /// Which rate function a person was assigned: an index into the loaded
 /// library of shared curves, or one of their own.
@@ -65,12 +72,214 @@ where
     }
 }
 
-/// Emitted when a modifier change raises an infected person's bound, so the
-/// transmission loop can forecast again.
+/// Emitted when a modifier or policy change raises an infected person's
+/// infectiousness bound, so the transmission loop can forecast again.
 #[derive(IxaEvent)]
 pub(super) struct ModifierBoundRaisedEvent<M: 'static, E: Entity> {
     pub(super) person: EntityId<E>,
     model: PhantomData<fn() -> M>,
+}
+
+struct ModifierEntry<E: Entity, D, C> {
+    key: ModifierKey,
+    generation: u32,
+    infectiousness: Option<Factor<E, (), C>>,
+    susceptibility: Option<Factor<E, D, C>>,
+    active: (Bound<f64>, Bound<f64>),
+    active_infection: Option<(Bound<f64>, Bound<f64>)>,
+    since: f64,
+    condition: Option<Condition<E, C>>,
+    group: Option<ModifierGroupSpec>,
+    priority: i32,
+}
+
+impl<E: Entity, D, C> ModifierEntry<E, D, C> {
+    fn from_modifier(
+        key: ModifierKey,
+        generation: u32,
+        now: f64,
+        effect: TransmissionModifier<E, D, C>,
+    ) -> Option<Self> {
+        let already_ended = match effect.active.1 {
+            Bound::Included(end) => now > end,
+            Bound::Excluded(end) => now >= end,
+            Bound::Unbounded => false,
+        };
+        if effect.is_empty() || already_ended {
+            return None;
+        }
+        let since = effect.effective_from(now);
+        Some(Self {
+            key,
+            generation,
+            infectiousness: effect.infectiousness,
+            susceptibility: effect.susceptibility,
+            active: effect.active,
+            active_infection: effect.active_infection,
+            since,
+            condition: effect.condition,
+            group: effect.group,
+            priority: effect.priority,
+        })
+    }
+
+    fn infectiousness_bound(&self) -> f64 {
+        self.infectiousness
+            .as_ref()
+            .map_or(1.0, |factor| factor.max().max(1.0))
+    }
+
+    fn resolve_elapsed(
+        &self,
+        now: f64,
+        infection_time: impl FnOnce() -> Option<f64>,
+    ) -> Option<f64> {
+        if !self.active.contains(&now) {
+            return None;
+        }
+        match self.active_infection {
+            None => Some(now - self.since),
+            Some(inf_range) => {
+                let age = now - infection_time()?;
+                if !inf_range.contains(&age) {
+                    return None;
+                }
+                let start = match inf_range.0 {
+                    Bound::Included(start) | Bound::Excluded(start) => start,
+                    Bound::Unbounded => 0.0,
+                };
+                Some((age - start).max(0.0))
+            }
+        }
+    }
+
+    fn eval_infectiousness(
+        &self,
+        context: &Context,
+        person: EntityId<E>,
+        now: f64,
+        infection_time: impl FnOnce() -> Option<f64>,
+        place: Option<&C>,
+    ) -> Option<f64> {
+        let factor = self.infectiousness.as_ref()?;
+        if place.is_none() && factor.needs_place() {
+            return None;
+        }
+        let elapsed = self.resolve_elapsed(now, infection_time)?;
+        if !self
+            .condition
+            .as_ref()
+            .is_none_or(|cond| cond.matches(context, person, place))
+        {
+            return None;
+        }
+        factor.eval(context, person, elapsed, &(), place)
+    }
+
+    fn eval_susceptibility(
+        &self,
+        context: &Context,
+        person: EntityId<E>,
+        now: f64,
+        infection_time: impl FnOnce() -> Option<f64>,
+        details: &D,
+        place: Option<&C>,
+    ) -> Option<f64> {
+        let factor = self.susceptibility.as_ref()?;
+        if place.is_none() && factor.needs_place() {
+            return None;
+        }
+        let elapsed = self.resolve_elapsed(now, infection_time)?;
+        if !self
+            .condition
+            .as_ref()
+            .is_none_or(|cond| cond.matches(context, person, place))
+        {
+            return None;
+        }
+        factor.eval(context, person, elapsed, details, place)
+    }
+}
+
+struct PersonModifiers<E: Entity, D, C> {
+    entries: SmallVec<[ModifierEntry<E, D, C>; 1]>,
+    infectiousness_bound: f64,
+    has_infectiousness: bool,
+    has_susceptibility: bool,
+    has_grouped: bool,
+}
+
+impl<E: Entity, D, C> Default for PersonModifiers<E, D, C> {
+    fn default() -> Self {
+        Self {
+            entries: SmallVec::new(),
+            infectiousness_bound: 1.0,
+            has_infectiousness: false,
+            has_susceptibility: false,
+            has_grouped: false,
+        }
+    }
+}
+
+impl<E: Entity, D, C> PersonModifiers<E, D, C> {
+    fn refresh(&mut self) {
+        self.infectiousness_bound = 1.0;
+        self.has_infectiousness = false;
+        self.has_susceptibility = false;
+        self.has_grouped = false;
+        for entry in &self.entries {
+            if entry.infectiousness.is_some() {
+                self.has_infectiousness = true;
+                self.infectiousness_bound *= entry.infectiousness_bound();
+            }
+            if entry.susceptibility.is_some() {
+                self.has_susceptibility = true;
+            }
+            if entry.group.is_some() {
+                self.has_grouped = true;
+            }
+        }
+        assert!(
+            self.infectiousness_bound.is_finite(),
+            "infectiousness modifiers multiply to {}",
+            self.infectiousness_bound
+        );
+    }
+
+    fn set(&mut self, key: ModifierKey, entry: Option<ModifierEntry<E, D, C>>) {
+        let position = self.entries.iter().position(|existing| existing.key == key);
+        match (position, entry) {
+            (Some(pos), Some(new_entry)) => self.entries[pos] = new_entry,
+            (None, Some(new_entry)) => self.entries.push(new_entry),
+            (Some(pos), None) => {
+                self.entries.swap_remove(pos);
+            }
+            (None, None) => return,
+        }
+        self.refresh();
+    }
+
+    fn remove_key(&mut self, key: ModifierKey) -> bool {
+        let Some(pos) = self.entries.iter().position(|existing| existing.key == key) else {
+            return false;
+        };
+        self.entries.swap_remove(pos);
+        self.refresh();
+        true
+    }
+
+    fn remove_generation(&mut self, key: ModifierKey, generation: u32) -> bool {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|existing| existing.key == key && existing.generation == generation)
+        else {
+            return false;
+        };
+        self.entries.swap_remove(pos);
+        self.refresh();
+        true
+    }
 }
 
 struct Assigned<D> {
@@ -79,374 +288,101 @@ struct Assigned<D> {
     infection_time: f64,
     /// How many times the person was infected before this infection.
     infection_count: u32,
-    /// Upper bound on the product of the person's infectiousness modifiers
-    /// until it is next refreshed. Kept here so a forecast reads one record.
+    /// Live upper bound on this person's own infectiousness modifiers.
     modifier_bound: f64,
-    /// Which forecast of the person's transmission loop is live: a pending
-    /// proposal made under an earlier one is dropped when it fires.
+    /// Which forecast of the person's transmission loop is live.
     forecast_generation: u32,
 }
 
-/// A modifier factor computed per read from the context, the person, the
-/// time elapsed since the modifier was set and an argument `A` of the read:
-/// the infection details for susceptibility, nothing for infectiousness.
-type ModifierFn<E, A> = Box<dyn Fn(&Context, EntityId<E>, f64, &A) -> f64>;
-
-/// One modifier's factor: a constant, or a function of elapsed time.
-enum Factor<E: Entity, A> {
-    Constant(f64),
-    Fn {
-        f: ModifierFn<E, A>,
-        since: f64,
-        /// Declared upper bound on what `f` returns.
-        max: f64,
-    },
-}
-
-/// How a modifier came to be on a person. A person can have one of each
-/// under the same key, and the two multiply.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    /// Set directly: stays until removed.
-    Set,
-    /// Started by a schedule. `schedule` identifies the call that made it, so
-    /// that the end of an earlier schedule does not remove a later one. A
-    /// scheduled infectiousness modifier also ends with the infection.
-    Scheduled { schedule: u32 },
-}
-
-impl Scope {
-    fn is_scheduled(self) -> bool {
-        matches!(self, Scope::Scheduled { .. })
-    }
-}
-
-impl<E: Entity, A: 'static> Factor<E, A> {
-    /// A function factor set at `since`, checked in debug builds to return
-    /// finite values in `[0, max]`.
-    fn checked_fn(
-        kind: &'static str,
-        since: f64,
-        max: f64,
-        f: impl Fn(&Context, EntityId<E>, f64, &A) -> f64 + 'static,
-    ) -> Self {
-        let checked = move |context: &Context, person: EntityId<E>, elapsed: f64, argument: &A| {
-            let factor = f(context, person, elapsed, argument);
-            debug_assert!(
-                factor.is_finite() && (0.0..=max).contains(&factor),
-                "{kind} modifier must return finite values in [0, {max}], got {factor}"
-            );
-            factor
-        };
-        Factor::Fn {
-            f: Box::new(checked),
-            since,
-            max,
-        }
-    }
-}
-
-struct Modifier<E: Entity, A> {
-    key: ModifierKey,
-    scope: Scope,
-    factor: Factor<E, A>,
-}
-
-/// Active modifiers on one person, keyed by modifier kind. The product of the
-/// constant factors is cached, so a read with no function factors is one
-/// lookup; function factors are evaluated per read.
-struct Modifiers<E: Entity, A> {
-    factors: Vec<Modifier<E, A>>,
-    /// Schedules that have not started yet, as the key and the number of the
-    /// call. Removing the key cancels them.
-    pending: Vec<(ModifierKey, u32)>,
-    /// Product of the constant factors.
-    constant_product: f64,
-    /// Product of the constant factors and the function factors' maxima.
-    bound_product: f64,
-    function_count: usize,
-}
-
-impl<E: Entity, A> Modifiers<E, A> {
-    fn recompute(&mut self) {
-        self.constant_product = 1.0;
-        self.bound_product = 1.0;
-        self.function_count = 0;
-        for modifier in &self.factors {
-            match &modifier.factor {
-                Factor::Constant(value) => {
-                    self.constant_product *= value;
-                    self.bound_product *= value;
-                }
-                Factor::Fn { max, .. } => {
-                    self.bound_product *= max;
-                    self.function_count += 1;
-                }
-            }
-        }
-    }
-
-    fn entry(map: &mut EntityMap<E, Self>, person: EntityId<E>) -> &mut Self {
-        map.get_or_insert_with(person, || Modifiers {
-            factors: Vec::new(),
-            pending: Vec::new(),
-            constant_product: 1.0,
-            bound_product: 1.0,
-            function_count: 0,
-        })
-    }
-
-    /// Recompute the cached products after a change, or drop `person`'s
-    /// record if nothing is left on it.
-    fn refresh(map: &mut EntityMap<E, Self>, person: EntityId<E>) {
-        let Some(modifiers) = map.get_mut(person) else {
-            return;
-        };
-        if modifiers.factors.is_empty() && modifiers.pending.is_empty() {
-            let _ = map.remove(person);
-        } else {
-            modifiers.recompute();
-        }
-    }
-
-    fn set(
-        map: &mut EntityMap<E, Self>,
-        person: EntityId<E>,
-        key: ModifierKey,
-        scope: Scope,
-        factor: Factor<E, A>,
-    ) {
-        let modifiers = Self::entry(map, person);
-        let modifier = Modifier { key, scope, factor };
-        match modifiers.factors.iter_mut().find(|existing| {
-            existing.key == key && existing.scope.is_scheduled() == scope.is_scheduled()
-        }) {
-            Some(existing) => *existing = modifier,
-            None => modifiers.factors.push(modifier),
-        }
-        modifiers.recompute();
-    }
-
-    /// Keep only the modifiers on `person` that `keep` accepts.
-    fn retain(
-        map: &mut EntityMap<E, Self>,
-        person: EntityId<E>,
-        keep: impl Fn(&Modifier<E, A>) -> bool,
-    ) {
-        if let Some(modifiers) = map.get_mut(person) {
-            modifiers.factors.retain(keep);
-        }
-        Self::refresh(map, person);
-    }
-
-    /// Remove every modifier `key` on `person`, set or scheduled, and cancel
-    /// its schedules that have not started.
-    fn remove_key(map: &mut EntityMap<E, Self>, person: EntityId<E>, key: ModifierKey) {
-        if let Some(modifiers) = map.get_mut(person) {
-            modifiers.factors.retain(|modifier| modifier.key != key);
-            modifiers
-                .pending
-                .retain(|&(pending_key, _)| pending_key != key);
-        }
-        Self::refresh(map, person);
-    }
-
-    /// Record that the schedule numbered `schedule` will start `key` later.
-    fn add_pending(
-        map: &mut EntityMap<E, Self>,
-        person: EntityId<E>,
-        key: ModifierKey,
-        schedule: u32,
-    ) {
-        Self::entry(map, person).pending.push((key, schedule));
-    }
-
-    /// Forget a pending schedule at its start. Returns whether it was still
-    /// pending, which it is not after the key was removed.
-    fn take_pending(
-        map: &mut EntityMap<E, Self>,
-        person: EntityId<E>,
-        key: ModifierKey,
-        schedule: u32,
-    ) -> bool {
-        let Some(modifiers) = map.get_mut(person) else {
-            return false;
-        };
-        let count_before = modifiers.pending.len();
-        modifiers
-            .pending
-            .retain(|&pending| pending != (key, schedule));
-        let was_pending = modifiers.pending.len() < count_before;
-        Self::refresh(map, person);
-        was_pending
-    }
-
-    /// Whether `person` has modifier `key` from a schedule made after
-    /// `schedule`.
-    fn has_later_schedule(
-        map: &EntityMap<E, Self>,
-        person: EntityId<E>,
-        key: ModifierKey,
-        schedule: u32,
-    ) -> bool {
-        let Some(modifiers) = map.get(person) else {
-            return false;
-        };
-        modifiers.factors.iter().any(|modifier| {
-            modifier.key == key
-                && matches!(modifier.scope, Scope::Scheduled { schedule: other } if other > schedule)
-        })
-    }
-
-    /// Upper bound on `person`'s product while their modifiers are unchanged,
-    /// and at least one, so that lowering a factor never needs a reforecast.
-    fn bound(map: &EntityMap<E, Self>, person: EntityId<E>) -> f64 {
-        let Some(modifiers) = map.get(person) else {
-            return 1.0;
-        };
-        let product = modifiers.bound_product;
-        assert!(
-            product.is_finite(),
-            "infectiousness modifiers of {person:?} multiply to {product}"
-        );
-        product.max(1.0)
-    }
-
-    fn product(
-        map: &EntityMap<E, Self>,
-        person: EntityId<E>,
-        context: &Context,
-        argument: &A,
-    ) -> f64 {
-        let Some(modifiers) = map.get(person) else {
-            return 1.0;
-        };
-        let mut product = modifiers.constant_product;
-        if modifiers.function_count > 0 {
-            let now = context.get_current_time();
-            for modifier in &modifiers.factors {
-                if let Factor::Fn { f, since, .. } = &modifier.factor {
-                    product *= f(context, person, now - since, argument);
-                }
-            }
-        }
-        product
-    }
-}
-
-/// A factor computed per read from the context, the person and the same
-/// argument `A` as a [`ModifierFn`].
-type PopulationModifierFn<E, A> = Box<dyn Fn(&Context, EntityId<E>, &A) -> f64>;
-
-/// A modifier on everyone.
-struct PopulationModifier<E: Entity, A> {
-    key: ModifierKey,
-    f: PopulationModifierFn<E, A>,
-    /// Declared upper bound on what `f` returns.
-    max: f64,
-}
-
-impl<E: Entity, A: 'static> PopulationModifier<E, A> {
-    /// A modifier checked in debug builds to return finite values in
-    /// `[0, max]`.
-    fn checked(
-        kind: &'static str,
-        key: ModifierKey,
-        max: f64,
-        f: impl Fn(&Context, EntityId<E>, &A) -> f64 + 'static,
-    ) -> Self {
-        let checked = move |context: &Context, person: EntityId<E>, argument: &A| {
-            let factor = f(context, person, argument);
-            debug_assert!(
-                factor.is_finite() && (0.0..=max).contains(&factor),
-                "population {kind} modifier must return finite values in [0, {max}], got {factor}"
-            );
-            factor
-        };
-        Self {
-            key,
-            f: Box::new(checked),
-            max,
-        }
-    }
-
-    /// Add `modifier`, replacing one with the same key.
-    fn set(modifiers: &mut Vec<Self>, modifier: Self) {
-        match modifiers
-            .iter_mut()
-            .find(|existing| existing.key == modifier.key)
-        {
-            Some(existing) => *existing = modifier,
-            None => modifiers.push(modifier),
-        }
-    }
-
-    fn product(modifiers: &[Self], context: &Context, person: EntityId<E>, argument: &A) -> f64 {
-        let mut product = 1.0;
-        for modifier in modifiers {
-            product *= (modifier.f)(context, person, argument);
-        }
-        product
-    }
-}
-
 /// Everything `core_epi` keeps for one model: its rate library, who is
-/// infected with what, and the modifiers on them.
-struct InfectionState<E: Entity, D> {
+/// infected with what, per-person modifiers, and population/contextual policies.
+struct InfectionState<E: Entity, D, C> {
     library: Vec<AnyInfectionRate>,
     assigned: EntityMap<E, Assigned<D>>,
-    /// The infections each reinfected person had before their current one,
-    /// oldest first.
     past: HashMap<EntityId<E>, Vec<PastInfection<D>>>,
-    /// Infectiousness modifiers. On the person, so they can be set before an
-    /// infection and survive reinfection, except those scheduled for one
-    /// infection.
-    modifiers: EntityMap<E, Modifiers<E, ()>>,
-    /// Always on the person.
-    susceptibility_modifiers: EntityMap<E, Modifiers<E, D>>,
-    /// Number of modifiers scheduled so far, which numbers the next one.
-    schedule_count: u32,
-    /// Whether `setup_transmission_loop` has run.
     loop_started: bool,
-    population_modifiers: Vec<PopulationModifier<E, ()>>,
-    population_susceptibility_modifiers: Vec<PopulationModifier<E, D>>,
-    /// Upper bound on the product of the population infectiousness
-    /// modifiers, and at least one. Every forecast is scaled by it.
-    population_bound: f64,
+    person_modifiers: EntityMap<E, Box<PersonModifiers<E, D, C>>>,
+    policies: Vec<ModifierEntry<E, D, C>>,
+    policy_bound: f64,
+    has_infectiousness_policies: bool,
+    has_susceptibility_policies: bool,
+    has_grouped_policies: bool,
+    set_count: u32,
 }
 
-impl<E: Entity, D> Default for InfectionState<E, D> {
+impl<E: Entity, D, C> Default for InfectionState<E, D, C> {
     fn default() -> Self {
         Self {
             library: Vec::new(),
             assigned: EntityMap::new(),
             past: HashMap::default(),
-            modifiers: EntityMap::new(),
-            susceptibility_modifiers: EntityMap::new(),
-            schedule_count: 0,
             loop_started: false,
-            population_modifiers: Vec::new(),
-            population_susceptibility_modifiers: Vec::new(),
-            population_bound: 1.0,
+            person_modifiers: EntityMap::new(),
+            policies: Vec::new(),
+            policy_bound: 1.0,
+            has_infectiousness_policies: false,
+            has_susceptibility_policies: false,
+            has_grouped_policies: false,
+            set_count: 0,
         }
     }
 }
 
-impl<E: Entity, D> InfectionState<E, D> {
-    /// The rate function `assigned` points at.
+impl<E: Entity, D, C> InfectionState<E, D, C> {
     fn rate_fn<'a>(&'a self, assigned: &'a Assigned<D>) -> &'a AnyInfectionRate {
         match &assigned.rate {
             RateAssignment::Library(index) => &self.library[*index],
             RateAssignment::Own(rate_fn) => rate_fn.as_ref(),
         }
     }
+
+    fn person_bound(&self, person: EntityId<E>) -> f64 {
+        self.person_modifiers
+            .get(person)
+            .map_or(1.0, |modifiers| modifiers.infectiousness_bound)
+    }
+
+    fn refresh_policy_flags(&mut self) {
+        self.policy_bound = 1.0;
+        self.has_infectiousness_policies = false;
+        self.has_susceptibility_policies = false;
+        self.has_grouped_policies = false;
+        for policy in &self.policies {
+            if policy.infectiousness.is_some() {
+                self.has_infectiousness_policies = true;
+                self.policy_bound *= policy.infectiousness_bound();
+            }
+            if policy.susceptibility.is_some() {
+                self.has_susceptibility_policies = true;
+            }
+            if policy.group.is_some() {
+                self.has_grouped_policies = true;
+            }
+        }
+        assert!(
+            self.policy_bound.is_finite(),
+            "infectiousness policies multiply to {}",
+            self.policy_bound
+        );
+    }
+
+    #[inline]
+    fn has_infectiousness_for(&self, person: EntityId<E>) -> bool {
+        self.has_infectiousness_policies
+            || (!self.person_modifiers.is_empty()
+                && self
+                    .person_modifiers
+                    .get(person)
+                    .is_some_and(|modifiers| modifiers.has_infectiousness))
+    }
+
+    #[inline]
+    fn has_any_susceptibility_modifiers(&self) -> bool {
+        self.has_susceptibility_policies || !self.person_modifiers.is_empty()
+    }
 }
 
-// One `InfectionState<E, D>` per model marker `M`, so two pathogens on one
-// population keep separate infections. A data plugin cannot be generic, so
-// the stores are type-erased; there are only ever a few, so a scan beats a
-// hash.
-define_data_plugin!(
+crate::define_data_plugin!(
     InfectionStatePlugin,
     Vec<(TypeId, Box<dyn Any>)>,
     Vec::new()
@@ -454,9 +390,9 @@ define_data_plugin!(
 
 fn state<M: 'static, C: InfectionManager<M>>(
     context: &C,
-) -> Option<&InfectionState<C::Entity, C::Details>>
+) -> Option<&InfectionState<C::Entity, C::Details, C::Place>>
 where
-    Context: InfectionManager<M, Entity = C::Entity>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
     let model = TypeId::of::<M>();
     let stores = context.get_data(InfectionStatePlugin);
@@ -470,9 +406,9 @@ where
 
 fn state_mut<M: 'static, C: InfectionManager<M>>(
     context: &mut C,
-) -> &mut InfectionState<C::Entity, C::Details>
+) -> &mut InfectionState<C::Entity, C::Details, C::Place>
 where
-    Context: InfectionManager<M, Entity = C::Entity>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
     let model = TypeId::of::<M>();
     let stores = context.get_data_mut(InfectionStatePlugin);
@@ -481,7 +417,7 @@ where
         None => {
             stores.push((
                 model,
-                Box::new(InfectionState::<C::Entity, C::Details>::default()),
+                Box::new(InfectionState::<C::Entity, C::Details, C::Place>::default()),
             ));
             stores.len() - 1
         }
@@ -492,14 +428,12 @@ where
         .expect("infection state has the wrong type")
 }
 
-/// The live forecast of `person`'s transmission loop; `None` if they were
-/// never infected.
 pub(super) fn forecast_generation<M: 'static, C: InfectionManager<M>>(
     context: &C,
     person: EntityId<C::Entity>,
 ) -> Option<u32>
 where
-    Context: InfectionManager<M, Entity = C::Entity>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
     Some(
         state::<M, _>(context)?
@@ -509,13 +443,11 @@ where
     )
 }
 
-/// Record that the transmission loop is set up. Returns everyone infected
-/// before that, whose loops have not started; `None` if it was set up already.
 pub(super) fn start_transmission_loop<M: 'static, C: InfectionManager<M>>(
     context: &mut C,
 ) -> Option<Vec<EntityId<C::Entity>>>
 where
-    Context: InfectionManager<M, Entity = C::Entity>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
     let state = state_mut::<M, _>(context);
     if state.loop_started {
@@ -525,99 +457,334 @@ where
     Some(state.assigned.iter().map(|(person, _)| person).collect())
 }
 
-/// Supersede `person`'s pending proposal, returning the new live forecast;
-/// `None` if they were never infected.
 pub(super) fn advance_forecast_generation<M: 'static, C: InfectionManager<M>>(
     context: &mut C,
     person: EntityId<C::Entity>,
 ) -> Option<u32>
 where
-    Context: InfectionManager<M, Entity = C::Entity>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
     let assigned = state_mut::<M, _>(context).assigned.get_mut(person)?;
     assigned.forecast_generation = assigned.forecast_generation.wrapping_add(1);
     Some(assigned.forecast_generation)
 }
 
-fn assert_valid_factor(kind: &str, factor: f64) {
-    assert!(
-        factor.is_finite() && factor >= 0.0,
-        "{kind} modifier factor must be finite and non-negative, got {factor}"
-    );
-}
-
-/// Set infectiousness modifier `key` on `person` and refresh their bound.
-fn set_infectiousness_factor<M: 'static, C: InfectionManager<M>>(
-    context: &mut C,
+pub(super) fn person_modifier_bound<M: 'static, C: InfectionManager<M>>(
+    context: &C,
     person: EntityId<C::Entity>,
-    key: ModifierKey,
-    scope: Scope,
-    factor: Factor<C::Entity, ()>,
-) where
-    Context: InfectionManager<M, Entity = C::Entity>,
+) -> f64
+where
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
-    let state = state_mut::<M, _>(context);
-    Modifiers::set(&mut state.modifiers, person, key, scope, factor);
-    refresh_modifier_bound::<M, _>(context, person);
-}
-
-/// Keep only the infectiousness modifiers on `person` that `keep` accepts, and
-/// refresh their bound.
-fn retain_infectiousness_factors<M: 'static, C: InfectionManager<M>>(
-    context: &mut C,
-    person: EntityId<C::Entity>,
-    keep: impl Fn(&Modifier<C::Entity, ()>) -> bool,
-) where
-    Context: InfectionManager<M, Entity = C::Entity>,
-{
-    let state = state_mut::<M, _>(context);
-    Modifiers::retain(&mut state.modifiers, person, keep);
-    refresh_modifier_bound::<M, _>(context, person);
-}
-
-fn assert_end_not_before_start(start: f64, end: Option<f64>) {
-    if let Some(end) = end {
-        assert!(
-            end >= start,
-            "modifier end {end} is before its start {start}"
+    state::<M, _>(context).map_or(1.0, |state| {
+        let person_bound = state.assigned.get(person).map_or_else(
+            || state.person_bound(person),
+            |assigned| assigned.modifier_bound,
         );
+        person_bound * state.policy_bound
+    })
+}
+
+pub(super) struct ProposalState {
+    pub(super) generation: u32,
+    pub(super) bound: f64,
+    pub(super) has_infectiousness_modifiers: bool,
+    pub(super) has_any_susceptibility_modifiers: bool,
+}
+
+#[inline]
+pub(super) fn proposal_state<M: 'static, C: InfectionManager<M>>(
+    context: &C,
+    person: EntityId<C::Entity>,
+) -> Option<ProposalState>
+where
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
+{
+    let state = state::<M, _>(context)?;
+    let assigned = state.assigned.get(person)?;
+    Some(ProposalState {
+        generation: assigned.forecast_generation,
+        bound: assigned.modifier_bound * state.policy_bound,
+        has_infectiousness_modifiers: state.has_infectiousness_for(person),
+        has_any_susceptibility_modifiers: state.has_any_susceptibility_modifiers(),
+    })
+}
+
+struct RawModifierEntry {
+    key: ModifierKey,
+    group: Option<ModifierGroupSpec>,
+    priority: i32,
+    factor: f64,
+}
+
+fn resolve_grouped_entries(raw: &[RawModifierEntry]) -> SmallVec<[(ModifierKey, f64); 4]> {
+    let mut resolved: SmallVec<[(ModifierKey, f64); 4]> = SmallVec::new();
+    let mut seen_groups: SmallVec<[ModifierGroupKey; 4]> = SmallVec::new();
+    for entry in raw {
+        let Some(spec) = entry.group else {
+            resolved.push((entry.key, entry.factor));
+            continue;
+        };
+        if seen_groups.contains(&spec.key) {
+            continue;
+        }
+        seen_groups.push(spec.key);
+        let (winning_key, combined) = match spec.combine {
+            Combine::Multiply => (
+                entry.key,
+                raw.iter()
+                    .filter(|other| other.group.is_some_and(|group| group.key == spec.key))
+                    .map(|other| other.factor)
+                    .product(),
+            ),
+            Combine::Min => {
+                let mut best_key = entry.key;
+                let mut best = f64::INFINITY;
+                for other in raw {
+                    if other.group.is_some_and(|group| group.key == spec.key) && other.factor < best
+                    {
+                        best = other.factor;
+                        best_key = other.key;
+                    }
+                }
+                (best_key, best)
+            }
+            Combine::Max => {
+                let mut best_key = entry.key;
+                let mut best = f64::NEG_INFINITY;
+                for other in raw {
+                    if other.group.is_some_and(|group| group.key == spec.key) && other.factor > best
+                    {
+                        best = other.factor;
+                        best_key = other.key;
+                    }
+                }
+                (best_key, best)
+            }
+            Combine::HighestPriority => {
+                let mut best_key = entry.key;
+                let mut best_priority = i32::MIN;
+                let mut product = 1.0;
+                for other in raw {
+                    if other.group.is_some_and(|group| group.key == spec.key) {
+                        if other.priority > best_priority {
+                            best_priority = other.priority;
+                            best_key = other.key;
+                            product = other.factor;
+                        } else if other.priority == best_priority {
+                            product *= other.factor;
+                        }
+                    }
+                }
+                (best_key, product)
+            }
+            Combine::Custom(combine_fn) => {
+                let factors: SmallVec<[f64; 8]> = raw
+                    .iter()
+                    .filter(|other| other.group.is_some_and(|group| group.key == spec.key))
+                    .map(|other| other.factor)
+                    .collect();
+                let value = combine_fn(&factors);
+                assert!(
+                    value.is_finite() && value >= 0.0,
+                    "custom modifier group combiner must return a finite non-negative value, got {value}"
+                );
+                (entry.key, value)
+            }
+        };
+        resolved.push((winning_key, combined));
+    }
+    resolved
+}
+
+fn collect_modifier_entries<E: Entity, D, C>(
+    personal: &[ModifierEntry<E, D, C>],
+    policies: &[ModifierEntry<E, D, C>],
+    any_grouped: bool,
+    mut eval: impl FnMut(&ModifierEntry<E, D, C>) -> Option<f64>,
+) -> SmallVec<[(ModifierKey, f64); 4]> {
+    if any_grouped {
+        let mut raw: SmallVec<[RawModifierEntry; 4]> = SmallVec::new();
+        for entry in personal.iter().chain(policies.iter()) {
+            if let Some(factor) = eval(entry) {
+                raw.push(RawModifierEntry {
+                    key: entry.key,
+                    group: entry.group,
+                    priority: entry.priority,
+                    factor,
+                });
+            }
+        }
+        if raw.is_empty() {
+            SmallVec::new()
+        } else {
+            resolve_grouped_entries(&raw)
+        }
+    } else {
+        let mut entries: SmallVec<[(ModifierKey, f64); 4]> = SmallVec::new();
+        for entry in personal.iter().chain(policies.iter()) {
+            if let Some(factor) = eval(entry) {
+                entries.push((entry.key, factor));
+            }
+        }
+        entries
     }
 }
 
-/// Which of `person`'s infections is current, from zero; `None` if never
-/// infected.
-fn infection_index<M: 'static, C: InfectionManager<M>>(
+fn eval_infectiousness<M: 'static, C: InfectionManager<M>>(
     context: &C,
     person: EntityId<C::Entity>,
-) -> Option<u32>
+    place: Option<&C::Place>,
+) -> f64
 where
-    Context: InfectionManager<M, Entity = C::Entity>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
-    Some(
-        state::<M, _>(context)?
+    let Some(state) = state::<M, _>(context) else {
+        return 1.0;
+    };
+    let personal = if state.person_modifiers.is_empty() {
+        None
+    } else {
+        state
+            .person_modifiers
+            .get(person)
+            .filter(|modifiers| modifiers.has_infectiousness)
+    };
+    if personal.is_none() && !state.has_infectiousness_policies {
+        return 1.0;
+    }
+    let ctx: &Context = context.as_ref();
+    let now = context.get_current_time();
+    let infection_time = || {
+        state
             .assigned
-            .get(person)?
-            .infection_count,
-    )
+            .get(person)
+            .map(|assigned| assigned.infection_time)
+    };
+    let any_grouped =
+        state.has_grouped_policies || personal.is_some_and(|modifiers| modifiers.has_grouped);
+    let personal_entries = personal.map_or(&[][..], |modifiers| modifiers.entries.as_slice());
+    let policies = if state.has_infectiousness_policies {
+        state.policies.as_slice()
+    } else {
+        &[]
+    };
+    let entries = collect_modifier_entries(personal_entries, policies, any_grouped, |entry| {
+        entry.eval_infectiousness(ctx, person, now, infection_time, place)
+    });
+    if entries.is_empty() {
+        return 1.0;
+    }
+    let combined =
+        context.combine_infectiousness_modifiers(person, &ActiveModifiers::new(&entries));
+    assert!(
+        combined.is_finite() && combined >= 0.0,
+        "combined infectiousness modifier must be finite and non-negative, got {combined}"
+    );
+    combined
 }
 
-/// Recompute `person`'s modifier bound after their infectiousness modifiers
-/// changed. A rise makes their pending proposal invalid, so it is announced
-/// for the transmission loop to forecast again.
-fn refresh_modifier_bound<M: 'static, C: InfectionManager<M>>(
+fn eval_susceptibility_modifier<M: 'static, C: InfectionManager<M>>(
+    context: &C,
+    person: EntityId<C::Entity>,
+    details: &C::Details,
+    place: Option<&C::Place>,
+) -> f64
+where
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
+{
+    let Some(state) = state::<M, _>(context) else {
+        return 1.0;
+    };
+    let personal = if state.person_modifiers.is_empty() {
+        None
+    } else {
+        state
+            .person_modifiers
+            .get(person)
+            .filter(|modifiers| modifiers.has_susceptibility)
+    };
+    if personal.is_none() && !state.has_susceptibility_policies {
+        return 1.0;
+    }
+    let ctx: &Context = context.as_ref();
+    let now = context.get_current_time();
+    let infection_time = || {
+        state
+            .assigned
+            .get(person)
+            .map(|assigned| assigned.infection_time)
+    };
+    let any_grouped =
+        state.has_grouped_policies || personal.is_some_and(|modifiers| modifiers.has_grouped);
+    let personal_entries = personal.map_or(&[][..], |modifiers| modifiers.entries.as_slice());
+    let policies = if state.has_susceptibility_policies {
+        state.policies.as_slice()
+    } else {
+        &[]
+    };
+    let entries = collect_modifier_entries(personal_entries, policies, any_grouped, |entry| {
+        entry.eval_susceptibility(ctx, person, now, infection_time, details, place)
+    });
+    if entries.is_empty() {
+        return 1.0;
+    }
+    let combined =
+        context.combine_susceptibility_modifiers(person, &ActiveModifiers::new(&entries));
+    assert!(
+        combined.is_finite() && combined >= 0.0,
+        "combined susceptibility modifier must be finite and non-negative, got {combined}"
+    );
+    combined
+}
+
+pub(super) fn infectiousness_through<M: 'static, C: InfectionManager<M>>(
+    context: &C,
+    person: EntityId<C::Entity>,
+    place: Option<&C::Place>,
+) -> f64
+where
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
+{
+    eval_infectiousness::<M, _>(context, person, place)
+}
+
+pub(super) fn susceptibility_through<M: 'static, C: InfectionManager<M>>(
+    context: &C,
+    person: EntityId<C::Entity>,
+    infector: Option<EntityId<C::Entity>>,
+    details: &C::Details,
+    place: Option<&C::Place>,
+) -> f64
+where
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
+{
+    let base = context.base_susceptibility(person, infector, details);
+    if base == 0.0 {
+        return 0.0;
+    }
+    base * eval_susceptibility_modifier::<M, _>(context, person, details, place)
+}
+
+fn sync_person_bound<M: 'static, C: InfectionManager<M>>(
     context: &mut C,
     person: EntityId<C::Entity>,
 ) where
-    Context: InfectionManager<M, Entity = C::Entity>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
+    let now = context.get_current_time();
     let state = state_mut::<M, _>(context);
-    let bound = Modifiers::bound(&state.modifiers, person);
+    let new_bound = state.person_bound(person);
     let Some(assigned) = state.assigned.get_mut(person) else {
         return;
     };
-    let raised = bound > assigned.modifier_bound;
-    assigned.modifier_bound = bound;
-    if raised {
+    let raised = new_bound > assigned.modifier_bound;
+    assigned.modifier_bound = new_bound;
+    if !raised {
+        return;
+    }
+    let assigned = state.assigned.get(person).unwrap();
+    if now - assigned.infection_time < state.rate_fn(assigned).duration() {
         context.emit_event(ModifierBoundRaisedEvent::<M, C::Entity> {
             person,
             model: PhantomData,
@@ -625,27 +792,15 @@ fn refresh_modifier_bound<M: 'static, C: InfectionManager<M>>(
     }
 }
 
-/// Recompute the bound on the population infectiousness modifiers after they
-/// changed. A rise makes every pending proposal invalid, so it is announced
-/// for each person still infectious.
-fn refresh_population_bound<M: 'static, C: InfectionManager<M>>(context: &mut C)
-where
-    Context: InfectionManager<M, Entity = C::Entity>,
+fn notify_all_if_policy_bound_raised<M: 'static, C: InfectionManager<M>>(
+    context: &mut C,
+    old_bound: f64,
+) where
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
 {
     let now = context.get_current_time();
     let state = state_mut::<M, _>(context);
-    let mut product = 1.0;
-    for modifier in &state.population_modifiers {
-        product *= modifier.max;
-    }
-    assert!(
-        product.is_finite(),
-        "population infectiousness modifiers multiply to {product}"
-    );
-    let bound = product.max(1.0);
-    let raised = bound > state.population_bound;
-    state.population_bound = bound;
-    if !raised {
+    if state.policy_bound <= old_bound {
         return;
     }
     let mut infectious = Vec::new();
@@ -662,24 +817,26 @@ where
     }
 }
 
-/// A person's infectiousness over time and their susceptibility. `M` is the
-/// model's marker type (see [`TransmissionManager`](super::TransmissionManager))
-/// and `Entity` the entity that gets infected, e.g. the model's `Person`.
+/// A person's infectiousness over time, susceptibility, per-person modifiers,
+/// and population or contact-context policies.
 pub trait InfectionManager<M: 'static>: ContextBase + AsRef<Context>
 where
-    Context: InfectionManager<M, Entity = Self::Entity>,
+    Context:
+        InfectionManager<M, Entity = Self::Entity, Details = Self::Details, Place = Self::Place>,
 {
     type Entity: Entity;
 
-    /// What an infection carries besides who and when, e.g. the variant or
-    /// the setting it happened in, or `()`. The contact draw makes it, the
-    /// contact's susceptibility and rate function can depend on it, and it is
-    /// stored with the infection. A seed gets the default unless given one.
+    /// What an infection carries besides who and when, e.g. a variant or `()`.
+    /// Stored with the infection and past infections.
     type Details: Default + Clone + 'static;
 
+    /// Transient metadata about how or where a contact attempt occurred (for
+    /// example `(Setting, SettingGroupId)`, a network layer and edge data, a
+    /// hybrid enum, or `()`). Passed to modifiers/policies and to
+    /// [`on_infected`](Self::on_infected), but not stored on past infections.
+    type Place: 'static;
+
     /// Draw the rate function for `person`, newly infected with `details`.
-    /// [`infection_details`](Self::infection_details) is still their previous
-    /// infection's here.
     fn draw_infectiousness_rate_fn(
         &mut self,
         person: EntityId<Self::Entity>,
@@ -688,10 +845,6 @@ where
 
     /// Load the shared rate functions that [`RateAssignment::Library`] indexes
     /// into. Call at setup, before anyone is infected.
-    ///
-    /// # Panics
-    ///
-    /// If anyone has been infected, since their index may no longer fit.
     fn load_infectiousness_rate_library(&mut self, rate_fns: Vec<AnyInfectionRate>) {
         let state = state_mut::<M, _>(self);
         assert!(
@@ -702,8 +855,7 @@ where
     }
 
     /// Draw and store `person`'s rate function, starting now, and emit
-    /// [`InfectiousnessAssignedEvent`]. A reinfection replaces the previous
-    /// one, which moves to [`past_infections`](Self::past_infections).
+    /// [`InfectiousnessAssignedEvent`].
     fn assign_infectiousness_rate_fn(
         &mut self,
         person: EntityId<Self::Entity>,
@@ -713,13 +865,8 @@ where
         self.set_infectiousness_rate_fn(person, rate, details);
     }
 
-    /// As [`assign_infectiousness_rate_fn`](Self::assign_infectiousness_rate_fn)
-    /// with a given rate function instead of a drawn one. Neither calls
-    /// [`on_infected`](Self::on_infected).
-    ///
-    /// # Panics
-    ///
-    /// If `rate` is a library index outside the loaded library.
+    /// Store `rate` for `person`, starting now, and emit
+    /// [`InfectiousnessAssignedEvent`]. Does not call [`on_infected`](Self::on_infected).
     fn set_infectiousness_rate_fn(
         &mut self,
         person: EntityId<Self::Entity>,
@@ -737,7 +884,6 @@ where
                 state.library.len()
             );
         }
-        // A reinfection supersedes the previous infection's pending proposal.
         let (infection_count, forecast_generation) =
             state.assigned.get(person).map_or((0, 0), |previous| {
                 (
@@ -745,11 +891,7 @@ where
                     previous.forecast_generation.wrapping_add(1),
                 )
             });
-        // Modifiers scheduled for the previous infection end with it.
-        Modifiers::retain(&mut state.modifiers, person, |modifier| {
-            !modifier.scope.is_scheduled()
-        });
-        let modifier_bound = Modifiers::bound(&state.modifiers, person);
+        let modifier_bound = state.person_bound(person);
         let replaced = state.assigned.insert(
             person,
             Assigned {
@@ -775,29 +917,27 @@ where
         });
     }
 
-    /// `person`'s rate function, indexed by time since infection; `None` if
-    /// they were never assigned one.
+    /// `person`'s rate function, indexed by time since infection.
     fn infectiousness_rate_fn(&self, person: EntityId<Self::Entity>) -> Option<&AnyInfectionRate> {
         let state = state::<M, _>(self)?;
         Some(state.rate_fn(state.assigned.get(person)?))
     }
 
-    /// When `person`'s current infection began; `None` if they were never infected.
+    /// When `person`'s current infection began.
     fn infection_time(&self, person: EntityId<Self::Entity>) -> Option<f64> {
-        let assigned = state::<M, _>(self)?.assigned.get(person)?;
-        Some(assigned.infection_time)
+        Some(state::<M, _>(self)?.assigned.get(person)?.infection_time)
     }
 
-    /// The details of `person`'s current infection; `None` if they were
-    /// never infected.
+    /// The details of `person`'s current infection.
     fn infection_details(&self, person: EntityId<Self::Entity>) -> Option<&Self::Details> {
-        let assigned = state::<M, _>(self)?.assigned.get(person)?;
-        Some(&assigned.details)
+        Some(&state::<M, _>(self)?.assigned.get(person)?.details)
     }
 
     /// How many times `person` has been infected.
     fn infection_count(&self, person: EntityId<Self::Entity>) -> usize {
-        infection_index::<M, _>(self, person).map_or(0, |index| index as usize + 1)
+        state::<M, _>(self)
+            .and_then(|state| state.assigned.get(person))
+            .map_or(0, |assigned| assigned.infection_count as usize + 1)
     }
 
     /// The infections `person` had before their current one, oldest first.
@@ -807,40 +947,41 @@ where
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Time since `person`'s rate function was assigned; `None` if it never was.
+    /// Time since `person`'s current infection began.
     fn time_since_infection(&self, person: EntityId<Self::Entity>) -> Option<f64> {
         Some(self.get_current_time() - self.infection_time(person)?)
     }
 
-    /// When `person`'s current rate function runs out; `None` if they were
-    /// never infected.
+    /// When `person`'s current rate function runs out.
     fn infectiousness_end_time(&self, person: EntityId<Self::Entity>) -> Option<f64> {
         Some(self.infection_time(person)? + self.infectiousness_rate_fn(person)?.duration())
     }
 
-    /// How long `person`'s current infection is infectious for; `None` if
-    /// they were never infected.
+    /// Duration of `person`'s current rate function.
     fn infectiousness_duration(&self, person: EntityId<Self::Entity>) -> Option<f64> {
         Some(self.infectiousness_rate_fn(person)?.duration())
     }
 
-    /// Whether `person` has a rate function that has not yet run out.
+    /// Whether `person` currently has a rate function that has not run out.
     fn is_infectious(&self, person: EntityId<Self::Entity>) -> bool {
         self.infectiousness_end_time(person)
             .is_some_and(|end| self.get_current_time() < end)
     }
 
-    /// Upper bound on `person`'s intrinsic infectiousness, indexed by time
-    /// from now: their rate function, scaled up by modifiers above one.
-    ///
-    /// # Panics
-    ///
-    /// If `person` was never infected.
+    /// `person`'s base rate function now, before modifiers and contact structure.
+    fn infectiousness_rate(&self, person: EntityId<Self::Entity>) -> Option<f64> {
+        let state = state::<M, _>(self)?;
+        let assigned = state.assigned.get(person)?;
+        let elapsed = self.get_current_time() - assigned.infection_time;
+        Some(state.rate_fn(assigned).rate(elapsed))
+    }
+
+    /// `person`'s base rate function indexed by time from now. Modifiers are
+    /// applied and bounded automatically by the transmission loop.
     fn majorizing_infectiousness_rate_fn(
         &self,
         person: EntityId<Self::Entity>,
     ) -> TransformedInvertibleRateFn<'_, AnyInfectionRate> {
-        // One record lookup: this runs once per proposal.
         let state = state::<M, _>(self).expect("person was never infected");
         let assigned = state
             .assigned
@@ -848,214 +989,198 @@ where
             .expect("person was never infected");
         TransformedInvertibleRateFn::new(
             state.rate_fn(assigned),
-            assigned.modifier_bound * state.population_bound,
+            1.0,
             self.get_current_time() - assigned.infection_time,
         )
     }
 
-    /// Current infectiousness before any contact structure: the rate
-    /// function now times [`Self::infectiousness_multiplier`]. `None` if never
-    /// infected; 0 once the rate function has run out.
-    fn intrinsic_infectiousness(&self, person: EntityId<Self::Entity>) -> Option<f64> {
-        let state = state::<M, _>(self)?;
-        let assigned = state.assigned.get(person)?;
-        let rate = state
-            .rate_fn(assigned)
-            .rate(self.get_current_time() - assigned.infection_time);
-        let multiplier = Modifiers::product(&state.modifiers, person, self.as_ref(), &())
-            * PopulationModifier::product(&state.population_modifiers, self.as_ref(), person, &());
-        Some(multiplier * rate)
+    /// Combine active infectiousness modifiers and policies into one factor.
+    /// Defaults to multiplying all active factors ([`ActiveModifiers::product`]).
+    #[inline]
+    fn combine_infectiousness_modifiers(
+        &self,
+        _person: EntityId<Self::Entity>,
+        active: &ActiveModifiers,
+    ) -> f64 {
+        active.product()
     }
 
-    /// Product of `person`'s active infectiousness modifiers, their own and
-    /// the population's (`1.0` if none).
-    fn infectiousness_multiplier(&self, person: EntityId<Self::Entity>) -> f64 {
-        state::<M, _>(self).map_or(1.0, |state| {
-            Modifiers::product(&state.modifiers, person, self.as_ref(), &())
-                * PopulationModifier::product(
-                    &state.population_modifiers,
-                    self.as_ref(),
-                    person,
-                    &(),
-                )
-        })
+    /// Combine active susceptibility modifiers and policies into one factor.
+    /// Defaults to multiplying all active factors ([`ActiveModifiers::product`]).
+    #[inline]
+    fn combine_susceptibility_modifiers(
+        &self,
+        _person: EntityId<Self::Entity>,
+        active: &ActiveModifiers,
+    ) -> f64 {
+        active.product()
     }
 
-    /// Scale everyone's infectiousness by a factor in `[0, 1]` computed at
-    /// every read from the context and the person, e.g. from a property,
-    /// until `modifier` is removed; setting it again replaces it. It
-    /// multiplies with each person's own modifiers.
-    fn set_population_infectiousness_modifier<K: ModifierKind>(
+    /// Set a per-person modifier of `kind` on `person`, replacing any earlier
+    /// per-person modifier of `kind` on them. An empty or already-ended
+    /// `effect` removes it. Raising `person`'s infectiousness bound above 1.0
+    /// only reforecasts `person`.
+    fn set_modifier<K: ModifierKind>(
         &mut self,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>) -> f64 + 'static,
-    ) {
-        self.set_population_infectiousness_modifier_with_max(modifier, 1.0, f);
-    }
-
-    /// As [`set_population_infectiousness_modifier`](Self::set_population_infectiousness_modifier)
-    /// for a function returning values in `[0, max]`. Everyone is forecast
-    /// at `max` throughout, so a loose `max` costs rejected proposals.
-    fn set_population_infectiousness_modifier_with_max<K: ModifierKind>(
-        &mut self,
-        modifier: K,
-        max: f64,
-        f: impl Fn(&Context, EntityId<Self::Entity>) -> f64 + 'static,
-    ) {
-        assert_valid_factor("infectiousness", max);
+        person: EntityId<Self::Entity>,
+        kind: K,
+        effect: TransmissionModifier<Self::Entity, Self::Details, Self::Place>,
+    ) -> ModifierHandle {
+        let key = kind.key();
+        let now = self.get_current_time();
         let state = state_mut::<M, _>(self);
-        PopulationModifier::set(
-            &mut state.population_modifiers,
-            PopulationModifier::checked(
-                "infectiousness",
-                modifier.key(),
-                max,
-                move |context, person, _| f(context, person),
-            ),
-        );
-        refresh_population_bound::<M, _>(self);
-    }
-
-    /// Remove population infectiousness `modifier`, if set.
-    fn remove_population_infectiousness_modifier<K: ModifierKind>(&mut self, modifier: K) {
-        let key = modifier.key();
-        state_mut::<M, _>(self)
-            .population_modifiers
-            .retain(|existing| existing.key != key);
-        refresh_population_bound::<M, _>(self);
-    }
-
-    /// Scale `person`'s infectiousness by a finite, non-negative `factor`
-    /// until `modifier` is removed; setting it again replaces it. It
-    /// belongs to the person, so it survives reinfection.
-    fn set_infectiousness_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-    ) {
-        assert_valid_factor("infectiousness", factor);
-        set_infectiousness_factor::<M, _>(
-            self,
-            person,
-            modifier.key(),
-            Scope::Set,
-            Factor::Constant(factor),
-        );
-    }
-
-    /// As [`set_infectiousness_modifier`](Self::set_infectiousness_modifier),
-    /// with a factor in `[0, 1]` computed at every read from the context, the
-    /// person and the time since it was set.
-    fn set_infectiousness_modifier_fn<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>, f64) -> f64 + 'static,
-    ) {
-        self.set_infectiousness_modifier_fn_with_max(person, modifier, 1.0, f);
-    }
-
-    /// As [`set_infectiousness_modifier_fn`](Self::set_infectiousness_modifier_fn)
-    /// for a function returning values in `[0, max]`. The person is forecast
-    /// at `max` throughout, so a loose `max` costs rejected proposals.
-    fn set_infectiousness_modifier_fn_with_max<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        max: f64,
-        f: impl Fn(&Context, EntityId<Self::Entity>, f64) -> f64 + 'static,
-    ) {
-        assert_valid_factor("infectiousness", max);
-        let since = self.get_current_time();
-        set_infectiousness_factor::<M, _>(
-            self,
-            person,
-            modifier.key(),
-            Scope::Set,
-            Factor::checked_fn(
-                "infectiousness",
-                since,
-                max,
-                move |context, person, elapsed, _| f(context, person, elapsed),
-            ),
-        );
-    }
-
-    /// Remove infectiousness `modifier` from `person`, whether set or
-    /// scheduled, and cancel schedules of it that have not started.
-    fn remove_infectiousness_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-    ) {
-        let state = state_mut::<M, _>(self);
-        Modifiers::remove_key(&mut state.modifiers, person, modifier.key());
-        refresh_modifier_bound::<M, _>(self, person);
-    }
-
-    /// Set `modifier` on `person`'s current infection at `start` and, if
-    /// given, remove it at `end`. It belongs to this infection: a reinfection
-    /// drops it, and it multiplies with the same kind set on the person. One
-    /// schedule of a kind is active at a time: where two overlap, the later
-    /// call's applies and the earlier one does not resume after it. The start and
-    /// end do not keep the simulation running on their own.
-    /// No-op if `person` was never infected.
-    ///
-    /// # Panics
-    ///
-    /// If `end` is before `start`.
-    fn schedule_infectiousness_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-        start: f64,
-        end: Option<f64>,
-    ) {
-        assert_valid_factor("infectiousness", factor);
-        assert_end_not_before_start(start, end);
-        let Some(scheduled_for) = infection_index::<M, _>(self, person) else {
-            return;
-        };
-        let key = modifier.key();
-        let state = state_mut::<M, _>(self);
-        let schedule = state.schedule_count;
-        let scope = Scope::Scheduled { schedule };
-        state.schedule_count = state.schedule_count.wrapping_add(1);
-        Modifiers::add_pending(&mut state.modifiers, person, key, schedule);
-        self.add_passive_plan(start, move |ctx| {
-            let state = state_mut::<M, _>(ctx);
-            let cancelled = !Modifiers::take_pending(&mut state.modifiers, person, key, schedule);
-            if cancelled || Modifiers::has_later_schedule(&state.modifiers, person, key, schedule) {
-                return;
+        let generation = state.set_count;
+        state.set_count = state.set_count.wrapping_add(1);
+        let entry = ModifierEntry::from_modifier(key, generation, now, effect);
+        let inserted = entry.is_some();
+        if let Some(new_entry) = entry {
+            let personal = state
+                .person_modifiers
+                .get_or_insert_with(person, Default::default);
+            personal.set(key, Some(new_entry));
+        } else if let Some(personal) = state.person_modifiers.get_mut(person) {
+            personal.set(key, None);
+            if personal.entries.is_empty() {
+                let _ = state.person_modifiers.remove(person);
             }
-            if infection_index::<M, _>(ctx, person) == Some(scheduled_for)
-                && InfectionManager::<M>::is_infectious(ctx, person)
-            {
-                set_infectiousness_factor::<M, _>(
-                    ctx,
-                    person,
-                    key,
-                    scope,
-                    Factor::Constant(factor),
-                );
+        }
+        sync_person_bound::<M, _>(self, person);
+        if inserted {
+            ModifierHandle::new(person.0, key, generation)
+        } else {
+            ModifierHandle::EMPTY
+        }
+    }
+
+    /// Remove the per-person modifier of `kind` on `person`, if any.
+    fn remove_modifier<K: ModifierKind>(&mut self, person: EntityId<Self::Entity>, kind: K) {
+        let key = kind.key();
+        let state = state_mut::<M, _>(self);
+        if let Some(personal) = state.person_modifiers.get_mut(person) {
+            personal.remove_key(key);
+            if personal.entries.is_empty() {
+                let _ = state.person_modifiers.remove(person);
             }
-        });
-        if let Some(end) = end {
-            // Gone already if a reinfection or a later schedule replaced it.
-            self.add_passive_plan(end, move |ctx| {
-                retain_infectiousness_factors::<M, _>(ctx, person, |modifier| {
-                    modifier.key != key || modifier.scope != scope
-                });
-            });
+        }
+        sync_person_bound::<M, _>(self, person);
+    }
+
+    /// Clear per-person modifiers: pass a [`ModifierHandle`] to clear only that
+    /// installation, or a [`ModifierKind`] to clear that kind on every person.
+    fn clear_modifier(&mut self, target: impl ClearModifier) {
+        match target.clear_modifier_target() {
+            ClearModifierTarget::Handle(ModifierHandle(None)) => {}
+            ClearModifierTarget::Handle(ModifierHandle(Some(PersonModifierRef {
+                person,
+                key,
+                generation,
+            }))) => {
+                let person_id = EntityId::new(person);
+                let state = state_mut::<M, _>(self);
+                if let Some(personal) = state.person_modifiers.get_mut(person_id) {
+                    if personal.remove_generation(key, generation) && personal.entries.is_empty() {
+                        let _ = state.person_modifiers.remove(person_id);
+                    }
+                }
+                sync_person_bound::<M, _>(self, person_id);
+            }
+            ClearModifierTarget::Kind(key) => {
+                let state = state_mut::<M, _>(self);
+                let people: Vec<EntityId<Self::Entity>> = state
+                    .person_modifiers
+                    .iter()
+                    .filter(|(_, personal)| personal.entries.iter().any(|entry| entry.key == key))
+                    .map(|(person, _)| person)
+                    .collect();
+                for &person in &people {
+                    if let Some(personal) = state.person_modifiers.get_mut(person) {
+                        personal.remove_key(key);
+                        if personal.entries.is_empty() {
+                            let _ = state.person_modifiers.remove(person);
+                        }
+                    }
+                }
+                for person in people {
+                    sync_person_bound::<M, _>(self, person);
+                }
+            }
+        }
+    }
+
+    /// Set a population or contact-context policy of `kind`, replacing any
+    /// earlier policy of `kind`. An empty or already-ended `effect` clears it.
+    fn set_policy<K: ModifierKind>(
+        &mut self,
+        kind: K,
+        effect: TransmissionModifier<Self::Entity, Self::Details, Self::Place>,
+    ) -> PolicyHandle {
+        let key = kind.key();
+        let now = self.get_current_time();
+        let state = state_mut::<M, _>(self);
+        let old_bound = state.policy_bound;
+        let generation = state.set_count;
+        state.set_count = state.set_count.wrapping_add(1);
+        let entry = ModifierEntry::from_modifier(key, generation, now, effect);
+        let inserted = entry.is_some();
+        let position = state
+            .policies
+            .iter()
+            .position(|existing| existing.key == key);
+        match (position, entry) {
+            (Some(pos), Some(new_entry)) => state.policies[pos] = new_entry,
+            (None, Some(new_entry)) => state.policies.push(new_entry),
+            (Some(pos), None) => {
+                state.policies.swap_remove(pos);
+            }
+            (None, None) => {}
+        }
+        state.refresh_policy_flags();
+        notify_all_if_policy_bound_raised::<M, _>(self, old_bound);
+        if inserted {
+            PolicyHandle::new(key, generation)
+        } else {
+            PolicyHandle::EMPTY
+        }
+    }
+
+    /// Clear a policy: pass a [`PolicyHandle`] to clear only that installation,
+    /// or a [`ModifierKind`] to clear the policy of that kind.
+    fn clear_policy(&mut self, target: impl ClearPolicy) {
+        let state = state_mut::<M, _>(self);
+        let removed =
+            match target.clear_policy_target() {
+                ClearPolicyTarget::Handle(PolicyHandle(None)) => false,
+                ClearPolicyTarget::Handle(PolicyHandle(Some(PolicyRef { key, generation }))) => {
+                    if let Some(pos) = state.policies.iter().position(|existing| {
+                        existing.key == key && existing.generation == generation
+                    }) {
+                        state.policies.swap_remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ClearPolicyTarget::Kind(key) => {
+                    if let Some(pos) = state
+                        .policies
+                        .iter()
+                        .position(|existing| existing.key == key)
+                    {
+                        state.policies.swap_remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+        if removed {
+            state.refresh_policy_flags();
         }
     }
 
     /// Probability that an attempt by `infector` carrying `details` infects
-    /// `person`, before modifiers. `infector` is `None` when the model asks
-    /// with no particular infector; the loop always passes one. The default
-    /// is permanent immunity: `1.0` if never infected, else `0.0`.
+    /// `person`, before modifiers. Defaults to permanent immunity (`1.0` if
+    /// never infected, else `0.0`).
     fn base_susceptibility(
         &self,
         person: EntityId<Self::Entity>,
@@ -1069,171 +1194,96 @@ where
         }
     }
 
-    /// Probability that an attempt by `infector` carrying `details` infects
-    /// `person`: [`base_susceptibility`](Self::base_susceptibility) times
-    /// [`susceptibility_multiplier`](Self::susceptibility_multiplier). The
-    /// transmission loop panics if it is outside `[0, 1]`.
+    /// Called when `infectee` is infected, after their rate function is
+    /// assigned. A seed has `infector = None` and `place = None`.
+    fn on_infected(
+        &mut self,
+        _infector: Option<EntityId<Self::Entity>>,
+        _infectee: EntityId<Self::Entity>,
+        _details: Self::Details,
+        _place: Option<Self::Place>,
+    ) {
+    }
+}
+
+/// Non-overridable readers for combined modifiers and susceptibility, matching
+/// what the transmission loop evaluates.
+pub trait TransmissibilityExt<M: 'static>: InfectionManager<M>
+where
+    Context: InfectionManager<
+        M,
+        Entity = <Self as InfectionManager<M>>::Entity,
+        Details = <Self as InfectionManager<M>>::Details,
+        Place = <Self as InfectionManager<M>>::Place,
+    >,
+{
+    /// Combined active infectiousness modifiers and policies on `person` that
+    /// do not require a place (`1.0` if none).
+    fn infectiousness_multiplier(&self, person: EntityId<Self::Entity>) -> f64 {
+        eval_infectiousness::<M, _>(self, person, None)
+    }
+
+    /// Combined active infectiousness modifiers and policies on `person` for an
+    /// attempt with `place`.
+    fn infectiousness_multiplier_at(
+        &self,
+        person: EntityId<Self::Entity>,
+        place: &Self::Place,
+    ) -> f64 {
+        eval_infectiousness::<M, _>(self, person, Some(place))
+    }
+
+    /// Upper bound on `person`'s combined infectiousness modifiers and policies.
+    fn infectiousness_multiplier_bound(&self, person: EntityId<Self::Entity>) -> f64 {
+        person_modifier_bound::<M, _>(self, person)
+    }
+
+    /// Combined active susceptibility modifiers and policies on `person` that
+    /// do not require a place (`1.0` if none).
+    fn susceptibility_multiplier(
+        &self,
+        person: EntityId<Self::Entity>,
+        details: &Self::Details,
+    ) -> f64 {
+        eval_susceptibility_modifier::<M, _>(self, person, details, None)
+    }
+
+    /// Combined active susceptibility modifiers and policies on `person` for an
+    /// attempt with `place`.
+    fn susceptibility_multiplier_at(
+        &self,
+        person: EntityId<Self::Entity>,
+        details: &Self::Details,
+        place: &Self::Place,
+    ) -> f64 {
+        eval_susceptibility_modifier::<M, _>(self, person, details, Some(place))
+    }
+
+    /// Probability that an attempt with no place infects `person`.
     fn susceptibility(
         &self,
         person: EntityId<Self::Entity>,
         infector: Option<EntityId<Self::Entity>>,
         details: &Self::Details,
     ) -> f64 {
-        self.base_susceptibility(person, infector, details)
-            * self.susceptibility_multiplier(person, details)
+        susceptibility_through::<M, _>(self, person, infector, details, None)
     }
 
-    /// Product of `person`'s active susceptibility modifiers, their own and
-    /// the population's, against an attempt carrying `details` (`1.0` if
-    /// none).
-    fn susceptibility_multiplier(
+    /// Probability that an attempt with `place` infects `person`.
+    fn susceptibility_at(
         &self,
         person: EntityId<Self::Entity>,
+        infector: Option<EntityId<Self::Entity>>,
         details: &Self::Details,
+        place: &Self::Place,
     ) -> f64 {
-        state::<M, _>(self).map_or(1.0, |state| {
-            Modifiers::product(
-                &state.susceptibility_modifiers,
-                person,
-                self.as_ref(),
-                details,
-            ) * PopulationModifier::product(
-                &state.population_susceptibility_modifiers,
-                self.as_ref(),
-                person,
-                details,
-            )
-        })
+        susceptibility_through::<M, _>(self, person, infector, details, Some(place))
     }
+}
 
-    /// Scale everyone's susceptibility by a factor computed at every read
-    /// from the context, the person and the details of the attempt, until
-    /// `modifier` is removed; setting it again replaces it. It multiplies
-    /// with each person's own modifiers.
-    fn set_population_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>, &Self::Details) -> f64 + 'static,
-    ) {
-        let state = state_mut::<M, _>(self);
-        PopulationModifier::set(
-            &mut state.population_susceptibility_modifiers,
-            // No maximum: susceptibility has no forecast to bound.
-            PopulationModifier::checked("susceptibility", modifier.key(), f64::INFINITY, f),
-        );
-    }
-
-    /// Remove population susceptibility `modifier`, if set.
-    fn remove_population_susceptibility_modifier<K: ModifierKind>(&mut self, modifier: K) {
-        let key = modifier.key();
-        state_mut::<M, _>(self)
-            .population_susceptibility_modifiers
-            .retain(|existing| existing.key != key);
-    }
-
-    /// Scale `person`'s susceptibility by a finite, non-negative `factor`
-    /// until `modifier` is removed; setting it again replaces it.
-    fn set_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-    ) {
-        assert_valid_factor("susceptibility", factor);
-        let state = state_mut::<M, _>(self);
-        Modifiers::set(
-            &mut state.susceptibility_modifiers,
-            person,
-            modifier.key(),
-            Scope::Set,
-            Factor::Constant(factor),
-        );
-    }
-
-    /// As [`set_susceptibility_modifier`](Self::set_susceptibility_modifier),
-    /// with a factor computed at every read from the context, the person,
-    /// the time since it was set and the details of the attempt, so it can
-    /// differ by variant.
-    fn set_susceptibility_modifier_fn<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        f: impl Fn(&Context, EntityId<Self::Entity>, f64, &Self::Details) -> f64 + 'static,
-    ) {
-        let since = self.get_current_time();
-        let state = state_mut::<M, _>(self);
-        Modifiers::set(
-            &mut state.susceptibility_modifiers,
-            person,
-            modifier.key(),
-            Scope::Set,
-            // No maximum: susceptibility has no forecast to bound.
-            Factor::checked_fn("susceptibility", since, f64::INFINITY, f),
-        );
-    }
-
-    /// Remove susceptibility `modifier` from `person`, whether set or
-    /// scheduled, and cancel schedules of it that have not started.
-    fn remove_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-    ) {
-        let state = state_mut::<M, _>(self);
-        Modifiers::remove_key(&mut state.susceptibility_modifiers, person, modifier.key());
-    }
-
-    /// Set susceptibility `modifier` on `person` at time `start` and, if
-    /// given, remove it at `end`. It multiplies with the same kind set on the
-    /// person. One schedule of a kind is active at a time: where two overlap, the
-    /// later call's applies and the earlier one does not resume after it. The
-    /// start and end do not keep the simulation running on their own.
-    ///
-    /// # Panics
-    ///
-    /// If `end` is before `start`.
-    fn schedule_susceptibility_modifier<K: ModifierKind>(
-        &mut self,
-        person: EntityId<Self::Entity>,
-        modifier: K,
-        factor: f64,
-        start: f64,
-        end: Option<f64>,
-    ) {
-        assert_valid_factor("susceptibility", factor);
-        assert_end_not_before_start(start, end);
-        let key = modifier.key();
-        let state = state_mut::<M, _>(self);
-        let schedule = state.schedule_count;
-        let scope = Scope::Scheduled { schedule };
-        state.schedule_count = state.schedule_count.wrapping_add(1);
-        Modifiers::add_pending(&mut state.susceptibility_modifiers, person, key, schedule);
-        self.add_passive_plan(start, move |ctx| {
-            let modifiers = &mut state_mut::<M, _>(ctx).susceptibility_modifiers;
-            let cancelled = !Modifiers::take_pending(modifiers, person, key, schedule);
-            if cancelled || Modifiers::has_later_schedule(modifiers, person, key, schedule) {
-                return;
-            }
-            Modifiers::set(modifiers, person, key, scope, Factor::Constant(factor));
-        });
-        if let Some(end) = end {
-            // Gone already if a later schedule replaced it or it was removed.
-            self.add_passive_plan(end, move |ctx| {
-                let state = state_mut::<M, _>(ctx);
-                Modifiers::retain(&mut state.susceptibility_modifiers, person, |modifier| {
-                    modifier.key != key || modifier.scope != scope
-                });
-            });
-        }
-    }
-
-    /// Called when `infectee` is infected, after their rate function is
-    /// assigned. A seed has no `infector`.
-    fn on_infected(
-        &mut self,
-        _infector: Option<EntityId<Self::Entity>>,
-        _infectee: EntityId<Self::Entity>,
-        _details: Self::Details,
-    ) {
-    }
+impl<M: 'static, C> TransmissibilityExt<M> for C
+where
+    C: InfectionManager<M>,
+    Context: InfectionManager<M, Entity = C::Entity, Details = C::Details, Place = C::Place>,
+{
 }

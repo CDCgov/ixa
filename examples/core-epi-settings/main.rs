@@ -43,8 +43,8 @@ define_data_plugin!(
 
 impl InfectionManager<CoreEpiExample> for Context {
     type Entity = Person;
-    // The setting each transmission happened in; `None` for a seed.
-    type Details = Option<Setting>;
+    type Details = ();
+    type Place = Setting;
 
     fn draw_infectiousness_rate_fn(
         &mut self,
@@ -63,10 +63,11 @@ impl InfectionManager<CoreEpiExample> for Context {
         &mut self,
         _infector: Option<PersonId>,
         infectee: PersonId,
-        details: Option<Setting>,
+        _details: (),
+        place: Option<Setting>,
     ) {
         self.set_property(infectee, InfectionStatus::Infected);
-        if let Some(setting) = details {
+        if let Some(setting) = place {
             self.get_data_mut(InfectionsBySettingPlugin).0[setting.index()] += 1;
         }
     }
@@ -81,16 +82,15 @@ impl TransmissionManager<CoreEpiExample> for Context {
         &self,
         person: PersonId,
         forecast: f64,
-    ) -> Option<(PersonId, Option<Setting>)> {
+    ) -> Option<ContactAttempt<Person, (), Setting>> {
         // Where the attempt happens decides its rate and who it can reach.
         let setting = self.sample_setting::<Setting>(person)?;
-        let total =
-            self.intrinsic_infectiousness(person)? * self.setting_multiplier(person, setting);
+        let total = self.infectiousness_rate(person)? * self.setting_multiplier(person, setting);
         if !self.accept_proposal(person, total, forecast) {
             return None;
         }
         let contact = self.sample_setting_contact(person, setting)?;
-        Some((contact, Some(setting)))
+        Some(ContactAttempt::at(contact, (), setting))
     }
 }
 
