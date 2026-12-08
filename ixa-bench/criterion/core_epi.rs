@@ -7,13 +7,19 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use ixa::core_epi::{
     AnyInfectionRate, ConstantRateFn, ContactAttempt, EmpiricalRateFn, InfectionManager,
-    InvertibleRate, Itinerary, RateAssignment, SettingsExt, TransmissionManager,
+    InvertibleRate, Itinerary, RateAssignment, SettingGroupId, SettingsExt, StepFn,
+    TransmissionManager, TransmissionModifier,
 };
-use ixa::define_settings;
 use ixa::prelude::*;
+use ixa::{define_modifier, define_settings};
 
 define_entity!(Person);
-define_settings!(Setting for Person);
+define_hierarchy!(Zone, data = Option<StepFn>);
+define_settings!(Setting for Person, data = Option<ZoneId>);
+define_property!(struct HomeZone(Option<ZoneId>), Person, default_const = HomeZone(None));
+define_property!(struct WearsMask(bool), Person, default_const = WearsMask(false));
+define_modifier!(MaskPolicy);
+define_modifier!(ZonePlacePolicy);
 
 const PEOPLE: usize = 100_000;
 const HOUSEHOLD_SIZE: usize = 4;
@@ -23,14 +29,15 @@ const INFECTIOUS_PERIOD: f64 = 5.0;
 struct Homogeneous;
 struct FixedSettings;
 struct ChangingSettings;
+struct PolicySettings;
 
 /// One shared constant rate function, permanent immunity, no details.
 macro_rules! impl_infection_manager {
-    ($model:ty) => {
+    ($model:ty, $ctx:ty) => {
         impl InfectionManager<$model> for Context {
             type Entity = Person;
             type Details = ();
-            type Place = ();
+            type Place = $ctx;
 
             fn draw_infectiousness_rate_fn(
                 &mut self,
@@ -43,9 +50,10 @@ macro_rules! impl_infection_manager {
     };
 }
 
-impl_infection_manager!(Homogeneous);
-impl_infection_manager!(FixedSettings);
-impl_infection_manager!(ChangingSettings);
+impl_infection_manager!(Homogeneous, ());
+impl_infection_manager!(FixedSettings, (Setting, SettingGroupId<Setting>));
+impl_infection_manager!(ChangingSettings, (Setting, SettingGroupId<Setting>));
+impl_infection_manager!(PolicySettings, (Setting, SettingGroupId<Setting>));
 
 impl TransmissionManager<Homogeneous> for Context {}
 
@@ -54,12 +62,11 @@ impl TransmissionManager<FixedSettings> for Context {
         self.current_setting_multiplier::<Setting>(person)
     }
 
-    fn sample_contact(&self, person: PersonId) -> Option<ContactAttempt<Person>> {
-        let setting = self.sample_setting_by_rate::<Setting>(person)?;
-        Some(ContactAttempt::new(
-            self.sample_setting_contact(person, setting)?,
-            (),
-        ))
+    fn sample_contact(
+        &self,
+        person: PersonId,
+    ) -> Option<ContactAttempt<Person, (), (Setting, SettingGroupId<Setting>)>> {
+        TransmissionManager::<FixedSettings>::sample_setting_attempt::<Setting>(self, person)
     }
 }
 
@@ -68,18 +75,30 @@ impl TransmissionManager<ChangingSettings> for Context {
         self.max_setting_multiplier::<Setting>(person)
     }
 
-    fn evaluate_forecast(&self, person: PersonId, forecast: f64) -> Option<ContactAttempt<Person>> {
-        let setting = self.sample_setting::<Setting>(person)?;
-        let intrinsic = InfectionManager::<ChangingSettings>::infectiousness_rate(self, person)?;
-        let total = intrinsic * self.setting_multiplier(person, setting);
-        if !TransmissionManager::<ChangingSettings>::accept_proposal(self, person, total, forecast)
-        {
-            return None;
-        }
-        Some(ContactAttempt::new(
-            self.sample_setting_contact(person, setting)?,
-            (),
-        ))
+    fn evaluate_forecast(
+        &self,
+        person: PersonId,
+        forecast: f64,
+    ) -> Option<ContactAttempt<Person, (), (Setting, SettingGroupId<Setting>)>> {
+        TransmissionManager::<ChangingSettings>::evaluate_setting_forecast::<Setting>(
+            self, person, forecast,
+        )
+    }
+}
+
+impl TransmissionManager<PolicySettings> for Context {
+    fn max_contact_multiplier(&self, person: PersonId) -> f64 {
+        self.max_setting_multiplier::<Setting>(person)
+    }
+
+    fn evaluate_forecast(
+        &self,
+        person: PersonId,
+        forecast: f64,
+    ) -> Option<ContactAttempt<Person, (), (Setting, SettingGroupId<Setting>)>> {
+        TransmissionManager::<PolicySettings>::evaluate_setting_forecast::<Setting>(
+            self, person, forecast,
+        )
     }
 }
 
@@ -97,14 +116,13 @@ fn population(seed: u64) -> (Context, Vec<PersonId>) {
 fn add_settings(context: &mut Context, people: &[PersonId]) {
     let household = context.add_setting_kind::<Setting>("household", 1.0);
     let community = context.add_setting_kind::<Setting>("community", 0.0);
-    context.reserve_setting_groups(household, PEOPLE / HOUSEHOLD_SIZE);
     for members in people.chunks(HOUSEHOLD_SIZE) {
-        let group = context.create_setting_group(household);
+        let group = context.create_setting_group(household, None);
         for &person in members {
             context.add_setting_member(group, person);
         }
     }
-    context.create_population_setting_group(community);
+    context.create_population_setting_group(community, None);
     context.set_itinerary_assignment(Itinerary::new([(household, 0.5), (community, 0.5)]));
 }
 
@@ -134,6 +152,7 @@ macro_rules! define_outbreak {
 define_outbreak!(homogeneous_outbreak, Homogeneous);
 define_outbreak!(fixed_settings_outbreak, FixedSettings);
 define_outbreak!(changing_settings_outbreak, ChangingSettings);
+define_outbreak!(policy_settings_outbreak, PolicySettings);
 
 // R0 of 2 under homogeneous mixing. Under settings the contact multiplier is
 // 2, which doubles the attempts; many of them repeat a household contact.
@@ -244,6 +263,128 @@ fn with_settings(seed: u64) -> Context {
     context
 }
 
+fn with_hierarchy_policies(seed: u64) -> Context {
+    let (mut context, people) = population(seed);
+    let state = context.add_node(Zone, None, None);
+    let counties: Vec<ZoneId> = (0..10)
+        .map(|_| context.add_node(Zone, Some(state), None))
+        .collect();
+    let household = context.add_setting_kind::<Setting>("household", 1.0);
+    let community = context.add_setting_kind::<Setting>("community", 0.0);
+    for (idx, members) in people.chunks(HOUSEHOLD_SIZE).enumerate() {
+        let county = counties[idx % counties.len()];
+        let group = context.create_setting_group(household, Some(county));
+        for (member_idx, &person) in members.iter().enumerate() {
+            context.set_property(person, HomeZone(Some(county)));
+            if member_idx % 2 == 0 {
+                context.set_property(person, WearsMask(true));
+            }
+            context.add_setting_member(group, person);
+        }
+    }
+    context.create_population_setting_group(community, None);
+    context.set_itinerary_assignment(Itinerary::new([(household, 0.5), (community, 0.5)]));
+
+    let target_county = counties[0];
+    InfectionManager::<PolicySettings>::set_policy(
+        &mut context,
+        MaskPolicy,
+        TransmissionModifier::new()
+            .infectiousness(0.8)
+            .susceptibility(0.9)
+            .when(move |ctx, person| {
+                ctx.get_property::<Person, WearsMask>(person).0
+                    && ctx
+                        .get_property::<Person, HomeZone>(person)
+                        .0
+                        .is_some_and(|z| ctx.hierarchy_contains(state, z))
+            }),
+    );
+    InfectionManager::<PolicySettings>::set_policy(
+        &mut context,
+        ZonePlacePolicy,
+        TransmissionModifier::new().infectiousness(0.85).when_place(
+            move |ctx, _person, &(setting, group)| {
+                setting == household
+                    && ctx
+                        .setting_group_data::<Setting>(group)
+                        .is_some_and(|z| ctx.hierarchy_contains(target_county, z))
+            },
+        ),
+    );
+    context
+}
+
+/// 4-level hierarchy with 3,051 zones (1 country -> 50 states -> 500 counties
+/// -> 2,500 tracts) where states, half of counties, and 20% of tracts carry
+/// their own `StepFn`. One policy resolves both infectiousness (by setting
+/// group zone) and susceptibility (by resident home zone) via ancestor lookup.
+fn with_high_cardinality_zones(seed: u64) -> Context {
+    let (mut context, people) = population(seed);
+    let country = context.add_node(Zone, None, None);
+    let mut tracts = Vec::with_capacity(2_500);
+    for state_idx in 0..50 {
+        let start = 2.0 + f64::from(state_idx % 10);
+        let state_fn = StepFn::new(1.0).step_at(start, 0.90).step_at(25.0, 1.0);
+        let state = context.add_node(Zone, Some(country), Some(state_fn));
+        for county_idx in 0..10 {
+            let county_data = (county_idx % 2 == 0).then(|| {
+                StepFn::new(1.0)
+                    .step_at(start + 1.0, 0.85)
+                    .step_at(22.0, 1.0)
+            });
+            let county = context.add_node(Zone, Some(state), county_data);
+            for tract_idx in 0..5 {
+                let tract_data = (tract_idx == 0).then(|| {
+                    StepFn::new(1.0)
+                        .step_at(start + 2.0, 0.80)
+                        .step_at(20.0, 1.0)
+                });
+                tracts.push(context.add_node(Zone, Some(county), tract_data));
+            }
+        }
+    }
+
+    let household = context.add_setting_kind::<Setting>("household", 1.0);
+    let community = context.add_setting_kind::<Setting>("community", 0.0);
+    for (idx, members) in people.chunks(HOUSEHOLD_SIZE).enumerate() {
+        let tract = tracts[idx % tracts.len()];
+        let group = context.create_setting_group(household, Some(tract));
+        for &person in members {
+            context.set_property(person, HomeZone(Some(tract)));
+            context.add_setting_member(group, person);
+        }
+    }
+    context.create_population_setting_group(community, None);
+    context.set_itinerary_assignment(Itinerary::new([(household, 0.5), (community, 0.5)]));
+
+    fn effective_zone_factor(ctx: &Context, zone: ZoneId) -> f64 {
+        let now = ctx.get_current_time();
+        ctx.ancestors(zone)
+            .find_map(|ancestor| ctx.node_data(ancestor).as_ref().map(|step| step.at(now)))
+            .unwrap_or(1.0)
+    }
+
+    InfectionManager::<PolicySettings>::set_policy(
+        &mut context,
+        ZonePlacePolicy,
+        TransmissionModifier::new()
+            .infectiousness_place_fn(move |ctx, _person, _elapsed, &(setting, group)| {
+                if setting != household {
+                    return 1.0;
+                }
+                ctx.setting_group_data::<Setting>(group)
+                    .map_or(1.0, |zone| effective_zone_factor(ctx, zone))
+            })
+            .susceptibility_fn(|ctx, person, _elapsed, _details| {
+                ctx.get_property::<Person, HomeZone>(person)
+                    .0
+                    .map_or(1.0, |zone| effective_zone_factor(ctx, zone))
+            }),
+    );
+    context
+}
+
 fn bench_core_epi(c: &mut Criterion) {
     // A benchmark of an outbreak that fizzled would measure nothing.
     for (name, infected) in [
@@ -269,6 +410,14 @@ fn bench_core_epi(c: &mut Criterion) {
         (
             "changing settings",
             changing_settings_outbreak(with_settings(1), constant_rate(SETTINGS_RATE)),
+        ),
+        (
+            "policy settings",
+            policy_settings_outbreak(with_hierarchy_policies(1), constant_rate(SETTINGS_RATE)),
+        ),
+        (
+            "high cardinality zones",
+            policy_settings_outbreak(with_high_cardinality_zones(1), constant_rate(SETTINGS_RATE)),
         ),
     ] {
         assert!(
@@ -326,6 +475,30 @@ fn bench_core_epi(c: &mut Criterion) {
             || with_settings(1),
             |context| {
                 black_box(changing_settings_outbreak(
+                    context,
+                    constant_rate(SETTINGS_RATE),
+                ))
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.bench_function("policy_settings_100k", |b| {
+        b.iter_batched(
+            || with_hierarchy_policies(1),
+            |context| {
+                black_box(policy_settings_outbreak(
+                    context,
+                    constant_rate(SETTINGS_RATE),
+                ))
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.bench_function("high_cardinality_zones_100k", |b| {
+        b.iter_batched(
+            || with_high_cardinality_zones(1),
+            |context| {
+                black_box(policy_settings_outbreak(
                     context,
                     constant_rate(SETTINGS_RATE),
                 ))

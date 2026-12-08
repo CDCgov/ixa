@@ -49,7 +49,7 @@ let indiana = context.add_node(Region, None, ());
 You can store any Rust type in `data` (text names, numbers, structs, schedules,
 or `Option`s), and you can update it later with `node_data_mut`. Because IDs
 like `RegionId` are ordinary Ixa IDs, you can store them on a `Person` property,
-on a [setting group](core-epi/settings.md), or on a
+on a [setting group](core-epi/settings.md#group-data-and-hierarchies), or on a
 network edge.
 
 ## Overlapping regions (multiple parents)

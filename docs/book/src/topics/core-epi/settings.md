@@ -2,24 +2,26 @@
 
 Settings organize people into contact contexts using three concepts: _kinds_ of
 places (such as household or school), _groups_ that are specific instances of a
-kind (such as a particular household), and a per-person _itinerary_ that divides
-their time across kinds.
+kind (such as a particular household or school), and a per-person _itinerary_
+that divides their time across kinds.
 
 The snippets use the `Person` entity and `Flu` marker from the
 [minimal example](../core-epi.md#a-minimal-example).
 
-`define_settings!` defines the setting-kind type for an entity, and the kinds
-the model names in code:
+`define_settings!` defines the setting-kind type for an entity and its declared
+kinds:
 
 ```rust
 use ixa::core_epi::prelude::*;
 
 define_settings!(pub Setting for Person {
     Household,
+    School,
     Community,
 });
 
 context.set_setting_alpha(Setting::Household, 1.0);
+context.set_setting_alpha(Setting::School, 0.5);
 context.set_setting_alpha(Setting::Community, 0.0);
 ```
 
@@ -27,11 +29,26 @@ Each declared kind is a constant of the type, such as `Setting::Household`, that
 can be used anywhere in the model, including in a `match`. Its name is the
 identifier unless one is given (`Household = "household"`).
 
-`alpha` is the density exponent: in a group of `n` people, a member's
-infectiousness is multiplied by `(n - 1)^alpha`. With `alpha = 1`, attempts
-scale linearly with group size; with `alpha = 0`, they are independent of group
-size. For a group of size 1, the multiplier is 0. A declared kind needs its
-`alpha` set before its first group is created.
+`alpha` is the density exponent. Settings follow full participation symmetry
+(generalized proportional mixing): each active member `i` contributes their
+normalized effective time share `pi_{i, g}` to a group's effective present size
+`P_g = sum_{m in g} pi_{m, g}`. The pairwise attempt rate from `i` to `j` in
+group `g` is `base_rate * pi_{i, g} * pi_{j, g} * P_g^(alpha - 1)`, which is
+symmetric in `i` and `j`.
+
+Member `i`'s multiplier in group `g` (`setting_member_multiplier(i, g)`) is
+`(P_g - pi_{i, g}) * P_g^(alpha - 1)`, and contacts in `g` are sampled in
+proportion to each other member's share `pi_{j, g}`:
+
+- With `alpha = 1`, contact rates scale linearly with the effective present
+  size of others (`P_g - pi_{i, g}`).
+- With `alpha = 0`, contact rates are frequency-dependent (normalized by
+  `P_g`).
+- For a single participant or a closed group, the multiplier is `0.0`.
+- When everyone in a group spends 100% of their time there, `P_g = n` and the
+  member multiplier is `(n - 1) * n^(alpha - 1)`.
+
+A declared kind needs its `alpha` set before its first group is created.
 
 Kinds can also be added at runtime, for example from a parameters file. They
 come after the declared ones, and `define_settings!(pub Setting for Person)`
@@ -42,25 +59,128 @@ let church = context.add_setting_kind::<Setting>("church", 0.5);
 assert_eq!(context.setting_kind_by_name::<Setting>("church"), Some(church));
 ```
 
-## Groups and members
+## Group data and hierarchies
+
+Each group instance is identified by a lightweight typed handle
+`SettingGroupId<Setting>`. Pass `, data = T` to `define_settings!` (mirroring
+`define_network!`) to store arbitrary per-group data directly on each group,
+with no `Copy` bound and no `Property` machinery. When `, data = ...` is
+omitted, the data type defaults to `()`.
+
+This lets a school sit inside a
+[hierarchy](../hierarchies.md#overlapping-regions-multiple-parents) (for
+example, a `SchoolDistrict` under both a `County` and a `HealthZone`), or
+across separate hierarchies, with no special region subsystem:
 
 ```rust
-// One group at a time.
-let home = context.create_setting_group(Setting::Household);
+define_hierarchy!(pub Zone);
+
+#[derive(Default)]
+struct PlaceData {
+    zone: Option<ZoneId>,
+}
+
+define_settings!(pub Setting for Person {
+    Household,
+    School,
+    Community,
+}, data = PlaceData);
+
+// Create a group with its data directly:
+let lincoln_high = context.create_setting_group(
+    Setting::School,
+    PlaceData { zone: Some(lincoln_high_zone) },
+);
+
+// Or map external keys from a line list with `IdRegistry` (dropped after setup):
+let mut households: IdRegistry<String, SettingGroupId<Setting>> = IdRegistry::new();
+let home = households.get_or_create_ref(&mut context, "HH001", |ctx| {
+    ctx.create_setting_group(
+        Setting::Household,
+        PlaceData { zone: Some(marion_county) },
+    )
+});
 context.add_setting_member(home, person);
 
-// Or by an external ID, when loading a line list. The group is created the
-// first time its ID appears.
-let home = context.setting_group_for_key(Setting::Household, "HH001");
-context.add_setting_member(home, person);
+// Read or update group data, size, effective size, or member multiplier:
+let zone = context.setting_group_data(lincoln_high).zone;
+let size = context.setting_group_size(home);
+let effective_size = context.setting_group_effective_size(home);
+let share = context.setting_member_share(person, home);
+let multiplier = context.setting_member_multiplier(person, home);
+context.setting_group_data_mut(home).zone = Some(marion_county);
 
-// A group everyone is in, with no member list to store.
-context.create_population_setting_group(Setting::Community);
+// A group everyone is in, with no member list to store:
+context.create_population_setting_group(Setting::Community, PlaceData::default());
+
+// Inspect all groups of a kind in a given hierarchy node (county, health district, school district):
+let schools_in_central: Vec<SettingGroupId<Setting>> = context
+    .setting_groups(Setting::School)
+    .into_iter()
+    .filter(|&group| {
+        context
+            .setting_group_data(group)
+            .zone
+            .is_some_and(|z| context.hierarchy_contains(central_health, z))
+    })
+    .collect();
 ```
 
-A person can belong to at most one group of each kind. Use
-`deactivate_setting_member` and `activate_setting_member` to mark a member
-inactive and active again (for example, during a school closure).
+When `define_settings!` omits `, data = ...`, the data type defaults to `()`,
+so `create_setting_group(Setting::Household, ())` takes `()`.
+
+## Multiple groups per kind and group closures
+
+A person can belong to more than one group of the same setting kind (for
+example, a supply teacher working at two schools, or a worker with two jobs).
+Use `add_setting_member` (weight `1.0`) or `add_setting_member_weighted` to
+assign relative weights within that kind:
+
+```rust
+// Role itinerary gives 0.5 Home, 0.5 School.
+// Splitting School 3:2 across Oakridge Middle and Maple Elementary gives
+// effective shares 0.5 Home, 0.3 Oakridge Middle, 0.2 Maple Elementary.
+context.add_setting_member(home, supply_teacher);
+context.add_setting_member_weighted(oakridge_middle, supply_teacher, 3.0);
+context.add_setting_member_weighted(maple_elementary, supply_teacher, 2.0);
+
+assert_eq!(
+    context.setting_groups_of(supply_teacher, Setting::School),
+    vec![oakridge_middle, maple_elementary]
+);
+```
+
+Use `remove_setting_member(group, person)` to remove a person from one group,
+or `set_setting_member_active(group, person, false / true)` to temporarily
+deactivate or reactivate a single person in one group.
+
+To close or reopen an entire group in O(1) without touching its member list,
+call `set_setting_group_active(group, false / true)`:
+
+```rust
+// Close specific schools:
+for school in [lincoln_high, oakridge_middle] {
+    context.set_setting_group_active(school, false);
+}
+
+// Close every school in the Central Health District:
+for school in context.setting_groups(Setting::School) {
+    if context
+        .setting_group_data(school)
+        .zone
+        .is_some_and(|z| context.hierarchy_contains(central_health, z))
+    {
+        context.set_setting_group_active(school, false);
+    }
+}
+```
+
+A closed group reports size `0` and multiplier `0.0` and is skipped during
+sampling, while preserving its member list and `max_size`. Reopening it
+restores all active members with no reforecasting needed. If a supply teacher's
+`oakridge_middle` closes while `maple_elementary` stays open, their `School`
+share shifts to `maple_elementary`; if all of their schools close, their
+`School` share redistributes across their remaining open kinds.
 
 ## Itineraries
 
@@ -72,14 +192,35 @@ context.set_itinerary_assignment(Itinerary::new([
 ```
 
 An itinerary determines where a person's attempts occur, not how many they make:
-shares are normalized across the settings the person belongs to. If someone has
-no group of a given kind, that share is redistributed across their remaining
-settings.
+shares are normalized across the open settings the person belongs to. If
+someone has no active open group of a given kind, that share is redistributed
+across their remaining settings.
+
+To shift a setting kind's share into other kinds while preserving the unit sum
+(for example, weekend schedules or school breaks), use `Itinerary::redirect`:
+
+```rust
+let weekday = Itinerary::new([
+    (Setting::Household, 0.3),
+    (Setting::School, 0.5),
+    (Setting::Community, 0.2),
+]);
+// Shift 100% of School share equally into Household and Community (0.55 / 0.0 / 0.45).
+let weekend = weekday.redirect(Setting::School, [
+    (Setting::Household, 0.5),
+    (Setting::Community, 0.5),
+]);
+```
 
 `set_itinerary_assignment` accepts a single itinerary for everyone, an
-`ItineraryAssignment::by_property` mapping from a property value, or a closure
-taking `(context, person)`. `override_itinerary` replaces the itinerary for one
-person, and `clear_itinerary_override` undoes it:
+`ItineraryAssignment::by_property` mapping from a property value (which
+synchronously keeps group effective sizes in sync whenever that property
+changes), or an `ItineraryAssignment::individual` closure taking
+`(&Context, EntityId)` (useful for calibrating itineraries by role and region
+together; if the closure reads external state that changes mid-simulation, call
+`refresh_setting_participation::<Setting>()` after changing it).
+`override_itinerary` replaces the itinerary for one person, and
+`clear_itinerary_override` undoes it:
 
 ```rust
 // Isolate at home, then return to the usual itinerary.
@@ -91,41 +232,39 @@ An override also marks the person inactive in any list group whose kind has zero
 share in the override (except population groups, where members cannot be
 deactivated), so they cannot be drawn as a contact there and do not count toward
 its size. Clearing the override reactivates them. Explicit deactivations are
-tracked separately: calling `deactivate_setting_member` during an override keeps
-the person inactive after the override is cleared, and calling
-`activate_setting_member` for an excluded kind takes effect once the override is
-cleared.
+tracked separately: calling `set_setting_member_active(group, person, false)`
+during an override keeps the person inactive after the override is cleared, and
+calling `set_setting_member_active(group, person, true)` for an excluded kind
+takes effect once the override is cleared.
 
-Unlike overrides, `set_itinerary_assignment` does not change active state. If an
-assignment closure omits a kind, it only shifts that person's own attempts, so
-pair it with `deactivate_setting_member` if they should also be inactive in the
-group.
+Unlike overrides, `set_itinerary_assignment` does not change active membership
+lists. Omitting a kind in an itinerary assignment still gives that person share
+`0.0` in those groups (so they contribute `0.0` to `P_g` and are never sampled
+as a contact there), while `setting_group_size` and `setting_group_members`
+continue to list them unless you also call `set_setting_group_active` or
+`set_setting_member_active`.
 
 Because overrides change group sizes, models that use them should use the
 "Changing itineraries or groups" approach below.
 
 ## Using settings in the loop
 
+Set `type Place = (Setting, SettingGroupId<Setting>);` on `InfectionManager` so
+every attempt carries both the setting kind and the specific
+`SettingGroupId<Setting>` where it happened. Policies can then inspect the
+setting kind, the group ID, or any data stored on the group via
+`setting_group_data`.
+
 Either approach below produces attempts in each setting at the rate
-`intrinsic * share * multiplier`. Which to use depends on whether itineraries
-and groups change while people are infectious.
+`base_rate * share * setting_member_multiplier(person, group)` (before
+modifiers and policies, which the loop applies automatically), with contacts
+drawn in proportion to each other member's participation share.
 
 **Fixed itineraries and groups.** The contact multiplier is
 `current_setting_multiplier`: the average of the person's group multipliers,
 weighted by their itinerary. The forecast uses that multiplier directly, so no
-proposals are rejected. Each attempt's setting is chosen in proportion to its
-contribution (`share * multiplier`).
-
-For example, with the kinds and itinerary above, someone in a household of 4:
-
-| Setting   | Share | Multiplier      | Share x multiplier |
-| --------- | ----- | --------------- | ------------------ |
-| household | 0.6   | `(4 - 1)^1` = 3 | 1.8                |
-| community | 0.4   | `(n - 1)^0` = 1 | 0.4                |
-
-Their `current_setting_multiplier` is 1.8 + 0.4 = 2.2, so they make attempts at
-2.2 times their intrinsic rate. Each attempt happens in the household with
-probability 1.8 / 2.2 and in the community with probability 0.4 / 2.2.
+proposals are rejected, and `sample_contact` delegates to
+`sample_setting_attempt::<Setting>`:
 
 ```rust
 impl TransmissionManager<Flu> for Context {
@@ -133,31 +272,18 @@ impl TransmissionManager<Flu> for Context {
         self.current_setting_multiplier::<Setting>(person)
     }
 
-    fn sample_contact(&self, person: PersonId) -> Option<(PersonId, Option<Setting>)> {
-        let setting = self.sample_setting_by_rate::<Setting>(person)?;
-        let contact = self.sample_setting_contact(person, setting)?;
-        Some((contact, Some(setting)))
+    fn sample_contact(
+        &self,
+        person: PersonId,
+    ) -> Option<ContactAttempt<Person, (), (Setting, SettingGroupId<Setting>)>> {
+        self.sample_setting_attempt::<Setting>(person)
     }
 }
 ```
 
 **Changing itineraries or groups.** When members are deactivated and reactivated
-or itineraries are overridden, forecast at `max_setting_multiplier`: the largest
-multiplier across all of the person's groups, regardless of itinerary. Because a
-weighted average cannot exceed its maximum term, itinerary changes and member
-deactivations or reactivations stay within this bound. (Groups that gain new
-members are the exception; see
-[When rates rise](transmission.md#when-rates-rise).)
-
-For the person above, `max_setting_multiplier` is 3 (the household multiplier).
-If they isolate at home, their itinerary becomes 100% household and their rate
-rises from 2.2x to 3x intrinsic, which the forecast already covers.
-
-Each proposal draws a setting according to itinerary share and thins by
-`setting_multiplier / max_setting_multiplier` (3/3 for household, 1/3 for
-community). Because thinning and contact sampling both use the drawn setting,
-this approach
-[overrides `evaluate_forecast`](transmission.md#overriding-the-forecast-and-the-evaluation).
+or itineraries are overridden, forecast at `max_setting_multiplier` and delegate
+`evaluate_forecast` to `evaluate_setting_forecast::<Setting>`:
 
 ```rust
 impl TransmissionManager<Flu> for Context {
@@ -169,22 +295,17 @@ impl TransmissionManager<Flu> for Context {
         &self,
         person: PersonId,
         forecast: f64,
-    ) -> Option<(PersonId, Option<Setting>)> {
-        let setting = self.sample_setting::<Setting>(person)?;
-        let total = self.intrinsic_infectiousness(person)? * self.setting_multiplier(person, setting);
-        if !self.accept_proposal(person, total, forecast) {
-            return None;
-        }
-        let contact = self.sample_setting_contact(person, setting)?;
-        Some((contact, Some(setting)))
+    ) -> Option<ContactAttempt<Person, (), (Setting, SettingGroupId<Setting>)>> {
+        self.evaluate_setting_forecast::<Setting>(person, forecast)
     }
 }
 ```
 
-This proposes at the rate of the person's largest setting and rejects the
-difference, so it is slower than the fixed form. Alternatively, you can use the
-fixed form and override `max_contact_multiplier` to return
-`max_setting_multiplier` if you prefer to keep `sample_contact`.
+`evaluate_setting_forecast` draws a setting by itinerary ratio, thins by the
+group's multiplier, draws a contact in that group, and attaches
+`(setting, group).into()` as the `Place`.
 
-`examples/core-epi-settings` loads a line list, uses the second form, and counts
-infections by setting.
+`examples/core-epi-settings` loads a line list, uses `evaluate_setting_forecast`,
+and counts infections by setting via `on_infected`'s `place`.
+For a model mixing settings with a contact network, see
+[Settings + network hybrid](transmission.md#example-settings--network-hybrid).

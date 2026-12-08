@@ -926,6 +926,12 @@ impl AsRef<Context> for Context {
     }
 }
 
+impl AsMut<Context> for Context {
+    fn as_mut(&mut self) -> &mut Context {
+        self
+    }
+}
+
 impl ContextBase for Context {
     delegate::delegate! {
         to self {

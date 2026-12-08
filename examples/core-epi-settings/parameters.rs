@@ -10,7 +10,7 @@ pub struct Parameters {
     pub population_file: String,
     pub initial_infections: usize,
     /// Intrinsic infectiousness: infection attempts per day, before the
-    /// setting's `(n - 1)^alpha` multiplier.
+    /// setting's participation-symmetric multiplier.
     pub intrinsic_infectiousness: f64,
     /// Mean infectious period in days.
     pub infectious_period: f64,

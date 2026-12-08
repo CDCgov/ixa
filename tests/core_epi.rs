@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use ixa::core_epi::{
     ConstantRateFn, ContactAttempt, EmpiricalRateFn, InfectionManager, InvertibleRate, Itinerary,
-    ModifiersExt, PastInfection, RateAssignment, SettingKind, SettingsExt, StepFn,
+    ModifiersExt, PastInfection, RateAssignment, SettingGroupId, SettingKind, SettingsExt, StepFn,
     TransmissibilityExt, TransmissionManager, TransmissionModifier, MAX_SETTINGS,
 };
 use ixa::define_modifier;
@@ -1145,8 +1145,13 @@ struct PlaceAttempts {
 }
 define_data_plugin!(PlaceAttemptsPlugin, PlaceAttempts, PlaceAttempts::default());
 
-fn count_place_attempt(context: &Context, person: PersonId, place: Place) {
-    if context.sample_setting_contact(person, place).is_some() {
+fn count_place_attempt(
+    context: &Context,
+    person: PersonId,
+    place: Place,
+    group: SettingGroupId<Place>,
+) {
+    if context.sample_setting_contact(person, group).is_some() {
         let attempts = &context.get_data(PlaceAttemptsPlugin).by_kind;
         let mut by_kind = attempts.get();
         by_kind[place.index()] += 1;
@@ -1177,11 +1182,11 @@ impl TransmissionManager<SettingFirst> for Context {
     }
 
     fn evaluate_forecast(&self, person: PersonId, forecast: f64) -> Option<ContactAttempt<Person>> {
-        let place = self.sample_setting::<Place>(person)?;
+        let (place, group) = self.sample_setting::<Place>(person)?;
         let total = InfectionManager::<SettingFirst>::infectiousness_rate(self, person)?
-            * self.setting_multiplier(person, place);
+            * self.setting_member_multiplier(person, group);
         if TransmissionManager::<SettingFirst>::accept_proposal(self, person, total, forecast) {
-            count_place_attempt(self, person, place);
+            count_place_attempt(self, person, place, group);
         }
         None
     }
@@ -1190,7 +1195,7 @@ impl TransmissionManager<SettingFirst> for Context {
 impl InfectionManager<Exact> for Context {
     type Entity = Person;
     type Details = ();
-    type Place = ();
+    type Place = (Place, SettingGroupId<Place>);
 
     fn draw_infectiousness_rate_fn(
         &mut self,
@@ -1216,9 +1221,17 @@ impl TransmissionManager<Exact> for Context {
         }
     }
 
-    fn sample_contact(&self, person: PersonId) -> Option<ContactAttempt<Person>> {
-        let place = self.sample_setting_by_rate::<Place>(person)?;
-        count_place_attempt(self, person, place);
+    fn sample_contact(
+        &self,
+        person: PersonId,
+    ) -> Option<ContactAttempt<Person, (), (Place, SettingGroupId<Place>)>> {
+        let attempt = TransmissionManager::<Exact>::sample_setting_attempt::<Place>(self, person)?;
+        if let Some((place, _group)) = attempt.place {
+            let attempts = &self.get_data(PlaceAttemptsPlugin).by_kind;
+            let mut by_kind = attempts.get();
+            by_kind[place.index()] += 1;
+            attempts.set(by_kind);
+        }
         None
     }
 }
@@ -1234,19 +1247,19 @@ fn place_population(context: &mut Context) -> PersonId {
     let people: Vec<PersonId> = (0..30)
         .map(|_| context.add_entity(Person).unwrap())
         .collect();
-    let household = context.create_setting_group(home);
+    let household = context.create_setting_group(home, ());
     for &person in &people[..4] {
         context.add_setting_member(household, person);
     }
-    let workplace = context.create_setting_group(work);
+    let workplace = context.create_setting_group(work, ());
     for &person in &people[..17] {
         context.add_setting_member(workplace, person);
     }
-    let class = context.create_setting_group(school);
+    let class = context.create_setting_group(school, ());
     for &person in &people[10..20] {
         context.add_setting_member(class, person);
     }
-    context.create_population_setting_group(community);
+    context.create_population_setting_group(community, ());
     context.set_itinerary_assignment(Itinerary::new([
         (home, 0.4),
         (school, 0.2),
@@ -1258,14 +1271,21 @@ fn place_population(context: &mut Context) -> PersonId {
 
 #[test]
 fn every_settings_path_attempts_in_each_setting_at_ratio_times_multiplier() {
-    // The itinerary renormalizes over home, work and community: 0.5, 0.375,
-    // 0.125. Expected attempts are rate * ratio * multiplier * duration.
+    // Under full participation symmetry, people[0] has normalized shares:
+    //   home = 0.5, work = 0.375, community = 0.125 (school = 0).
+    // Effective group sizes P_g across the 30 people:
+    //   home (alpha = 1.0):      4 * 0.5 = 2.0
+    //   work (alpha = 0.5):      4 * 0.375 + 6 * 0.75 + 7 * 0.5 = 9.5
+    //   community (alpha = 0.0): 4 * 0.125 + 6 * 0.25 + 7/6 + 3/3 + 10 = 85/6
     let per_unit = PLACE_RATE * PLACE_DURATION;
+    let p_home = 2.0_f64;
+    let p_work = 9.5_f64;
+    let p_comm = 85.0_f64 / 6.0;
     let expected = [
-        per_unit * 0.5 * 3.0,
+        per_unit * 0.5 * (p_home - 0.5),
         0.0,
-        per_unit * 0.375 * 4.0,
-        per_unit * 0.125,
+        per_unit * 0.375 * (p_work - 0.375) / p_work.sqrt(),
+        per_unit * 0.125 * (p_comm - 0.125) / p_comm,
     ];
     for path in ["setting first", "exact", "bounded exact"] {
         let mut context = Context::new();
@@ -1296,7 +1316,11 @@ fn every_settings_path_attempts_in_each_setting_at_ratio_times_multiplier() {
 // happened.
 struct Traced;
 
-type TraceEntry = (Option<PersonId>, PersonId, Option<Place>);
+type TraceEntry = (
+    Option<PersonId>,
+    PersonId,
+    Option<(Place, SettingGroupId<Place>)>,
+);
 
 #[derive(Default)]
 struct Trace(Vec<TraceEntry>);
@@ -1305,7 +1329,7 @@ define_data_plugin!(TracePlugin, Trace, Trace::default());
 impl InfectionManager<Traced> for Context {
     type Entity = Person;
     type Details = ();
-    type Place = Place;
+    type Place = (Place, SettingGroupId<Place>);
 
     fn draw_infectiousness_rate_fn(
         &mut self,
@@ -1320,7 +1344,7 @@ impl InfectionManager<Traced> for Context {
         infector: Option<PersonId>,
         infectee: PersonId,
         _details: (),
-        place: Option<Place>,
+        place: Option<(Place, SettingGroupId<Place>)>,
     ) {
         self.get_data_mut(TracePlugin)
             .0
@@ -1333,10 +1357,11 @@ impl TransmissionManager<Traced> for Context {
         self.current_setting_multiplier::<Place>(person)
     }
 
-    fn sample_contact(&self, person: PersonId) -> Option<ContactAttempt<Person, (), Place>> {
-        let place = self.sample_setting_by_rate::<Place>(person)?;
-        let contact = self.sample_setting_contact(person, place)?;
-        Some(ContactAttempt::at(contact, (), place))
+    fn sample_contact(
+        &self,
+        person: PersonId,
+    ) -> Option<ContactAttempt<Person, (), (Place, SettingGroupId<Place>)>> {
+        TransmissionManager::<Traced>::sample_setting_attempt::<Place>(self, person)
     }
 }
 
@@ -1354,11 +1379,10 @@ fn on_infected_is_told_the_setting_the_contact_draw_returned() {
     assert!(trace.len() > 5, "only {} infections", trace.len());
     for &(infector, infectee, place) in &trace[1..] {
         let infector = infector.expect("a transmission has an infector");
-        let setting = place.expect("a transmission has a setting place");
-        assert_eq!(
-            context.setting_group(infector, setting),
-            context.setting_group(infectee, setting)
-        );
+        let (setting, group) = place.expect("a transmission has a setting place");
+        // They share the group the attempt happened in.
+        assert_eq!(context.setting_group(infector, setting), Some(group));
+        assert_eq!(context.setting_group(infectee, setting), Some(group));
     }
 }
 

@@ -5,8 +5,9 @@
 //! drawn per person from an exponential distribution, and a few seeded
 //! infections.
 //!
-//! Total infectiousness is the intrinsic infectiousness times the setting's
-//! `(n - 1)^alpha`, averaged over the person's itinerary. R0 is roughly
+//! Total infectiousness is the intrinsic infectiousness times each setting's
+//! participation-symmetric multiplier `(P_g - pi_i) * P_g^(alpha - 1)`,
+//! weighted by the person's itinerary. R0 is roughly
 //! `intrinsic_infectiousness * infectious_period * mean multiplier`.
 mod parameters;
 mod settings;
@@ -44,7 +45,7 @@ define_data_plugin!(
 impl InfectionManager<CoreEpiExample> for Context {
     type Entity = Person;
     type Details = ();
-    type Place = Setting;
+    type Place = (Setting, SettingGroupId<Setting>);
 
     fn draw_infectiousness_rate_fn(
         &mut self,
@@ -64,10 +65,10 @@ impl InfectionManager<CoreEpiExample> for Context {
         _infector: Option<PersonId>,
         infectee: PersonId,
         _details: (),
-        place: Option<Setting>,
+        place: Option<(Setting, SettingGroupId<Setting>)>,
     ) {
         self.set_property(infectee, InfectionStatus::Infected);
-        if let Some(setting) = place {
+        if let Some((setting, _group)) = place {
             self.get_data_mut(InfectionsBySettingPlugin).0[setting.index()] += 1;
         }
     }
@@ -82,15 +83,8 @@ impl TransmissionManager<CoreEpiExample> for Context {
         &self,
         person: PersonId,
         forecast: f64,
-    ) -> Option<ContactAttempt<Person, (), Setting>> {
-        // Where the attempt happens decides its rate and who it can reach.
-        let setting = self.sample_setting::<Setting>(person)?;
-        let total = self.infectiousness_rate(person)? * self.setting_multiplier(person, setting);
-        if !self.accept_proposal(person, total, forecast) {
-            return None;
-        }
-        let contact = self.sample_setting_contact(person, setting)?;
-        Some(ContactAttempt::at(contact, (), setting))
+    ) -> Option<ContactAttempt<Person, (), (Setting, SettingGroupId<Setting>)>> {
+        self.evaluate_setting_forecast::<Setting>(person, forecast)
     }
 }
 

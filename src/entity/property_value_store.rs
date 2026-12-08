@@ -159,6 +159,7 @@ impl<E: Entity, P: Property<E>> PropertyValueStore<E> for PropertyValueStoreCore
     fn should_create_partial_change(&self, context: &Context) -> bool {
         context.has_event_handlers::<PropertyChangeEvent<E, P>>()
             || !self.value_change_counters.is_empty()
+            || !self.change_hooks.is_empty()
             || self.index.is_some()
     }
 

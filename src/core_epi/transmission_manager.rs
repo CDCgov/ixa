@@ -6,6 +6,7 @@ use crate::core_epi::infection_manager::{
     InfectionManager, InfectiousnessAssignedEvent, ModifierBoundRaisedEvent,
 };
 use crate::core_epi::rate::InvertibleRate;
+use crate::core_epi::settings::{SettingGroupId, SettingKind, SettingsExt};
 use crate::entity::query::Query;
 use crate::entity::{Entity, EntityId};
 use crate::prelude::*;
@@ -141,6 +142,56 @@ where
             return None;
         }
         self.sample_contact(person)
+    }
+
+    /// Standard [`sample_contact`](Self::sample_contact) for a fixed-settings
+    /// model: draws a setting weighted by itinerary ratio times group
+    /// multiplier, draws a contact in that group, and attaches
+    /// `(setting, group).into()` as the [`Place`](InfectionManager::Place).
+    fn sample_setting_attempt<S>(
+        &self,
+        person: EntityId<Self::Entity>,
+    ) -> Option<ContactAttempt<Self::Entity, Self::Details, Self::Place>>
+    where
+        Self: SettingsExt,
+        S: SettingKind<Entity = Self::Entity>,
+        Self::Place: From<(S, SettingGroupId<S>)>,
+    {
+        let (setting, group) = super::settings::sample_setting_by_rate::<S, _>(self, person)?;
+        let contact = self.sample_setting_contact(person, group)?;
+        Some(ContactAttempt::at(
+            contact,
+            self.details_from(person),
+            (setting, group).into(),
+        ))
+    }
+
+    /// Standard [`evaluate_forecast`](Self::evaluate_forecast) for a changing
+    /// settings model: draws a setting by itinerary ratio, thins by the
+    /// group's multiplier, draws a contact in that group, and attaches
+    /// `(setting, group).into()` as the [`Place`](InfectionManager::Place).
+    fn evaluate_setting_forecast<S>(
+        &self,
+        person: EntityId<Self::Entity>,
+        forecast: f64,
+    ) -> Option<ContactAttempt<Self::Entity, Self::Details, Self::Place>>
+    where
+        Self: SettingsExt,
+        S: SettingKind<Entity = Self::Entity>,
+        Self::Place: From<(S, SettingGroupId<S>)>,
+    {
+        let (setting, group, multiplier) =
+            super::settings::sample_setting_and_multiplier::<S, _>(self, person)?;
+        let total = self.infectiousness_rate(person)? * multiplier;
+        if !self.accept_proposal(person, total, forecast) {
+            return None;
+        }
+        let contact = self.sample_setting_contact(person, group)?;
+        Some(ContactAttempt::at(
+            contact,
+            self.details_from(person),
+            (setting, group).into(),
+        ))
     }
 
     /// Whether a proposal at `forecast` becomes an attempt at `total`

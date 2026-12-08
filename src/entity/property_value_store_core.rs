@@ -9,6 +9,7 @@ A higher level interface to the `Index` is provided through the `PropertyValueSt
 */
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::vec::Vec;
 
 use super::entity::{Entity, EntityId};
@@ -16,6 +17,10 @@ use super::property::{Property, PropertyInitializationKind};
 use crate::entity::index::{PropertyIndex, PropertyIndexType};
 use crate::entity::property_value_store::PropertyValueStore;
 use crate::entity::value_change_counter::ValueChangeCounter;
+use crate::Context;
+
+/// Synchronous internal callback invoked immediately after a property changes.
+pub(crate) type PropertyChangeHook<E, P> = Rc<dyn Fn(&mut Context, EntityId<E>, P, P)>;
 /// The underlying storage type for property values.
 pub(crate) type RawPropertyValueVec<P> = Vec<P>;
 
@@ -26,6 +31,9 @@ pub(crate) struct PropertyValueStoreCore<E: Entity, P: Property<E>> {
     pub(crate) index: Option<Box<dyn PropertyIndex<E, P>>>,
     /// Value change counters for this property.
     pub(crate) value_change_counters: Vec<RefCell<Box<dyn ValueChangeCounter<E, P>>>>,
+    /// Synchronous internal hooks invoked when this property's value changes.
+    pub(crate) change_hooks: Vec<(u64, PropertyChangeHook<E, P>)>,
+    next_change_hook_id: u64,
 }
 
 impl<E: Entity, P: Property<E>> Default for PropertyValueStoreCore<E, P> {
@@ -34,6 +42,8 @@ impl<E: Entity, P: Property<E>> Default for PropertyValueStoreCore<E, P> {
             data: RawPropertyValueVec::default(),
             index: None,
             value_change_counters: Vec::new(),
+            change_hooks: Vec::new(),
+            next_change_hook_id: 0,
         }
     }
 }
@@ -63,6 +73,19 @@ impl<E: Entity, P: Property<E>> PropertyValueStoreCore<E, P> {
         let counter_id = self.value_change_counters.len();
         self.value_change_counters.push(RefCell::new(counter));
         counter_id
+    }
+
+    /// Registers a synchronous change hook and returns an ID for removal.
+    pub(crate) fn add_change_hook(&mut self, hook: PropertyChangeHook<E, P>) -> u64 {
+        let id = self.next_change_hook_id;
+        self.next_change_hook_id = self.next_change_hook_id.wrapping_add(1);
+        self.change_hooks.push((id, hook));
+        id
+    }
+
+    /// Removes a previously registered synchronous change hook.
+    pub(crate) fn remove_change_hook(&mut self, id: u64) {
+        self.change_hooks.retain(|&(hook_id, _)| hook_id != id);
     }
 
     /// Returns the property value for the given entity.

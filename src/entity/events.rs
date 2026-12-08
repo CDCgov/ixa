@@ -93,6 +93,18 @@ impl<E: Entity, P: Property<E>> PartialPropertyChangeEvent
             index.add_entity(&self.0.current, self.0.entity_id);
         }
 
+        if self.0.current != self.0.previous {
+            let hooks: smallvec::SmallVec<[_; 2]> = context
+                .get_property_value_store::<E, P>()
+                .change_hooks
+                .iter()
+                .map(|(_, hook)| std::rc::Rc::clone(hook))
+                .collect();
+            for hook in hooks {
+                hook(context, self.0.entity_id, self.0.previous, self.0.current);
+            }
+        }
+
         // We decided not to do the following check.
         // See `src/entity/context_extension::ContextEntitiesExt::set_property`.
         // if self.0.current != self.0.previous {
