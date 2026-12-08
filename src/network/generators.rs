@@ -341,6 +341,38 @@ mod tests {
     }
 
     #[test]
+    // Test the probability of edge creation in erdos_renyi_gnp for each possible edge across multiple runs
+    fn gnp_generates_edges_with_requested_probability() {
+        const RUNS: usize = 2_000;
+        const N: usize = 5;
+        const TOLERANCE: f64 = 0.03;
+
+        for probability in [0.1, 0.8] {
+            let mut edge_counts = [[0_usize; N]; N];
+            let mut random = rng(0);
+
+            for _ in 0..RUNS {
+                let graph = erdos_renyi_gnp(N, probability, &mut random).unwrap();
+
+                // since edges are stored as (left, right) with left < right, we only need to count them once
+                for &(left, right) in graph.edges() {
+                    edge_counts[left][right] += 1;
+                }
+            }
+
+            for (left, counts) in edge_counts.iter().enumerate() {
+                for (right, &count) in counts.iter().enumerate().skip(left + 1) {
+                    let observed_probability = count as f64 / RUNS as f64;
+                    assert!(
+                        (observed_probability - probability).abs() <= TOLERANCE,
+                        "edge ({left}, {right}) appeared with probability {observed_probability:.4}, expected {probability}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gnm_generates_exact_edge_counts() {
         for n in [0_usize, 1, 8] {
             let possible_edges = n * n.saturating_sub(1) / 2;
