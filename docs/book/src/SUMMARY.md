@@ -16,6 +16,7 @@
   - [Calendar Dates](topics/calendar-dates.md)
   - [Command Line Arguments](topics/command-line-arguments.md)
   - [Indexing](topics/indexing.md)
+  - [Hierarchies](topics/hierarchies.md)
   - [Networks](topics/networks.md)
   - [Burn-in Periods and Negative Time](topics/burn-in-and-negative-time.md)
   - [Handling Errors](topics/handling-errors.md)
