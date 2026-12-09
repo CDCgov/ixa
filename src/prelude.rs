@@ -19,7 +19,7 @@ pub use crate::triggers::ContextTriggersExt;
 pub use crate::{
     define_data_plugin, define_derived_property, define_entity, define_global_property,
     define_hierarchy, define_multi_property, define_network, define_property, define_report,
-    define_rng, impl_entity, impl_network, impl_property, output, schedule_relative,
+    define_rng, hierarchy, impl_entity, impl_network, impl_property, output, schedule_relative,
     track_periodic_value_change_counts, with, EqHash, PlanId, PluginContext,
 };
 // Removed macros, exported so a 4.x model gets an error naming `EqHash`; drop in the next major.

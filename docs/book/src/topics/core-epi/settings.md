@@ -68,7 +68,7 @@ with no `Copy` bound and no `Property` machinery. When `, data = ...` is
 omitted, the data type defaults to `()`.
 
 This lets a school sit inside a
-[hierarchy](../hierarchies.md#overlapping-regions-multiple-parents) (for
+[hierarchy](../hierarchies.md#named-levels-and-overlapping-regions) (for
 example, a `SchoolDistrict` under both a `County` and a `HealthZone`), or
 across separate hierarchies, with no special region subsystem:
 

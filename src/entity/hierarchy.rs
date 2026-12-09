@@ -22,7 +22,7 @@ use crate::{Context, ContextBase, HashMap, HashSet};
 
 /// A declared entity-backed hierarchy created with
 /// [`define_hierarchy!`](crate::define_hierarchy).
-pub trait Hierarchy: Entity + Copy {
+pub trait Hierarchy: Entity + Copy + Eq {
     /// Per-node data stored with each node in this hierarchy (no `Copy` bound).
     type Data: 'static;
 
@@ -33,37 +33,10 @@ pub trait Hierarchy: Entity + Copy {
     fn store_mut<C: ContextBase>(context: &mut C) -> &mut HierarchyStore<Self>;
 }
 
-/// Declares an entity-backed hierarchy with optional per-node data (defaulting
-/// to `()`).
-///
-/// Generates `$name` (an [`Entity`]) and `<$name>Id = EntityId<$name>`, with
-/// no properties registered on `$name`.
-///
-/// ```
-/// use ixa::prelude::*;
-///
-/// define_hierarchy!(pub Region, data = String);
-///
-/// let mut context = Context::new();
-/// let county = context.add_node(Region, None, "County q".to_string());
-/// let health_zone = context.add_node(Region, None, "HealthZone k".to_string());
-/// let district = context.add_node(Region, [county, health_zone], "District n".to_string());
-/// let school = context.add_node(Region, Some(district), "School a".to_string());
-/// assert_eq!(context.node_data(school), "School a");
-/// assert!(context.hierarchy_contains(county, school));
-/// assert!(context.hierarchy_contains(health_zone, school));
-/// assert_eq!(context.children(district), &[school]);
-/// ```
+#[doc(hidden)]
 #[macro_export]
-macro_rules! define_hierarchy {
-    ($vis:vis $name:ident) => {
-        $crate::define_hierarchy!($vis $name, data = ());
-    };
-    ($vis:vis $name:ident, data = $data:ty) => {
-        #[allow(unused)]
-        #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
-        $vis struct $name;
-
+macro_rules! __impl_hierarchy {
+    ($vis:vis, $name:ident, $data:ty) => {
         $crate::impl_entity!($vis, $name);
 
         $crate::paste::paste! {
@@ -92,6 +65,277 @@ macro_rules! define_hierarchy {
     };
 }
 
+/// Declares an entity-backed hierarchy with optional named levels and optional
+/// per-node data (defaulting to `()`).
+///
+/// Generates `$name` (an [`Entity`]) and `<$name>Id = EntityId<$name>`, with
+/// no properties registered on `$name`. Without a `{ Level1, Level2, ... }`
+/// block, `$name` is a zero-sized struct; with one, `$name` is a `Copy` enum
+/// whose variants tag each node's level (1 byte per node).
+///
+/// ```
+/// use ixa::prelude::*;
+///
+/// // Unleveled hierarchy:
+/// define_hierarchy!(pub Region, data = String);
+///
+/// // Leveled hierarchy:
+/// define_hierarchy!(pub Zone {
+///     County,
+///     HealthZone,
+///     SchoolDistrict,
+///     School,
+/// }, data = String);
+///
+/// let mut context = Context::new();
+/// let county = context.add_node(Zone::County, None, "County q".to_string());
+/// let health_zone = context.add_node(Zone::HealthZone, None, "HealthZone k".to_string());
+/// let district = context.add_node(Zone::SchoolDistrict, [county, health_zone], "District n".to_string());
+/// let school = context.add_node(Zone::School, Some(district), "School a".to_string());
+/// assert_eq!(context.node_level(school), Zone::School);
+/// assert_eq!(context.node_data(school), "School a");
+/// assert_eq!(context.ancestor_at_level(school, Zone::County), Some(county));
+/// assert_eq!(context.ancestor_at_level(school, Zone::HealthZone), Some(health_zone));
+/// assert!(context.hierarchy_contains(county, school));
+/// assert_eq!(context.children(district), &[school]);
+/// ```
+#[macro_export]
+macro_rules! define_hierarchy {
+    ($vis:vis $name:ident) => {
+        $crate::define_hierarchy!($vis $name, data = ());
+    };
+    ($vis:vis $name:ident, data = $data:ty) => {
+        #[allow(unused)]
+        #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
+        $vis struct $name;
+
+        $crate::__impl_hierarchy!($vis, $name, $data);
+    };
+    ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }) => {
+        $crate::define_hierarchy!($vis $name { $first $(, $rest)* }, data = ());
+    };
+    ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }, data = $data:ty) => {
+        #[allow(unused)]
+        #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+        $vis enum $name {
+            $first,
+            $($rest),*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::$first
+            }
+        }
+
+        $crate::__impl_hierarchy!($vis, $name, $data);
+    };
+}
+
+/// Inline builder macro for constructing a tree or DAG of hierarchy nodes and
+/// binding each node's [`EntityId`] to a local variable.
+///
+/// Each entry has the shape:
+/// `name [: Level] [[extra_parent, ...]] [= data_expr] [=> { children... }]`
+///
+/// - Omit `: Level` for unleveled hierarchies (`define_hierarchy!(Region)`).
+/// - Omit `= data_expr` when `data = ()`.
+/// - Nest children inside `=> { ... }` to attach the enclosing node as a parent.
+/// - Add `[parent_a, parent_b]` to attach explicit parents (in addition to any
+///   enclosing parent).
+///
+/// ```
+/// use ixa::prelude::*;
+///
+/// define_hierarchy!(pub Zone {
+///     County,
+///     HealthZone,
+///     SchoolDistrict,
+///     School,
+/// }, data = String);
+///
+/// let mut context = Context::new();
+/// hierarchy!(&mut context, Zone {
+///     marion: County = "Marion County".into(),
+///     central: HealthZone = "Central Health".into(),
+///     northside: SchoolDistrict [marion, central] = "Northside District".into() => {
+///         lincoln: School = "Lincoln High".into(),
+///     },
+/// });
+///
+/// assert!(context.hierarchy_contains(marion, lincoln));
+/// assert!(context.hierarchy_contains(central, lincoln));
+/// assert_eq!(context.ancestor_at_level(lincoln, Zone::County), Some(marion));
+/// ```
+#[macro_export]
+macro_rules! hierarchy {
+    ($ctx:expr, $($hierarchy:ident)::+ { $($body:tt)* }) => {
+        $crate::__hierarchy_nodes!($ctx, [$($hierarchy)::+], []; $($body)*);
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __hierarchy_nodes {
+    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*];) => {};
+    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*]; , $($rest:tt)*) => {
+        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
+    };
+    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*]; $var:ident : $level:ident $($rest:tt)*) => {
+        $crate::__hierarchy_parents!($ctx, [$($h)+], [$($parents),*], $var, $($h)+::$level; $($rest)*);
+    };
+    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*]; $var:ident $($rest:tt)*) => {
+        $crate::__hierarchy_parents!($ctx, [$($h)+], [$($parents),*], $var, $($h)+; $($rest)*);
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __hierarchy_parents {
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr;
+        [$($extra:expr),* $(,)?] $($rest:tt)*
+    ) => {
+        $crate::__hierarchy_data!(
+            $ctx,
+            [$($h)+],
+            [$($parents),*],
+            $var,
+            $node_level,
+            [$($parents,)* $($extra),*];
+            $($rest)*
+        );
+    };
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr;
+        $($rest:tt)*
+    ) => {
+        $crate::__hierarchy_data!(
+            $ctx,
+            [$($h)+],
+            [$($parents),*],
+            $var,
+            $node_level,
+            [$($parents),*];
+            $($rest)*
+        );
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __hierarchy_data {
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr,
+        [$($all_parents:expr),* $(,)?];
+        = $data:expr => { $($children:tt)* } $($rest:tt)*
+    ) => {
+        let $var = $crate::entity::ContextHierarchyExt::add_node(
+            &mut *$ctx,
+            $node_level,
+            [$($all_parents),*],
+            $data,
+        );
+        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$var]; $($children)*);
+        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
+    };
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr,
+        [$($all_parents:expr),* $(,)?];
+        = $data:expr , $($rest:tt)*
+    ) => {
+        let $var = $crate::entity::ContextHierarchyExt::add_node(
+            &mut *$ctx,
+            $node_level,
+            [$($all_parents),*],
+            $data,
+        );
+        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
+    };
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr,
+        [$($all_parents:expr),* $(,)?];
+        = $data:expr
+    ) => {
+        let $var = $crate::entity::ContextHierarchyExt::add_node(
+            &mut *$ctx,
+            $node_level,
+            [$($all_parents),*],
+            $data,
+        );
+    };
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr,
+        [$($all_parents:expr),* $(,)?];
+        => { $($children:tt)* } $($rest:tt)*
+    ) => {
+        let $var = $crate::entity::ContextHierarchyExt::add_node(
+            &mut *$ctx,
+            $node_level,
+            [$($all_parents),*],
+            (),
+        );
+        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$var]; $($children)*);
+        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
+    };
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr,
+        [$($all_parents:expr),* $(,)?];
+        , $($rest:tt)*
+    ) => {
+        let $var = $crate::entity::ContextHierarchyExt::add_node(
+            &mut *$ctx,
+            $node_level,
+            [$($all_parents),*],
+            (),
+        );
+        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
+    };
+    (
+        $ctx:expr,
+        [$($h:tt)+],
+        [$($parents:expr),*],
+        $var:ident,
+        $node_level:expr,
+        [$($all_parents:expr),* $(,)?];
+    ) => {
+        let $var = $crate::entity::ContextHierarchyExt::add_node(
+            &mut *$ctx,
+            $node_level,
+            [$($all_parents),*],
+            (),
+        );
+    };
+}
+
 const NO_PARENT: u32 = u32::MAX;
 
 /// Backing storage for one [`Hierarchy`], laid out as separate dense arrays so
@@ -102,6 +346,7 @@ const NO_PARENT: u32 = u32::MAX;
 pub struct HierarchyStore<H: Hierarchy> {
     parents: Vec<u32>,
     extra_parents: HashMap<u32, SmallVec<[u32; 2]>>,
+    levels: Vec<H>,
     data: Vec<H::Data>,
     children: Vec<Vec<EntityId<H>>>,
 }
@@ -111,6 +356,7 @@ impl<H: Hierarchy> Default for HierarchyStore<H> {
         Self {
             parents: Vec::new(),
             extra_parents: HashMap::default(),
+            levels: Vec::new(),
             data: Vec::new(),
             children: Vec::new(),
         }
@@ -285,12 +531,14 @@ impl<H: Hierarchy> Iterator for Ancestors<'_, H> {
 
 /// Hierarchy node creation, data access, and traversal helpers on [`Context`].
 pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt + AsRef<Context> {
-    /// Add a new node to hierarchy `H` with `parents` (`None` for a root,
+    /// Add a new node to hierarchy `H` at `level` (for an unleveled hierarchy,
+    /// pass the hierarchy marker itself; for a leveled hierarchy, pass a level
+    /// variant like `Zone::County`) with `parents` (`None` for a root,
     /// `Some(parent)` for a single parent, or `[parent_a, parent_b]` for
     /// multiple parents) and `data`.
     fn add_node<H: Hierarchy>(
         &mut self,
-        _hierarchy: H,
+        level: H,
         parents: impl IntoIterator<Item = EntityId<H>>,
         data: H::Data,
     ) -> EntityId<H> {
@@ -304,6 +552,7 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt + AsRef<Context>
             "hierarchy nodes must be created with add_node"
         );
         store.parents.push(NO_PARENT);
+        store.levels.push(level);
         store.data.push(data);
         store.children.push(Vec::new());
         for parent_id in parents {
@@ -311,6 +560,35 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt + AsRef<Context>
             store.add_parent_unchecked(id, parent_id);
         }
         id
+    }
+
+    /// The level of `node` (for unleveled hierarchies, returns the hierarchy
+    /// marker itself).
+    #[inline]
+    fn node_level<H: Hierarchy>(&self, node: EntityId<H>) -> H {
+        *H::store(self)
+            .levels
+            .get(node.0)
+            .expect("node was not created with add_node")
+    }
+
+    /// First node in [`ancestors`](Self::ancestors) of `node` (starting with
+    /// `node` itself) whose level equals `level`.
+    #[inline]
+    fn ancestor_at_level<H: Hierarchy>(&self, node: EntityId<H>, level: H) -> Option<EntityId<H>> {
+        self.ancestors(node)
+            .find(|&id| self.node_level(id) == level)
+    }
+
+    /// Every node in hierarchy `H` created at `level`, in creation order.
+    fn nodes_at_level<H: Hierarchy>(&self, level: H) -> Vec<EntityId<H>> {
+        H::store(self)
+            .levels
+            .iter()
+            .enumerate()
+            .filter(|&(_, &node_level)| node_level == level)
+            .map(|(index, _)| EntityId::new(index))
+            .collect()
     }
 
     /// Borrow the data stored on `node`.
@@ -752,5 +1030,132 @@ mod tests {
         assert_eq!(registry.get("A"), Some(node_a));
         assert_eq!(registry.insert("A".to_string(), node_b), Some(node_a));
         assert_eq!(registry.get("A"), Some(node_b));
+    }
+
+    define_hierarchy!(FlatRegion);
+    define_hierarchy!(NamedRegion, data = String);
+    define_hierarchy!(LeveledUnit {
+        County,
+        HealthZone,
+        District,
+        School,
+    });
+    mod nested {
+        define_hierarchy!(pub ScopedZone {
+            County,
+            HealthZone,
+            SchoolDistrict,
+            School,
+        }, data = String);
+    }
+
+    #[test]
+    fn leveled_hierarchy_levels_ancestors_and_zst_unleveled() {
+        // Unleveled hierarchies stay zero-sized so `levels: Vec<H>` allocates nothing.
+        assert_eq!(std::mem::size_of::<FlatRegion>(), 0);
+        assert_eq!(std::mem::size_of::<LeveledUnit>(), 1);
+
+        let mut context = Context::new();
+        let county = context.add_node(LeveledUnit::County, None, ());
+        let health = context.add_node(LeveledUnit::HealthZone, None, ());
+        let district = context.add_node(LeveledUnit::District, [county, health], ());
+        let school_a = context.add_node(LeveledUnit::School, Some(district), ());
+        let school_b = context.add_node(LeveledUnit::School, Some(district), ());
+
+        assert_eq!(context.node_level(county), LeveledUnit::County);
+        assert_eq!(context.node_level(school_a), LeveledUnit::School);
+        assert_eq!(
+            context.ancestor_at_level(school_a, LeveledUnit::School),
+            Some(school_a)
+        );
+        assert_eq!(
+            context.ancestor_at_level(school_a, LeveledUnit::District),
+            Some(district)
+        );
+        assert_eq!(
+            context.ancestor_at_level(school_a, LeveledUnit::County),
+            Some(county)
+        );
+        assert_eq!(
+            context.ancestor_at_level(school_a, LeveledUnit::HealthZone),
+            Some(health)
+        );
+        assert_eq!(context.ancestor_at_level(county, LeveledUnit::School), None);
+        assert_eq!(
+            context.nodes_at_level(LeveledUnit::School),
+            vec![school_a, school_b]
+        );
+        assert_eq!(context.nodes_at_level(LeveledUnit::County), vec![county]);
+    }
+
+    #[test]
+    fn hierarchy_macro_builds_trees_and_dags_with_and_without_levels_or_data() {
+        let mut context = Context::new();
+
+        // 1. Unleveled, unit data.
+        hierarchy!(&mut context, FlatRegion {
+            us => {
+                indiana => {
+                    marion,
+                    hamilton,
+                }
+                ohio
+            }
+        });
+        assert!(context.hierarchy_contains(us, marion));
+        assert!(context.hierarchy_contains(indiana, hamilton));
+        assert!(!context.hierarchy_contains(ohio, marion));
+
+        // 2. Unleveled, with data, passing an `&mut Context` variable.
+        let ctx_ref = &mut context;
+        hierarchy!(ctx_ref, NamedRegion {
+            root = "Root".into() => {
+                branch_a = "A".into() => {
+                    leaf_1 = "Leaf 1".into(),
+                },
+                branch_b = "B".into(),
+            },
+        });
+        assert_eq!(context.node_data(root), "Root");
+        assert_eq!(context.node_data(leaf_1), "Leaf 1");
+        assert!(context.hierarchy_contains(branch_a, leaf_1));
+        assert!(!context.hierarchy_contains(branch_b, leaf_1));
+
+        // 3. Leveled, unit data, top-level DAG parents.
+        hierarchy!(&mut context, LeveledUnit {
+            c1: County,
+            hz1: HealthZone,
+            d1: District [c1, hz1] => {
+                s1: School,
+            },
+        });
+        assert_eq!(context.parents_of(d1), vec![c1, hz1]);
+        assert_eq!(context.ancestor_at_level(s1, LeveledUnit::County), Some(c1));
+        assert_eq!(
+            context.ancestor_at_level(s1, LeveledUnit::HealthZone),
+            Some(hz1)
+        );
+
+        // 4. Module-qualified leveled hierarchy with data + nested extra DAG parent.
+        hierarchy!(&mut context, nested::ScopedZone {
+            central_health: HealthZone = "Central Health".into(),
+            marion_county: County = "Marion County".into() => {
+                // Combines enclosing parent `marion_county` with extra parent `central_health`.
+                northside: SchoolDistrict [central_health] = "Northside".into() => {
+                    lincoln: School = "Lincoln High".into(),
+                },
+            },
+        });
+        assert_eq!(context.node_data(lincoln), "Lincoln High");
+        assert_eq!(
+            context.parents_of(northside),
+            vec![marion_county, central_health]
+        );
+        assert!(context.hierarchy_contains(marion_county, lincoln));
+        assert!(context.hierarchy_contains(central_health, lincoln));
+        assert_eq!(
+            context.ancestor_at_level(lincoln, nested::ScopedZone::HealthZone),
+            Some(central_health)
+        );
     }
 }
