@@ -83,10 +83,9 @@ pub(super) struct ModifierBoundRaisedEvent<M: 'static, E: Entity> {
 struct ModifierEntry<E: Entity, D, C> {
     key: ModifierKey,
     generation: u32,
-    infectiousness: Option<Factor<E, (), C>>,
-    susceptibility: Option<Factor<E, D, C>>,
+    infectiousness: Option<Factor<E, ()>>,
+    susceptibility: Option<Factor<E, D>>,
     active: (Bound<f64>, Bound<f64>),
-    active_infection: Option<(Bound<f64>, Bound<f64>)>,
     since: f64,
     condition: Option<Condition<E, C>>,
     group: Option<ModifierGroupSpec>,
@@ -115,7 +114,6 @@ impl<E: Entity, D, C> ModifierEntry<E, D, C> {
             infectiousness: effect.infectiousness,
             susceptibility: effect.susceptibility,
             active: effect.active,
-            active_infection: effect.active_infection,
             since,
             condition: effect.condition,
             group: effect.group,
@@ -129,43 +127,17 @@ impl<E: Entity, D, C> ModifierEntry<E, D, C> {
             .map_or(1.0, |factor| factor.max().max(1.0))
     }
 
-    fn resolve_elapsed(
-        &self,
-        now: f64,
-        infection_time: impl FnOnce() -> Option<f64>,
-    ) -> Option<f64> {
-        if !self.active.contains(&now) {
-            return None;
-        }
-        match self.active_infection {
-            None => Some(now - self.since),
-            Some(inf_range) => {
-                let age = now - infection_time()?;
-                if !inf_range.contains(&age) {
-                    return None;
-                }
-                let start = match inf_range.0 {
-                    Bound::Included(start) | Bound::Excluded(start) => start,
-                    Bound::Unbounded => 0.0,
-                };
-                Some((age - start).max(0.0))
-            }
-        }
-    }
-
     fn eval_infectiousness(
         &self,
         context: &Context,
         person: EntityId<E>,
         now: f64,
-        infection_time: impl FnOnce() -> Option<f64>,
         place: Option<&C>,
     ) -> Option<f64> {
         let factor = self.infectiousness.as_ref()?;
-        if place.is_none() && factor.needs_place() {
+        if !self.active.contains(&now) {
             return None;
         }
-        let elapsed = self.resolve_elapsed(now, infection_time)?;
         if !self
             .condition
             .as_ref()
@@ -173,7 +145,7 @@ impl<E: Entity, D, C> ModifierEntry<E, D, C> {
         {
             return None;
         }
-        factor.eval(context, person, elapsed, &(), place)
+        Some(factor.eval(context, person, now - self.since, &()))
     }
 
     fn eval_susceptibility(
@@ -181,15 +153,13 @@ impl<E: Entity, D, C> ModifierEntry<E, D, C> {
         context: &Context,
         person: EntityId<E>,
         now: f64,
-        infection_time: impl FnOnce() -> Option<f64>,
         details: &D,
         place: Option<&C>,
     ) -> Option<f64> {
         let factor = self.susceptibility.as_ref()?;
-        if place.is_none() && factor.needs_place() {
+        if !self.active.contains(&now) {
             return None;
         }
-        let elapsed = self.resolve_elapsed(now, infection_time)?;
         if !self
             .condition
             .as_ref()
@@ -197,7 +167,7 @@ impl<E: Entity, D, C> ModifierEntry<E, D, C> {
         {
             return None;
         }
-        factor.eval(context, person, elapsed, details, place)
+        Some(factor.eval(context, person, now - self.since, details))
     }
 }
 
@@ -655,12 +625,6 @@ where
     }
     let ctx: &Context = context.as_ref();
     let now = context.get_current_time();
-    let infection_time = || {
-        state
-            .assigned
-            .get(person)
-            .map(|assigned| assigned.infection_time)
-    };
     let any_grouped =
         state.has_grouped_policies || personal.is_some_and(|modifiers| modifiers.has_grouped);
     let personal_entries = personal.map_or(&[][..], |modifiers| modifiers.entries.as_slice());
@@ -670,7 +634,7 @@ where
         &[]
     };
     let entries = collect_modifier_entries(personal_entries, policies, any_grouped, |entry| {
-        entry.eval_infectiousness(ctx, person, now, infection_time, place)
+        entry.eval_infectiousness(ctx, person, now, place)
     });
     if entries.is_empty() {
         return 1.0;
@@ -709,12 +673,6 @@ where
     }
     let ctx: &Context = context.as_ref();
     let now = context.get_current_time();
-    let infection_time = || {
-        state
-            .assigned
-            .get(person)
-            .map(|assigned| assigned.infection_time)
-    };
     let any_grouped =
         state.has_grouped_policies || personal.is_some_and(|modifiers| modifiers.has_grouped);
     let personal_entries = personal.map_or(&[][..], |modifiers| modifiers.entries.as_slice());
@@ -724,7 +682,7 @@ where
         &[]
     };
     let entries = collect_modifier_entries(personal_entries, policies, any_grouped, |entry| {
-        entry.eval_susceptibility(ctx, person, now, infection_time, details, place)
+        entry.eval_susceptibility(ctx, person, now, details, place)
     });
     if entries.is_empty() {
         return 1.0;

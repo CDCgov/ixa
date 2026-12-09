@@ -103,24 +103,10 @@ if start < end {
             .clock_time(start..end),
     );
 }
-
-// Infection-time policy: applies to every vaccinated person once infected,
-// from day 1 to day 5 of their infection, stepping from 0.5 to 0.25 at day 3.
-context.set_policy(
-    Antiviral,
-    TransmissionModifier::new()
-        .infectiousness(StepFn::new(0.5).step_at(2.0, 0.25))
-        .infection_time(1.0..5.0)
-        .when(|ctx, person| ctx.get_property::<Person, Vaccinated>(person).0),
-);
 ```
 
-`clock_time` and `infection_time` can be combined on the same modifier: both
-must contain the current time for the modifier to apply.
-
 For piecewise-constant factors indexed by time elapsed since the modifier took
-effect (the call time, the start of `clock_time`, or `infection_time + start`
-when `infection_time` is set), pass a `StepFn`:
+effect (the call time, or the start of `clock_time`), pass a `StepFn`:
 
 ```rust
 // 80% protection for 90 days, then 50%.
@@ -132,8 +118,7 @@ context.set_modifier(
 );
 ```
 
-For arbitrary functions, use `infectiousness_fn`, `susceptibility_fn`,
-`infectiousness_place_fn`, or `susceptibility_place_fn`:
+For arbitrary functions, use `infectiousness_fn` or `susceptibility_fn`:
 
 ```rust
 // Protection that wanes linearly over 180 days.
@@ -146,11 +131,16 @@ context.set_modifier(
 );
 ```
 
-Infectiousness factors above `1.0` are supported. Constants and `StepFn`s track
-their maximum automatically; closures that can exceed `1.0` declare an upper
-bound with `infectiousness_fn_with_max` or `infectiousness_place_fn_with_max`.
+Infectiousness factors above `1.0` are supported for constants and `StepFn`s,
+which track their maximum automatically (closures via `infectiousness_fn` are
+bounded to `[0, 1]`).
 For a per-person modifier, raising the bound only reforecasts that person; for a
 policy, raising the bound reforecasts all currently infectious people.
+
+When building a modifier before passing it to `set_modifier` or `set_policy`,
+use `TransmissionModifier::for_model::<MyModel>()` so chained `.when(...)` and
+`.when_place(...)` closures infer their argument types without explicit
+annotations.
 
 ## Policies (`set_policy`)
 
@@ -251,48 +241,6 @@ context.set_policy(
 );
 ```
 
-### High-cardinality policies stored on hierarchy nodes or setting groups
-
-When many zones or schools each have their own independent efficacy or schedule
-(for example, hundreds of health zones or counties with different start times),
-store the factor or `StepFn` directly in the hierarchy's `data` (or the setting
-group's `data`) and register **one** policy that reads it in O(1):
-
-```rust
-define_hierarchy!(pub HealthZone, data = Option<StepFn>);
-define_modifier!(ZonePolicy);
-
-// Central Health District masks from day 10 to day 40; other districts stay at 1.0.
-*context.node_data_mut(central_health) = Some(
-    StepFn::new(1.0)
-        .step_at(10.0, 0.4)
-        .step_at(40.0, 1.0),
-);
-
-context.set_policy(
-    ZonePolicy,
-    TransmissionModifier::new().infectiousness_place_fn(|ctx, _person, _elapsed, place| {
-        let HybridPlace::Setting(_, group) = place else {
-            return 1.0;
-        };
-        let Some(zone) = ctx.setting_group_data(*group).health_zone else {
-            return 1.0;
-        };
-        // Inherit from the nearest ancestor with a schedule, or default to 1.0.
-        let now = ctx.get_current_time();
-        ctx.ancestors(zone)
-            .find_map(|ancestor| ctx.node_data(ancestor).as_ref().map(|step| step.at(now)))
-            .unwrap_or(1.0)
-    }),
-);
-```
-
-Updating `*context.node_data_mut(central_health) = ...` takes effect immediately
-with no pass over people and no re-registration. Because hierarchy node data has
-no `Copy` bound, you can store a `StepFn` or arbitrary struct directly on each
-zone. If a zone factor can ever exceed `1.0`, declare the upper bound with
-`infectiousness_place_fn_with_max`.
-
 ### Clearing policies
 
 `set_policy` returns a `PolicyHandle`. Pass the handle to `clear_policy(handle)`
@@ -372,22 +320,21 @@ fn combine_susceptibility_modifiers(
     active.min()
 }
 
-// Quarantine cancels MaskMandate while other modifiers still multiply:
+// Quarantine overrides other infectiousness modifiers:
 fn combine_infectiousness_modifiers(
     &self,
     _person: PersonId,
     active: &ActiveModifiers,
 ) -> f64 {
-    if active.contains(Quarantine) {
-        return active.product_without(MaskMandate);
+    if let Some(factor) = active.get(Quarantine) {
+        return factor;
     }
     active.product()
 }
 ```
 
 `ActiveModifiers` methods: `product()`, `min()`, `max()`,
-`additive_reduction()`, `contains(kind)`, `get(kind)`, `product_without(kind)`,
-`values()`, `len()`, and `is_empty()`.
+`contains(kind)`, `get(kind)`, `values()`, `len()`, and `is_empty()`.
 
 On infectiousness, the combined factor must stay at or below the product of the
 active factors clamped to at least `1.0` so the transmission loop's forecast

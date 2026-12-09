@@ -6,6 +6,7 @@ use std::fmt;
 use std::ops::{Bound, RangeBounds};
 use std::rc::Rc;
 
+use crate::core_epi::infection_manager::InfectionManager;
 use crate::core_epi::modifier_kinds::{ModifierGroup, ModifierGroupSpec};
 use crate::core_epi::step_fn::StepFn;
 use crate::entity::{Entity, EntityId};
@@ -57,18 +58,15 @@ impl From<StepFn> for ModifierValue {
 }
 
 type PersonFactorFn<E, A> = Rc<dyn Fn(&Context, EntityId<E>, f64, &A) -> f64>;
-type PlaceFactorFn<E, A, R> = Rc<dyn Fn(&Context, EntityId<E>, f64, &A, &R) -> f64>;
 
-/// One side of a modifier: a constant, a step function, a person closure, or a
-/// place closure.
-pub(super) enum Factor<E: Entity, A, R> {
+/// One side of a modifier: a constant, a step function, or a person closure.
+pub(super) enum Factor<E: Entity, A> {
     Constant(f64),
     Steps { steps: StepFn, max: f64 },
     PersonFn { f: PersonFactorFn<E, A>, max: f64 },
-    PlaceFn { f: PlaceFactorFn<E, A, R>, max: f64 },
 }
 
-impl<E: Entity, A, R> Clone for Factor<E, A, R> {
+impl<E: Entity, A> Clone for Factor<E, A> {
     fn clone(&self) -> Self {
         match self {
             Self::Constant(factor) => Self::Constant(*factor),
@@ -80,15 +78,11 @@ impl<E: Entity, A, R> Clone for Factor<E, A, R> {
                 f: Rc::clone(f),
                 max: *max,
             },
-            Self::PlaceFn { f, max } => Self::PlaceFn {
-                f: Rc::clone(f),
-                max: *max,
-            },
         }
     }
 }
 
-impl<E: Entity, A: 'static, R: 'static> Factor<E, A, R> {
+impl<E: Entity, A: 'static> Factor<E, A> {
     fn from_value(side: &str, value: ModifierValue) -> Self {
         value.assert_valid(side);
         let max = value.max();
@@ -116,60 +110,28 @@ impl<E: Entity, A: 'static, R: 'static> Factor<E, A, R> {
             max,
         }
     }
-
-    fn checked_place_fn(
-        side: &'static str,
-        max: f64,
-        f: impl Fn(&Context, EntityId<E>, f64, &A, &R) -> f64 + 'static,
-    ) -> Self {
-        let checked =
-            move |context: &Context, person: EntityId<E>, elapsed: f64, arg: &A, place: &R| {
-                let factor = f(context, person, elapsed, arg, place);
-                debug_assert!(
-                    factor.is_finite() && (0.0..=max).contains(&factor),
-                    "{side} modifier must return finite values in [0, {max}], got {factor}"
-                );
-                factor
-            };
-        Self::PlaceFn {
-            f: Rc::new(checked),
-            max,
-        }
-    }
 }
 
-impl<E: Entity, A, R> Factor<E, A, R> {
+impl<E: Entity, A> Factor<E, A> {
     pub(super) fn max(&self) -> f64 {
         match self {
             Self::Constant(factor) => *factor,
-            Self::Steps { max, .. } | Self::PersonFn { max, .. } | Self::PlaceFn { max, .. } => {
-                *max
-            }
+            Self::Steps { max, .. } | Self::PersonFn { max, .. } => *max,
         }
     }
 
-    pub(super) fn needs_place(&self) -> bool {
-        matches!(self, Self::PlaceFn { .. })
-    }
-
-    /// Evaluate the factor at `elapsed` since it took effect. Returns `None` if
-    /// this factor requires a place and none was supplied.
+    /// Evaluate the factor at `elapsed` since it took effect.
     pub(super) fn eval(
         &self,
         context: &Context,
         person: EntityId<E>,
         elapsed: f64,
         arg: &A,
-        place: Option<&R>,
-    ) -> Option<f64> {
+    ) -> f64 {
         match self {
-            Self::Constant(factor) => Some(*factor),
-            Self::Steps { steps, .. } => Some(steps.at(elapsed)),
-            Self::PersonFn { f, .. } => Some(f(context, person, elapsed, arg)),
-            Self::PlaceFn { f, .. } => {
-                let place = place?;
-                Some(f(context, person, elapsed, arg, place))
-            }
+            Self::Constant(factor) => *factor,
+            Self::Steps { steps, .. } => steps.at(elapsed),
+            Self::PersonFn { f, .. } => f(context, person, elapsed, arg),
         }
     }
 }
@@ -239,10 +201,9 @@ pub(super) fn parse_time_range(times: impl RangeBounds<f64>) -> (Bound<f64>, Bou
 /// `E`, `D`, and `R` are the model's `Entity`, `Details`, and `Place`,
 /// inferred at the `set_modifier` or `set_policy` call site.
 pub struct TransmissionModifier<E: Entity, D = (), R = ()> {
-    pub(super) infectiousness: Option<Factor<E, (), R>>,
-    pub(super) susceptibility: Option<Factor<E, D, R>>,
+    pub(super) infectiousness: Option<Factor<E, ()>>,
+    pub(super) susceptibility: Option<Factor<E, D>>,
     pub(super) active: (Bound<f64>, Bound<f64>),
-    pub(super) active_infection: Option<(Bound<f64>, Bound<f64>)>,
     pub(super) condition: Option<Condition<E, R>>,
     pub(super) group: Option<ModifierGroupSpec>,
     pub(super) priority: i32,
@@ -260,7 +221,6 @@ impl<E: Entity, D, R> Clone for TransmissionModifier<E, D, R> {
             infectiousness: self.infectiousness.clone(),
             susceptibility: self.susceptibility.clone(),
             active: self.active,
-            active_infection: self.active_infection,
             condition: self.condition.clone(),
             group: self.group,
             priority: self.priority,
@@ -272,7 +232,6 @@ impl<E: Entity, D, R> fmt::Debug for TransmissionModifier<E, D, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransmissionModifier")
             .field("active", &self.active)
-            .field("active_infection", &self.active_infection)
             .field("has_condition", &self.condition.is_some())
             .field("group", &self.group)
             .field("priority", &self.priority)
@@ -289,11 +248,21 @@ impl<E: Entity, D, R> TransmissionModifier<E, D, R> {
             infectiousness: None,
             susceptibility: None,
             active: (Bound::Unbounded, Bound::Unbounded),
-            active_infection: None,
             condition: None,
             group: None,
             priority: 0,
         }
+    }
+
+    /// A modifier typed for `M`'s `Entity`, `Details`, and `Place`, so chained
+    /// `.when(...)`, `.when_details(...)`, and `.when_place(...)` closures infer
+    /// their argument types without explicit annotations.
+    #[must_use]
+    pub fn for_model<M: 'static>() -> Self
+    where
+        Context: InfectionManager<M, Entity = E, Details = D, Place = R>,
+    {
+        Self::new()
     }
 
     /// Assign this modifier to a [`ModifierGroup`] (declared with
@@ -324,29 +293,6 @@ impl<E: Entity, D, R> TransmissionModifier<E, D, R> {
     #[must_use]
     pub fn clock_time(mut self, times: impl RangeBounds<f64>) -> Self {
         self.active = parse_time_range(times);
-        self
-    }
-
-    /// Limit the modifier to times since the person's current infection in
-    /// `times`, e.g. `.infection_time(1.0..6.0)`. Does not apply to uninfected
-    /// people. When set, `StepFn` and closure `elapsed` time are measured from
-    /// the start of `times` (or infection time if unbounded below).
-    ///
-    /// # Panics
-    ///
-    /// If any bound is negative or not finite, or if the start is after the end.
-    #[must_use]
-    pub fn infection_time(mut self, times: impl RangeBounds<f64>) -> Self {
-        let range = parse_time_range(times);
-        for bound in [range.0, range.1] {
-            if let Bound::Included(time) | Bound::Excluded(time) = bound {
-                assert!(
-                    time >= 0.0,
-                    "infection_time bound must be non-negative, got {time}"
-                );
-            }
-        }
-        self.active_infection = Some(range);
         self
     }
 
@@ -416,57 +362,13 @@ impl<E: Entity, D: 'static, R: 'static> TransmissionModifier<E, D, R> {
     /// Dynamic infectiousness factor in `[0, 1]` computed from `(context, person, elapsed)`.
     #[must_use]
     pub fn infectiousness_fn(
-        self,
-        f: impl Fn(&Context, EntityId<E>, f64) -> f64 + 'static,
-    ) -> Self {
-        self.infectiousness_fn_with_max(1.0, f)
-    }
-
-    /// Dynamic infectiousness factor in `[0, max]` computed from `(context, person, elapsed)`.
-    #[must_use]
-    pub fn infectiousness_fn_with_max(
         mut self,
-        max: f64,
         f: impl Fn(&Context, EntityId<E>, f64) -> f64 + 'static,
     ) -> Self {
-        assert!(
-            max.is_finite() && max >= 0.0,
-            "infectiousness modifier max must be finite and non-negative, got {max}"
-        );
         self.infectiousness = Some(Factor::checked_person_fn(
             "infectiousness",
-            max,
+            1.0,
             move |ctx, person, elapsed, _| f(ctx, person, elapsed),
-        ));
-        self
-    }
-
-    /// Dynamic infectiousness factor in `[0, 1]` computed from
-    /// `(context, person, elapsed, place)`. Only applies when a place is present.
-    #[must_use]
-    pub fn infectiousness_place_fn(
-        self,
-        f: impl Fn(&Context, EntityId<E>, f64, &R) -> f64 + 'static,
-    ) -> Self {
-        self.infectiousness_place_fn_with_max(1.0, f)
-    }
-
-    /// Dynamic infectiousness factor in `[0, max]` computed from
-    /// `(context, person, elapsed, place)`. Only applies when a place is present.
-    #[must_use]
-    pub fn infectiousness_place_fn_with_max(
-        mut self,
-        max: f64,
-        f: impl Fn(&Context, EntityId<E>, f64, &R) -> f64 + 'static,
-    ) -> Self {
-        assert!(
-            max.is_finite() && max >= 0.0,
-            "infectiousness modifier max must be finite and non-negative, got {max}"
-        );
-        self.infectiousness = Some(Factor::checked_place_fn(
-            "infectiousness",
-            max,
-            move |ctx, person, elapsed, _, place| f(ctx, person, elapsed, place),
         ));
         self
     }
@@ -489,18 +391,6 @@ impl<E: Entity, D: 'static, R: 'static> TransmissionModifier<E, D, R> {
             f64::INFINITY,
             f,
         ));
-        self
-    }
-
-    /// Dynamic susceptibility factor computed from
-    /// `(context, person, elapsed, details, place)`. Only applies when a place
-    /// is present.
-    #[must_use]
-    pub fn susceptibility_place_fn(
-        mut self,
-        f: impl Fn(&Context, EntityId<E>, f64, &D, &R) -> f64 + 'static,
-    ) -> Self {
-        self.susceptibility = Some(Factor::checked_place_fn("susceptibility", f64::INFINITY, f));
         self
     }
 }

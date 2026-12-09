@@ -295,6 +295,30 @@ impl<S: SettingKind> Itinerary<S> {
         }
         self
     }
+
+    /// Keep only setting kinds where `keep(setting)` returns `true`,
+    /// renormalizing their proportions to sum to 1.0. Returns `None` if no
+    /// positive proportion matches.
+    #[must_use]
+    pub fn restrict(mut self, mut keep: impl FnMut(S) -> bool) -> Option<Self> {
+        let mut total = 0.0;
+        for (index, ratio) in self.ratios.iter_mut().enumerate() {
+            if *ratio > 0.0 {
+                if keep(S::from_index(index)) {
+                    total += *ratio;
+                } else {
+                    *ratio = 0.0;
+                }
+            }
+        }
+        if total <= 0.0 {
+            return None;
+        }
+        for ratio in &mut self.ratios {
+            *ratio /= total;
+        }
+        Some(self)
+    }
 }
 
 type IndividualFn<S> = Box<dyn Fn(&Context, EntityId<<S as SettingKind>::Entity>) -> Itinerary<S>>;
@@ -364,8 +388,8 @@ impl<S: SettingKind> ItineraryAssignment<S> {
     }
 
     /// An itinerary per person. If the closure depends on external state that
-    /// changes mid-simulation, call
-    /// [`SettingsExt::refresh_setting_participation`] after changing that state.
+    /// changes mid-simulation, call [`SettingsExt::set_itinerary_assignment`]
+    /// again after changing that state so cached group participation recomputes.
     pub fn individual<F>(f: F) -> Self
     where
         F: Fn(&Context, EntityId<S::Entity>) -> Itinerary<S> + 'static,
@@ -749,6 +773,69 @@ impl<S: SettingKind> SettingsStore<S> {
                 .resize((person.0 + 1) * stride, Member::NONE);
         }
         &mut self.memberships[index]
+    }
+
+    /// First assigned group `person` is in for `setting` (active or inactive,
+    /// open or closed), if any.
+    fn first_assigned_group_of(&self, person: EntityId<S::Entity>, setting: S) -> Option<u32> {
+        let primary = self.member(person, setting);
+        if primary.group != NO_GROUP {
+            Some(primary.group)
+        } else {
+            self.kinds[setting.index()].population_group
+        }
+    }
+
+    /// Every assigned group `person` is in for `setting` (active or inactive,
+    /// open or closed).
+    fn assigned_groups_of(&self, person: EntityId<S::Entity>, setting: S) -> SmallVec<[u32; 2]> {
+        let mut result = SmallVec::new();
+        let primary = self.member(person, setting);
+        if primary.group == NO_GROUP {
+            if let Some(pop) = self.kinds[setting.index()].population_group {
+                result.push(pop);
+            }
+            return result;
+        }
+        result.push(primary.group);
+        if !self.extra_memberships.is_empty() {
+            let kind_idx = setting.index() as u8;
+            if let Some(extras) = self.extra_memberships.get(person) {
+                for extra in extras {
+                    if extra.kind == kind_idx {
+                        result.push(extra.member.group);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Whether `group_idx` is open and `person` is currently an active member.
+    fn is_member_active(&self, group_idx: u32, person: EntityId<S::Entity>) -> bool {
+        let record = self.group(group_idx);
+        if !record.active {
+            return false;
+        }
+        let setting = S::from_index(usize::from(record.kind));
+        let primary = self.member(person, setting);
+        if self.is_population_group(setting, group_idx) {
+            return primary.group == NO_GROUP;
+        }
+        if primary.group == group_idx {
+            return primary.is_active();
+        }
+        if !self.extra_memberships.is_empty() {
+            let kind_idx = setting.index() as u8;
+            if let Some(extras) = self.extra_memberships.get(person) {
+                return extras.iter().any(|extra| {
+                    extra.kind == kind_idx
+                        && extra.member.group == group_idx
+                        && extra.member.is_active()
+                });
+            }
+        }
+        false
     }
 
     /// First active open group `person` is in for `setting`, if any.
@@ -1681,11 +1768,6 @@ pub trait SettingsExt:
         &S::store(self).group(group.index).data
     }
 
-    /// Mutably borrow the data stored on `group`.
-    fn setting_group_data_mut<S: SettingKind>(&mut self, group: SettingGroupId<S>) -> &mut S::Data {
-        &mut S::store_mut(self).group_mut(group.index).data
-    }
-
     /// Every group of `setting`, in creation order.
     fn setting_groups<S: SettingKind>(&self, setting: S) -> Vec<SettingGroupId<S>> {
         let target = setting.index() as u8;
@@ -1929,6 +2011,41 @@ pub trait SettingsExt:
             .collect()
     }
 
+    /// `person`'s first assigned group of `setting`, even if `person` is
+    /// currently inactive in it or the group is closed.
+    fn assigned_setting_group<S: SettingKind>(
+        &self,
+        person: EntityId<S::Entity>,
+        setting: S,
+    ) -> Option<SettingGroupId<S>> {
+        S::store(self)
+            .first_assigned_group_of(person, setting)
+            .map(SettingGroupId::new)
+    }
+
+    /// Every group of `setting` assigned to `person`, including inactive
+    /// memberships and closed groups.
+    fn assigned_setting_groups<S: SettingKind>(
+        &self,
+        person: EntityId<S::Entity>,
+        setting: S,
+    ) -> Vec<SettingGroupId<S>> {
+        S::store(self)
+            .assigned_groups_of(person, setting)
+            .into_iter()
+            .map(SettingGroupId::new)
+            .collect()
+    }
+
+    /// Whether `group` is open and `person` is currently an active member of it.
+    fn is_setting_member_active<S: SettingKind>(
+        &self,
+        group: SettingGroupId<S>,
+        person: EntityId<S::Entity>,
+    ) -> bool {
+        S::store(self).is_member_active(group.index, person)
+    }
+
     /// Active member count of `group` now (0 if `group` is closed).
     fn setting_group_size<S: SettingKind>(&self, group: SettingGroupId<S>) -> usize {
         let store = S::store(self);
@@ -1968,14 +2085,6 @@ pub trait SettingsExt:
         }
     }
 
-    /// Clear cached group participation totals so they recompute on next read.
-    /// Only needed when an [`ItineraryAssignment::individual`] closure depends
-    /// on external state that changes mid-simulation without calling
-    /// [`set_itinerary_assignment`](Self::set_itinerary_assignment).
-    fn refresh_setting_participation<S: SettingKind>(&mut self) {
-        S::store_mut(self).invalidate_all_participation();
-    }
-
     /// `person`'s own itinerary, overriding the assignment. It also marks them
     /// inactive in every list group whose kind it gives no share, until the
     /// override is cleared or replaced. A population group is unaffected.
@@ -2005,17 +2114,6 @@ pub trait SettingsExt:
     /// `person`'s itinerary: their own, else the assignment's, else `None`.
     fn itinerary<S: SettingKind>(&self, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
         S::store(self).itinerary(self.as_ref(), person)
-    }
-
-    /// Effective present size `P_g = sum_{m in g} pi_{m, g}` of `group` now
-    /// (0.0 if closed or no active members have an itinerary).
-    fn setting_group_effective_size<S: SettingKind>(&self, group: SettingGroupId<S>) -> f64 {
-        let group_idx = group.index;
-        let store = S::store(self);
-        let setting = S::from_index(usize::from(store.group(group_idx).kind));
-        store
-            .group_participation(self.as_ref(), setting, group_idx)
-            .total
     }
 
     /// `person`'s normalized effective share `pi_{person, group}` in `group`
@@ -2287,6 +2385,14 @@ mod tests {
             context.add_setting_member(home, p);
         }
         home
+    }
+
+    fn group_effective_size<S: SettingKind>(context: &Context, group: SettingGroupId<S>) -> f64 {
+        let store = S::store(context);
+        let setting = S::from_index(usize::from(store.group(group.index).kind));
+        store
+            .group_participation(context, setting, group.index)
+            .total
     }
 
     #[test]
@@ -3189,9 +3295,10 @@ mod tests {
                 label: "North High".into(),
             },
         );
-        let office =
-            context.create_setting_group(TaggedPlace::Workplace, TaggedPlaceData::default());
-        context.setting_group_data_mut(office).label = "HQ".into();
+        let office = context.create_setting_group(
+            TaggedPlace::Workplace,
+            TaggedPlaceData { label: "HQ".into() },
+        );
 
         assert_eq!(context.setting_group_data(north).label, "North High");
         assert_eq!(context.setting_group_data(office).label, "HQ");
@@ -3372,40 +3479,34 @@ mod tests {
         }));
 
         // Prime all caches.
-        let initial_work = context.setting_group_effective_size(work);
-        let initial_comm = context.setting_group_effective_size(community);
-        assert!((context.setting_group_effective_size(home) - 0.4).abs() < 1e-12);
+        let initial_work = group_effective_size(&context, work);
+        let initial_comm = group_effective_size(&context, community);
+        assert!((group_effective_size(&context, home) - 0.4).abs() < 1e-12);
 
         // Changing AgeGroup updates every group synchronously (no execute() needed).
         context.set_property(people[0], AgeGroup::Child);
-        assert!((context.setting_group_effective_size(home) - 0.9).abs() < 1e-12);
-        assert!((context.setting_group_effective_size(work) - (initial_work - 0.4)).abs() < 1e-12);
-        assert!(
-            (context.setting_group_effective_size(community) - (initial_comm - 0.1)).abs() < 1e-12
-        );
+        assert!((group_effective_size(&context, home) - 0.9).abs() < 1e-12);
+        assert!((group_effective_size(&context, work) - (initial_work - 0.4)).abs() < 1e-12);
+        assert!((group_effective_size(&context, community) - (initial_comm - 0.1)).abs() < 1e-12);
 
         // Immediately overriding itinerary right after set_property must apply the exact delta
         // from Child's shares, not corrupt totals with a stale deferred event.
         context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
-        assert!((context.setting_group_effective_size(home) - 1.2).abs() < 1e-12);
-        assert!((context.setting_group_effective_size(work) - (initial_work - 0.5)).abs() < 1e-12);
-        assert!(
-            (context.setting_group_effective_size(community) - (initial_comm - 0.3)).abs() < 1e-12
-        );
+        assert!((group_effective_size(&context, home) - 1.2).abs() < 1e-12);
+        assert!((group_effective_size(&context, work) - (initial_work - 0.5)).abs() < 1e-12);
+        assert!((group_effective_size(&context, community) - (initial_comm - 0.3)).abs() < 1e-12);
 
         // Clearing the override restores Child's shares cleanly.
         context.clear_itinerary_override::<Setting>(people[0]);
-        assert!((context.setting_group_effective_size(home) - 0.9).abs() < 1e-12);
-        assert!((context.setting_group_effective_size(work) - (initial_work - 0.4)).abs() < 1e-12);
-        assert!(
-            (context.setting_group_effective_size(community) - (initial_comm - 0.1)).abs() < 1e-12
-        );
+        assert!((group_effective_size(&context, home) - 0.9).abs() < 1e-12);
+        assert!((group_effective_size(&context, work) - (initial_work - 0.4)).abs() < 1e-12);
+        assert!((group_effective_size(&context, community) - (initial_comm - 0.1)).abs() < 1e-12);
 
         // Switching away from by_property cleanly unsubscribes the old hook.
         context.set_itinerary_assignment(Itinerary::new([(WORK, 1.0)]));
-        assert!((context.setting_group_effective_size(work) - 25.0).abs() < 1e-12);
+        assert!((group_effective_size(&context, work) - 25.0).abs() < 1e-12);
         context.set_property(people[0], AgeGroup::Adult);
-        assert!((context.setting_group_effective_size(work) - 25.0).abs() < 1e-12);
+        assert!((group_effective_size(&context, work) - 25.0).abs() < 1e-12);
     }
 
     #[test]
@@ -3453,8 +3554,8 @@ mod tests {
         // 2. Large list group (rejection path): p2 (share 0.7) vs p1 (share 0.1) -> 7:1 ratio.
         let mut p1_work = 0usize;
         let mut p2_work = 0usize;
-        let work_other_total = context.setting_group_effective_size(work)
-            - context.setting_member_share(people[0], work);
+        let work_other_total =
+            group_effective_size(&context, work) - context.setting_member_share(people[0], work);
         for _ in 0..draws {
             let contact = context.sample_setting_contact(people[0], work).unwrap();
             if contact == people[1] {
@@ -3479,7 +3580,7 @@ mod tests {
         // 3. Population group (rejection path) + add_entity invalidation after caching.
         let newcomer = context.add_entity(Person).unwrap();
         context.override_itinerary(newcomer, Itinerary::new([(COMMUNITY, 1.0)]));
-        let comm_other_total = context.setting_group_effective_size(community)
+        let comm_other_total = group_effective_size(&context, community)
             - context.setting_member_share(people[0], community);
         let expected_newcomer = 1.0 / comm_other_total;
         let mut newcomer_hits = 0usize;
@@ -3524,7 +3625,7 @@ mod tests {
                 Some(people[1])
             );
         }
-        assert!(context.setting_group_effective_size(home) > 38.0);
+        assert!(group_effective_size(&context, home) > 38.0);
     }
 
     #[test]
@@ -3543,8 +3644,8 @@ mod tests {
         ]));
 
         // Prime all caches.
-        let home_open = context.setting_group_effective_size(home);
-        let comm_open = context.setting_group_effective_size(community);
+        let home_open = group_effective_size(&context, home);
+        let comm_open = group_effective_size(&context, community);
         assert!((home_open - 0.5).abs() < 1e-12);
         // p0, p1 have 0.25 community; p2..p25 (23 people) have 0.25 / 0.75 = 1/3 community.
         let expected_comm_open = 2.0 * 0.25 + 23.0 / 3.0;
@@ -3552,17 +3653,16 @@ mod tests {
 
         // Close large work group: p0, p1 jump to 0.5 home / 0.5 community; p2..p25 jump to 1.0 comm.
         context.set_setting_group_active(work, false);
-        assert_eq!(context.setting_group_effective_size(work), 0.0);
-        assert!((context.setting_group_effective_size(home) - 1.0).abs() < 1e-12);
-        assert!((context.setting_group_effective_size(community) - 24.0).abs() < 1e-12);
+        assert_eq!(group_effective_size(&context, work), 0.0);
+        assert!((group_effective_size(&context, home) - 1.0).abs() < 1e-12);
+        assert!((group_effective_size(&context, community) - 24.0).abs() < 1e-12);
 
         // Reopen work group: all effective sizes return to their exact open values.
         context.set_setting_group_active(work, true);
-        assert!((context.setting_group_effective_size(home) - home_open).abs() < 1e-12);
-        assert!((context.setting_group_effective_size(community) - comm_open).abs() < 1e-12);
+        assert!((group_effective_size(&context, home) - home_open).abs() < 1e-12);
+        assert!((group_effective_size(&context, community) - comm_open).abs() < 1e-12);
         assert!(
-            (context.setting_group_effective_size(work) - (2.0 * 0.5 + 23.0 * (2.0 / 3.0))).abs()
-                < 1e-12
+            (group_effective_size(&context, work) - (2.0 * 0.5 + 23.0 * (2.0 / 3.0))).abs() < 1e-12
         );
     }
 
@@ -3725,8 +3825,6 @@ mod tests {
                                     a
                                 }
                             });
-                            // External/individual closures may read mutated properties; refresh after switching.
-                            context.refresh_setting_participation::<Setting>();
                         }
                     }
                 }
@@ -3737,7 +3835,7 @@ mod tests {
                 }
             }
 
-            // If currently in individual-closure mode and step mutated AgeGroup, refresh cache as documented.
+            // If currently in individual-closure mode and step mutated AgeGroup, invalidate cache as documented.
             let store_ref = Setting::store(&context);
             let is_individual_without_hook = store_ref.unsubscribe_assignment.is_none()
                 && matches!(
@@ -3745,7 +3843,7 @@ mod tests {
                     Some(super::Assign::Individual(_))
                 );
             if is_individual_without_hook && (75..=89).contains(&op) {
-                context.refresh_setting_participation::<Setting>();
+                Setting::store_mut(&mut context).invalidate_all_participation();
             }
 
             // Verify EVERY group and EVERY person against a brute-force oracle!
@@ -3838,7 +3936,7 @@ mod tests {
 
                 let (_, group, _) = all_groups[rng.random_range(0..all_groups.len())];
                 let my_share = context.setting_member_share(p, group);
-                let other_total = context.setting_group_effective_size(group) - my_share;
+                let other_total = group_effective_size(&context, group) - my_share;
                 let contact = context.sample_setting_contact(p, group);
                 if other_total > 1e-9 {
                     let c = contact.unwrap_or_else(|| {
@@ -3854,5 +3952,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn assigned_setting_groups_and_member_activity() {
+        let (mut context, people) = context_with(2);
+        let person = people[0];
+        let bystander = people[1];
+        let home_a = context.create_setting_group(HOME, ());
+        let work_a = context.create_setting_group(WORK, ());
+        let work_b = context.create_setting_group(WORK, ());
+        let pop_community = context.create_population_setting_group(COMMUNITY, ());
+
+        context.add_setting_member(home_a, person);
+        context.add_setting_member_weighted(work_a, person, 2.0);
+        context.add_setting_member_weighted(work_b, person, 1.0);
+
+        assert_eq!(context.assigned_setting_group(person, HOME), Some(home_a));
+        assert_eq!(
+            context.assigned_setting_groups(person, WORK),
+            vec![work_a, work_b]
+        );
+        assert_eq!(
+            context.assigned_setting_group(person, COMMUNITY),
+            Some(pop_community)
+        );
+        assert!(context.is_setting_member_active(home_a, person));
+        assert!(context.is_setting_member_active(work_a, person));
+        assert!(context.is_setting_member_active(work_b, person));
+        assert!(context.is_setting_member_active(pop_community, person));
+        assert!(!context.is_setting_member_active(home_a, bystander));
+
+        // Deactivating a list member hides it from active queries while keeping it assigned.
+        context.set_setting_member_active(work_a, person, false);
+        assert!(!context.is_setting_member_active(work_a, person));
+        assert_eq!(context.setting_groups_of(person, WORK), vec![work_b]);
+        assert_eq!(
+            context.assigned_setting_groups(person, WORK),
+            vec![work_a, work_b]
+        );
+        assert_eq!(context.assigned_setting_group(person, WORK), Some(work_a));
+
+        // Closing a group marks members inactive while preserving assignment.
+        context.set_setting_group_active(home_a, false);
+        assert!(!context.is_setting_member_active(home_a, person));
+        assert_eq!(context.setting_group(person, HOME), None);
+        assert_eq!(context.assigned_setting_group(person, HOME), Some(home_a));
+
+        context.set_setting_group_active(pop_community, false);
+        assert!(!context.is_setting_member_active(pop_community, person));
+        assert_eq!(context.setting_group(person, COMMUNITY), None);
+        assert_eq!(
+            context.assigned_setting_group(person, COMMUNITY),
+            Some(pop_community)
+        );
+
+        // Reopening and reactivating restores activity.
+        context.set_setting_group_active(home_a, true);
+        context.set_setting_member_active(work_a, person, true);
+        assert!(context.is_setting_member_active(home_a, person));
+        assert!(context.is_setting_member_active(work_a, person));
+
+        // Removing a member clears both active and assigned status.
+        assert!(context.remove_setting_member(work_b, person));
+        assert!(!context.is_setting_member_active(work_b, person));
+        assert_eq!(context.assigned_setting_groups(person, WORK), vec![work_a]);
+    }
+
+    #[test]
+    fn itinerary_restrict_normalizes_and_handles_empty() {
+        let base = Itinerary::new([(HOME, 0.25), (WORK, 0.25), (COMMUNITY, 0.5)]);
+
+        // Restricting to Home + Work normalizes 0.25:0.25 -> 0.5:0.5.
+        let filtered = base.restrict(|setting| setting != COMMUNITY).unwrap();
+        assert!((filtered.ratio(HOME) - 0.5).abs() < 1e-12);
+        assert!((filtered.ratio(WORK) - 0.5).abs() < 1e-12);
+        assert_eq!(filtered.ratio(COMMUNITY), 0.0);
+
+        // Redirecting Community after restricting leaves Home/Work unchanged.
+        let redirected = filtered.redirect(COMMUNITY, [(HOME, 1.0)]);
+        assert!((redirected.ratio(HOME) - 0.5).abs() < 1e-12);
+        assert!((redirected.ratio(WORK) - 0.5).abs() < 1e-12);
+
+        // Restricting to no matching entries returns None.
+        assert_eq!(base.restrict(|_| false), None);
     }
 }

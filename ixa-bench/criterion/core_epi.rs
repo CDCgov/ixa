@@ -368,13 +368,17 @@ fn with_high_cardinality_zones(seed: u64) -> Context {
     InfectionManager::<PolicySettings>::set_policy(
         &mut context,
         ZonePlacePolicy,
-        TransmissionModifier::new()
-            .infectiousness_place_fn(move |ctx, _person, _elapsed, &(setting, group)| {
-                if setting != household {
-                    return 1.0;
-                }
-                ctx.setting_group_data::<Setting>(group)
+        TransmissionModifier::for_model::<PolicySettings>()
+            .infectiousness_fn(|ctx, person, _elapsed| {
+                ctx.get_property::<Person, HomeZone>(person)
+                    .0
                     .map_or(1.0, |zone| effective_zone_factor(ctx, zone))
+            })
+            .when_place(move |ctx, _person, &(setting, group)| {
+                setting == household
+                    && ctx
+                        .setting_group_data::<Setting>(group)
+                        .is_some_and(|zone| ctx.hierarchy_contains(country, zone))
             })
             .susceptibility_fn(|ctx, person, _elapsed, _details| {
                 ctx.get_property::<Person, HomeZone>(person)

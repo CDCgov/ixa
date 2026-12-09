@@ -319,17 +319,6 @@ impl<'a> ActiveModifiers<'a> {
         self.values().product()
     }
 
-    /// Product of every active factor except those of `kind` (`1.0` if none).
-    #[inline]
-    pub fn product_without<K: ModifierKind>(&self, kind: K) -> f64 {
-        let key = kind.key();
-        self.entries
-            .iter()
-            .filter(|&&(entry_key, _)| entry_key != key)
-            .map(|&(_, factor)| factor)
-            .product()
-    }
-
     /// Smallest active factor (`1.0` if empty).
     #[inline]
     pub fn min(&self) -> f64 {
@@ -340,13 +329,6 @@ impl<'a> ActiveModifiers<'a> {
     #[inline]
     pub fn max(&self) -> f64 {
         self.values().reduce(f64::max).unwrap_or(1.0)
-    }
-
-    /// Additive reduction: `(1.0 - sum(1.0 - factor)).max(0.0)`.
-    #[inline]
-    pub fn additive_reduction(&self) -> f64 {
-        let reduction: f64 = self.values().map(|factor| 1.0 - factor).sum();
-        (1.0 - reduction).max(0.0)
     }
 }
 

@@ -464,13 +464,7 @@ fn attempts_follow_infectiousness_modifiers_through_every_kind_of_change() {
                 ctx,
                 person,
                 Wave,
-                TransmissionModifier::new().infectiousness_fn_with_max(3.0, |_, _, elapsed| {
-                    if elapsed < 5.0 {
-                        1.0
-                    } else {
-                        3.0
-                    }
-                }),
+                TransmissionModifier::new().infectiousness(StepFn::new(1.0).step_at(5.0, 3.0)),
             );
         });
         context.add_plan(120.0, Context::shutdown);
@@ -2212,7 +2206,7 @@ fn attempts_follow_population_modifiers_through_every_kind_of_change() {
             InfectionManager::<Counting>::set_policy(
                 ctx,
                 Surge,
-                TransmissionModifier::new().infectiousness_fn_with_max(3.0, |_, _, _| 3.0),
+                TransmissionModifier::new().infectiousness(3.0),
             );
         });
         context.add_plan(40.0, |ctx| {

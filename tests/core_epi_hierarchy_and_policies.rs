@@ -3,8 +3,8 @@
 //! - Native weighted many-to-many setting memberships (`add_setting_member_weighted`),
 //!   O(1) group closures (`set_setting_group_active`), and `Itinerary::redirect`
 //! - `Place`, `set_modifier`, `set_policy`, and `define_modifier_group!` with
-//!   `.clock_time(...)`, `.infection_time(...)`, constant and `StepFn` factors,
-//!   `.when(...)`, and `.when_place(...)`
+//!   `.clock_time(...)`, constant and `StepFn` factors, `.when(...)`, and
+//!   `.when_place(...)`
 
 use std::collections::HashSet;
 
@@ -591,9 +591,20 @@ fn transmission_modifiers_match_attributes_places_hierarchies_and_infection_time
 
     w.context.set_policy(
         VaccinatedInfectionPolicy,
-        TransmissionModifier::new()
-            .infectiousness(StepFn::new(0.5).step_at(2.0, 0.25))
-            .infection_time(1.0..5.0)
+        TransmissionModifier::for_model::<HybridModel>()
+            .infectiousness_fn(|ctx, person, _| {
+                let Some(infected_at) = ctx.infection_time(person) else {
+                    return 1.0;
+                };
+                let age = ctx.get_current_time() - infected_at;
+                if (1.0..3.0).contains(&age) {
+                    0.5
+                } else if (3.0..5.0).contains(&age) {
+                    0.25
+                } else {
+                    1.0
+                }
+            })
             .when(|ctx, person| ctx.get_property::<Person, Vaccinated>(person).0),
     );
 
@@ -677,56 +688,24 @@ fn per_zone_non_copy_step_fn_inherits_across_dag_in_o1() {
         Some(StepFn::new(0.8).step_at(10.0, 0.5));
     w.context.node_data_mut(w.district_m).mask_factor = Some(StepFn::new(0.25));
 
-    w.context.set_policy(
-        ZoneStepPolicy,
-        TransmissionModifier::new().infectiousness_place_fn(|ctx, _person, _elapsed, place| {
-            let HybridPlace::Setting(_, group) = place else {
-                return 1.0;
-            };
-            let Some(zone) = ctx.setting_group_data(*group).zone else {
-                return 1.0;
-            };
-            let now = ctx.get_current_time();
-            ctx.ancestors(zone)
-                .find_map(|z| ctx.node_data(z).mask_factor.as_ref().map(|s| s.at(now)))
-                .unwrap_or(1.0)
-        }),
-    );
+    let effective_zone_factor = |ctx: &Context, zone: ZoneId| {
+        let now = ctx.get_current_time();
+        ctx.ancestors(zone)
+            .find_map(|z| ctx.node_data(z).mask_factor.as_ref().map(|s| s.at(now)))
+            .unwrap_or(1.0)
+    };
 
-    let at_school_a = HybridPlace::Setting(Setting::School, w.school_a);
-    let at_school_b = HybridPlace::Setting(Setting::School, w.school_b);
-    let at_home = HybridPlace::Household(w.county_q);
+    assert!((effective_zone_factor(&w.context, w.school_a_zone) - 0.8).abs() < 1e-12);
+    assert!((effective_zone_factor(&w.context, w.school_b_zone) - 0.25).abs() < 1e-12);
 
-    assert!(
-        (w.context
-            .infectiousness_multiplier_at(w.student, &at_school_a)
-            - 0.8)
-            .abs()
-            < 1e-12
-    );
-    assert!(
-        (w.context
-            .infectiousness_multiplier_at(w.supply_teacher, &at_school_b)
-            - 0.25)
-            .abs()
-            < 1e-12
-    );
-    assert!((w.context.infectiousness_multiplier_at(w.student, &at_home) - 1.0).abs() < 1e-12);
-
-    let student = w.student;
+    let school_a_zone = w.school_a_zone;
     w.context.add_plan(15.0, move |ctx| {
-        assert!((ctx.infectiousness_multiplier_at(student, &at_school_a) - 0.5).abs() < 1e-12);
+        assert!((effective_zone_factor(ctx, school_a_zone) - 0.5).abs() < 1e-12);
     });
     w.context.execute();
 
     w.context.node_data_mut(w.school_a_zone).mask_factor = Some(StepFn::new(0.3));
-    assert!(
-        (w.context
-            .infectiousness_multiplier_at(w.student, &at_school_a)
-            - 0.3)
-            .abs()
-            < 1e-12
-    );
+    assert!((effective_zone_factor(&w.context, w.school_a_zone) - 0.3).abs() < 1e-12);
 }
 
 #[test]
@@ -956,6 +935,38 @@ fn modifier_groups_resolve_overlapping_regions_by_priority_min_or_custom_rule() 
         (w.context
             .susceptibility_multiplier_at(w.student, &(), &at_workplace_q)
             - 0.7)
+            .abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn for_model_modifier_infers_place_without_annotations() {
+    let mut w = build_world();
+    let school_a = w.school_a;
+
+    // Built outside set_policy with no explicit closure parameter types.
+    let modifier = TransmissionModifier::for_model::<HybridModel>()
+        .infectiousness(0.3)
+        .when_place(move |_ctx, _person, place| {
+            matches!(place, HybridPlace::Setting(Setting::School, g) if *g == school_a)
+        });
+
+    w.context.set_policy(DistrictPolicy, modifier);
+
+    let at_school_a = HybridPlace::Setting(Setting::School, w.school_a);
+    let at_school_b = HybridPlace::Setting(Setting::School, w.school_b);
+    assert!(
+        (w.context
+            .infectiousness_multiplier_at(w.student, &at_school_a)
+            - 0.3)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (w.context
+            .infectiousness_multiplier_at(w.student, &at_school_b)
+            - 1.0)
             .abs()
             < 1e-12
     );

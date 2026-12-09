@@ -231,13 +231,6 @@ impl<H: Hierarchy> HierarchyStore<H> {
         self.children[parent.0].push(child);
         true
     }
-
-    fn remove_child_link(&mut self, parent_idx: u32, child: EntityId<H>) {
-        let siblings = &mut self.children[parent_idx as usize];
-        if let Some(pos) = siblings.iter().position(|&id| id == child) {
-            siblings.swap_remove(pos);
-        }
-    }
 }
 
 enum AncestorsInner<H: Hierarchy> {
@@ -349,81 +342,6 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt + AsRef<Context>
         H::store(self).parents_of(node).into_vec()
     }
 
-    /// Add `parent` as a parent of `child`. Returns `true` if newly added.
-    ///
-    /// # Panics
-    ///
-    /// If `parent` is `child` itself or a descendant of `child`.
-    fn add_parent<H: Hierarchy>(&mut self, child: EntityId<H>, parent: EntityId<H>) -> bool {
-        let store = H::store_mut(self);
-        assert!(
-            !store.contains(child, parent),
-            "adding parent {parent:?} to {child:?} would create a cycle"
-        );
-        store.add_parent_unchecked(child, parent)
-    }
-
-    /// Remove `parent` from `child`'s parents. Returns `true` if present.
-    fn remove_parent<H: Hierarchy>(&mut self, child: EntityId<H>, parent: EntityId<H>) -> bool {
-        let store = H::store_mut(self);
-        let child_idx = child.0 as u32;
-        let parent_idx = parent.0 as u32;
-        if store.parent_index(child) == parent_idx {
-            let promoted = store
-                .extra_parents
-                .get_mut(&child_idx)
-                .and_then(|extra| (!extra.is_empty()).then(|| extra.remove(0)));
-            if let Some(extra) = store.extra_parents.get(&child_idx) {
-                if extra.is_empty() {
-                    store.extra_parents.remove(&child_idx);
-                }
-            }
-            store.parents[child.0] = promoted.unwrap_or(NO_PARENT);
-            store.remove_child_link(parent_idx, child);
-            return true;
-        }
-        if let Some(extra) = store.extra_parents.get_mut(&child_idx) {
-            if let Some(pos) = extra.iter().position(|&id| id == parent_idx) {
-                extra.remove(pos);
-                if extra.is_empty() {
-                    store.extra_parents.remove(&child_idx);
-                }
-                store.remove_child_link(parent_idx, child);
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Replace all of `child`'s parents with `parent` (`None` to make it a root).
-    ///
-    /// # Panics
-    ///
-    /// If `parent` is `child` itself or a descendant of `child`.
-    fn set_parent<H: Hierarchy>(&mut self, child: EntityId<H>, parent: Option<EntityId<H>>) {
-        let store = H::store_mut(self);
-        if let Some(parent_id) = parent {
-            assert!(
-                !store.contains(child, parent_id),
-                "setting parent of {child:?} to {parent_id:?} would create a cycle"
-            );
-        }
-        let child_idx = child.0 as u32;
-        let old_primary = store.parent_index(child);
-        if old_primary != NO_PARENT {
-            store.remove_child_link(old_primary, child);
-            store.parents[child.0] = NO_PARENT;
-        }
-        if let Some(old_extras) = store.extra_parents.remove(&child_idx) {
-            for old_parent in old_extras {
-                store.remove_child_link(old_parent, child);
-            }
-        }
-        if let Some(new_id) = parent {
-            store.add_parent_unchecked(child, new_id);
-        }
-    }
-
     /// Iterator over `node` and all its ancestors (starting with `node` itself).
     #[inline]
     fn ancestors<H: Hierarchy>(&self, node: EntityId<H>) -> Ancestors<'_, H> {
@@ -446,17 +364,6 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt + AsRef<Context>
     #[inline]
     fn hierarchy_contains<H: Hierarchy>(&self, ancestor: EntityId<H>, node: EntityId<H>) -> bool {
         H::store(self).contains(ancestor, node)
-    }
-
-    /// First node in `ancestors(node)` (starting with `node` itself) for which
-    /// `predicate` returns `true`.
-    fn find_ancestor<H: Hierarchy>(
-        &self,
-        node: EntityId<H>,
-        mut predicate: impl FnMut(&Context, EntityId<H>) -> bool,
-    ) -> Option<EntityId<H>> {
-        let context: &Context = self.as_ref();
-        self.ancestors(node).find(|&id| predicate(context, id))
     }
 
     /// Direct children of `parent` as a borrowed slice.
@@ -561,6 +468,13 @@ impl<K: Eq + Hash, V: Copy> IdRegistry<K, V> {
         id
     }
 
+    /// Insert or replace the ID for `key`, returning any previous ID. Useful
+    /// when the registry lives inside a `Context` data plugin and the ID is
+    /// created before borrowing the plugin mutably.
+    pub fn insert(&mut self, key: K, id: V) -> Option<V> {
+        self.map.insert(key, id)
+    }
+
     /// Look up the ID for `key`, if created.
     pub fn get<Q>(&self, key: &Q) -> Option<V>
     where
@@ -568,6 +482,15 @@ impl<K: Eq + Hash, V: Copy> IdRegistry<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.map.get(key).copied()
+    }
+
+    /// Whether `key` is present in the registry.
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.contains_key(key)
     }
 
     #[must_use]
@@ -658,8 +581,9 @@ mod tests {
         assert!(context.hierarchy_contains(block, block));
         assert!(!context.hierarchy_contains(county, state));
 
-        let found_state =
-            context.find_ancestor(block, |ctx, id| ctx.node_data(id).level == AreaLevel::State);
+        let found_state = context
+            .ancestors(block)
+            .find(|&id| context.node_data(id).level == AreaLevel::State);
         assert_eq!(found_state, Some(state));
         assert_eq!(context.children(state), &[county]);
         assert_eq!(context.subtree(state), vec![state, county, tract, block]);
@@ -667,62 +591,6 @@ mod tests {
         // Node IDs are ordinary EntityIds, so networks and EntityMaps work directly.
         context.add_edge_bidi(Travel, state, county, 0.2).unwrap();
         assert_eq!(context.get_degree(Travel, state), 1);
-    }
-
-    #[test]
-    fn reparenting_updates_children_and_rejects_cycles() {
-        let mut context = Context::new();
-        let root_a = context.add_node(
-            Area,
-            None,
-            AreaInfo {
-                name: "A".into(),
-                level: AreaLevel::State,
-            },
-        );
-        let root_b = context.add_node(
-            Area,
-            None,
-            AreaInfo {
-                name: "B".into(),
-                level: AreaLevel::State,
-            },
-        );
-        let child = context.add_node(
-            Area,
-            Some(root_a),
-            AreaInfo {
-                name: "C".into(),
-                level: AreaLevel::County,
-            },
-        );
-        assert_eq!(context.children(root_a), &[child]);
-        context.set_parent(child, Some(root_b));
-        assert!(context.children(root_a).is_empty());
-        assert_eq!(context.children(root_b), &[child]);
-    }
-
-    #[test]
-    #[should_panic(expected = "would create a cycle")]
-    fn set_parent_rejects_cycles() {
-        let mut context = Context::new();
-        let parent = context.add_node(
-            Area,
-            None,
-            AreaInfo {
-                name: "P".into(),
-                level: AreaLevel::State,
-            },
-        );
-        let child = context.add_node(
-            Area,
-            Some(parent),
-            AreaInfo {
-                name: "C".into(),
-                level: AreaLevel::County,
-            },
-        );
-        context.set_parent(parent, Some(child));
     }
 
     #[test]
@@ -849,11 +717,40 @@ mod tests {
                 school_c
             ]
         );
+    }
 
-        // Removing the primary parent promotes the remaining parent cleanly.
-        assert!(context.remove_parent(district_n, county_q));
-        assert!(!context.hierarchy_contains(county_q, school_a));
-        assert!(context.hierarchy_contains(health_zone_k, school_a));
-        assert_eq!(context.parents_of(district_n).as_slice(), &[health_zone_k]);
+    #[test]
+    fn id_registry_insert_and_contains_key() {
+        define_data_plugin!(
+            TestRegionRegistryPlugin,
+            IdRegistry<String, AreaId>,
+            IdRegistry::new()
+        );
+
+        let mut context = Context::new();
+        let node_a = context.add_node(
+            Area,
+            None,
+            AreaInfo {
+                name: "A".into(),
+                level: AreaLevel::State,
+            },
+        );
+        let node_b = context.add_node(
+            Area,
+            None,
+            AreaInfo {
+                name: "B".into(),
+                level: AreaLevel::State,
+            },
+        );
+
+        let registry = context.get_data_mut(TestRegionRegistryPlugin);
+        assert!(!registry.contains_key("A"));
+        assert_eq!(registry.insert("A".to_string(), node_a), None);
+        assert!(registry.contains_key("A"));
+        assert_eq!(registry.get("A"), Some(node_a));
+        assert_eq!(registry.insert("A".to_string(), node_b), Some(node_a));
+        assert_eq!(registry.get("A"), Some(node_b));
     }
 }

@@ -2,8 +2,8 @@
 //! - Hybrid settings + household network thinning
 //! - Weighted many-to-many settings (fixed vs. changing loop paths)
 //! - O(1) school closures and reopenings mid-infection without reforecast
-//! - Overlapping `define_modifier_group!` priority rules, `.infection_time(...)`
-//!   `StepFn` modifiers, and infectiousness bounds dropping mid-infection
+//! - Overlapping `define_modifier_group!` priority rules, infection-age gating
+//!   via `ctx.infection_time(...)`, and infectiousness bounds dropping mid-infection
 
 use ixa::core_epi::prelude::*;
 use ixa::prelude::*;
@@ -375,13 +375,26 @@ fn hybrid_nhpp_rates_match_exact_household_and_weighted_setting_integrals() {
             .when_place(move |ctx, _, place| in_zone(ctx, place, central_health)),
     );
 
-    // Infection-time StepFn: [10, 20) -> 0.5, [20, 30) -> 0.25, else 1.0.
+    // Infection-age dynamic factor: [10, 20) -> 0.5, [20, 30) -> 0.25, else 1.0.
     InfectionManager::<RateAuditHybrid>::set_policy(
         &mut context,
         VaccinatedInfectionPolicy,
         TransmissionModifier::new()
-            .infectiousness(StepFn::new(0.5).step_at(10.0, 0.25))
-            .infection_time(10.0..30.0)
+            .infectiousness_fn(|ctx, person, _| {
+                let Some(infected_at) =
+                    InfectionManager::<RateAuditHybrid>::infection_time(ctx, person)
+                else {
+                    return 1.0;
+                };
+                let age = ctx.get_current_time() - infected_at;
+                if (10.0..20.0).contains(&age) {
+                    0.5
+                } else if (20.0..30.0).contains(&age) {
+                    0.25
+                } else {
+                    1.0
+                }
+            })
             .when(|ctx, person| ctx.get_property::<Person, Vaccinated>(person).0),
     );
 

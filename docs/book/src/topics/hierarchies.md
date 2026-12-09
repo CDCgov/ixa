@@ -142,9 +142,9 @@ assert!(context.hierarchy_contains(marion_county, lincoln_high));
 assert!(context.hierarchy_contains(central_health, lincoln_high));
 
 // 2. Find the county that contains Lincoln High.
-let county = context.find_ancestor(lincoln_high, |ctx, zone| {
-    ctx.node_data(zone).kind == ZoneKind::County
-});
+let county = context
+    .ancestors(lincoln_high)
+    .find(|&zone| context.node_data(zone).kind == ZoneKind::County);
 assert_eq!(county, Some(marion_county));
 
 // 3. Inherit a value from the nearest parent that sets one (Central Health District).
@@ -212,7 +212,8 @@ let marion = counties.get_or_create(&mut context, (Some(state), "18097".into()),
 ```
 
 `IdRegistry` works for setting groups too (for example, looking up a household
-ID by string key with `get_or_create_ref`).
+ID by string key with `get_or_create_ref`), and supports `insert` / `contains_key`
+when kept in a `Context` data plugin.
 
 ## Quick reference
 
@@ -222,11 +223,7 @@ ID by string key with `get_or_create_ref`).
 | `node_data(node)` / `node_data_mut(node)` | Reads or updates the data stored on `node` |
 | `parent_of(node)` | Returns the first direct parent of `node`, or `None` if it is a top-level node |
 | `parents_of(node)` | Returns all direct parents of `node` |
-| `set_parent(child, parent)` | Replaces `child`'s parents with `parent` (errors if it would create a loop) |
-| `add_parent(child, parent)` | Adds another parent to `child` (errors if it would create a loop) |
-| `remove_parent(child, parent)` | Removes `parent` from `child` |
 | `ancestors(node)` | Walks `node` and all of its parents, grandparents, and so on |
 | `hierarchy_contains(ancestor, node)` | Returns `true` if `node` is inside `ancestor` (or equal to it) |
-| `find_ancestor(node, check)` | Finds the first ancestor matching `check` |
 | `children(parent)` | Returns the direct children of `parent` |
 | `subtree(root)` | Returns `root` and every node underneath it |

@@ -102,13 +102,11 @@ let home = households.get_or_create_ref(&mut context, "HH001", |ctx| {
 });
 context.add_setting_member(home, person);
 
-// Read or update group data, size, effective size, or member multiplier:
+// Read group data, size, member share, or member multiplier:
 let zone = context.setting_group_data(lincoln_high).zone;
 let size = context.setting_group_size(home);
-let effective_size = context.setting_group_effective_size(home);
 let share = context.setting_member_share(person, home);
 let multiplier = context.setting_member_multiplier(person, home);
-context.setting_group_data_mut(home).zone = Some(marion_county);
 
 // A group everyone is in, with no member list to store:
 context.create_population_setting_group(Setting::Community, PlaceData::default());
@@ -152,7 +150,11 @@ assert_eq!(
 
 Use `remove_setting_member(group, person)` to remove a person from one group,
 or `set_setting_member_active(group, person, false / true)` to temporarily
-deactivate or reactivate a single person in one group.
+deactivate or reactivate a single person in one group. Check membership status
+with `is_setting_member_active(group, person)`, or query assigned groups
+(including inactive memberships and closed groups) with
+`assigned_setting_group(person, setting)` and
+`assigned_setting_groups(person, setting)`.
 
 To close or reopen an entire group in O(1) without touching its member list,
 call `set_setting_group_active(group, false / true)`:
@@ -212,13 +214,16 @@ let weekend = weekday.redirect(Setting::School, [
 ]);
 ```
 
+To restrict an itinerary to a subset of setting kinds (for example, the kinds a
+person is assigned to before applying a redirect), use `Itinerary::restrict`.
+
 `set_itinerary_assignment` accepts a single itinerary for everyone, an
 `ItineraryAssignment::by_property` mapping from a property value (which
 synchronously keeps group effective sizes in sync whenever that property
 changes), or an `ItineraryAssignment::individual` closure taking
 `(&Context, EntityId)` (useful for calibrating itineraries by role and region
 together; if the closure reads external state that changes mid-simulation, call
-`refresh_setting_participation::<Setting>()` after changing it).
+`set_itinerary_assignment` again after changing it).
 `override_itinerary` replaces the itinerary for one person, and
 `clear_itinerary_override` undoes it:
 
