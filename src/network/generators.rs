@@ -306,10 +306,6 @@ mod tests {
 
     use super::*;
 
-    const GNP_STATISTICAL_RUNS: usize = 2_000;
-    const GNP_STATISTICAL_N: usize = 5;
-    const GNP_TEST_PROBABILITIES: [f64; 2] = [0.2, 0.8];
-
     fn rng(seed: u64) -> impl Rng {
         StdRng::seed_from_u64(seed)
     }
@@ -346,14 +342,17 @@ mod tests {
 
     #[test]
     fn gnp_generates_edges_with_requested_probability() {
+        const RUNS: usize = 1_000;
+        const N: usize = 5;
+        const PROBABILITIES: [f64; 2] = [0.2, 0.8];
         const TOLERANCE: f64 = 0.03;
 
-        for probability in GNP_TEST_PROBABILITIES {
-            let mut edge_counts = [[0_usize; GNP_STATISTICAL_N]; GNP_STATISTICAL_N];
+        for probability in PROBABILITIES {
+            let mut edge_counts = [[0_usize; N]; N];
             let mut random = rng(0);
 
-            for _ in 0..GNP_STATISTICAL_RUNS {
-                let graph = erdos_renyi_gnp(GNP_STATISTICAL_N, probability, &mut random).unwrap();
+            for _ in 0..RUNS {
+                let graph = erdos_renyi_gnp(N, probability, &mut random).unwrap();
                 for &(left, right) in graph.edges() {
                     edge_counts[left][right] += 1;
                 }
@@ -361,7 +360,7 @@ mod tests {
 
             for (left, counts) in edge_counts.iter().enumerate() {
                 for (right, &count) in counts.iter().enumerate().skip(left + 1) {
-                    let observed_probability = count as f64 / GNP_STATISTICAL_RUNS as f64;
+                    let observed_probability = count as f64 / RUNS as f64;
                     assert!(
                         (observed_probability - probability).abs() <= TOLERANCE,
                         "edge ({left}, {right}) appeared with probability {observed_probability:.4}, expected {probability}"
@@ -373,27 +372,30 @@ mod tests {
 
     #[test]
     fn gnp_generates_expected_edge_count() {
-        const MEAN_TOLERANCE_SIGMAS: f64 = 4.0;
-        const VARIANCE_RELATIVE_TOLERANCE: f64 = 0.15;
+        const RUNS: usize = 1_000;
+        const N: usize = 10;
+        const PROBABILITIES: [f64; 2] = [0.2, 0.8];
+        const MEAN_TOLERANCE_SIGMAS: f64 = 2.0;
+        const VARIANCE_RELATIVE_TOLERANCE: f64 = 0.03;
 
-        for probability in GNP_TEST_PROBABILITIES {
+        for probability in PROBABILITIES {
             let mut random = rng(0);
 
-            let possible_edges = (GNP_STATISTICAL_N * (GNP_STATISTICAL_N - 1) / 2) as f64;
+            let possible_edges = (N * (N - 1) / 2) as f64;
             let expected_edges = possible_edges * probability;
             let expected_edge_variance = possible_edges * probability * (1.0 - probability);
 
-            let edge_counts: Vec<_> = (0..GNP_STATISTICAL_RUNS)
+            let edge_counts: Vec<_> = (0..RUNS)
                 .map(|_| {
-                    erdos_renyi_gnp(GNP_STATISTICAL_N, probability, &mut random)
+                    erdos_renyi_gnp(N, probability, &mut random)
                         .unwrap()
                         .edges()
                         .len() as f64
                 })
                 .collect();
 
-            let observed_average = edge_counts.iter().sum::<f64>() / GNP_STATISTICAL_RUNS as f64;
-            let mean_standard_error = (expected_edge_variance / GNP_STATISTICAL_RUNS as f64).sqrt();
+            let observed_average = edge_counts.iter().sum::<f64>() / RUNS as f64;
+            let mean_standard_error = (expected_edge_variance / RUNS as f64).sqrt();
             assert!(
                 (observed_average - expected_edges).abs()
                     <= MEAN_TOLERANCE_SIGMAS * mean_standard_error,
@@ -403,7 +405,7 @@ mod tests {
                 .iter()
                 .map(|&count| (count - observed_average).powi(2))
                 .sum::<f64>()
-                / (GNP_STATISTICAL_RUNS - 1) as f64;
+                / (RUNS - 1) as f64;
             assert!(
                 (observed_variance - expected_edge_variance).abs()
                     <= VARIANCE_RELATIVE_TOLERANCE * expected_edge_variance,
