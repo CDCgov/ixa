@@ -14,16 +14,16 @@ when they are infected. `draw_infectiousness_rate_fn` returns a `RateAssignment`
 
 The built-in rate functions are:
 
-- `ConstantRateFn::new(rate, duration)`: a constant rate over `[0, duration)`.
+- `ConstantRateFn::new(rate, duration)`: a constant rate over `\[0, duration)`.
   Chain `.with_delay(latent)` to add a non-infectious latent period before
-  infectiousness begins (`0` on `[0, latent)`, `rate` on
-  `[latent, latent + duration)`, `0` afterwards):
+  infectiousness begins (`0` on `\[0, latent)`, `rate` on
+  `\[latent, latent + duration)`, `0` afterwards):
 
   ```rust
   ConstantRateFn::new(0.5, infectious_period).with_delay(latent_period).into()
   ```
 
-- `EmpiricalRateFn::new(points, scale)`: piecewise linear through `[time, rate]`
+- `EmpiricalRateFn::new(points, scale)`: piecewise linear through `\[time, rate]`
   points (duplicate timestamps define a step).
 
 ```rust
@@ -129,7 +129,7 @@ Susceptibility is the only check the loop makes on a contact. If it is positive
 for someone already infected, they can be reinfected, replacing their previous
 rate function.
 
-Susceptibility must be a valid probability in `[0, 1]`; values outside that
+Susceptibility must be a valid probability in `\[0, 1]`; values outside that
 range cause the loop to panic. To model relative susceptibility, set the most
 susceptible group to `1.0` and absorb the overall scale into the infectiousness
 rate.

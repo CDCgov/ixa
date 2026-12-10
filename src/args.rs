@@ -53,7 +53,7 @@ pub struct IxaArgs {
     pub random_seed: u64,
 
     /// Optional path for a global properties config file
-    #[arg(short, long)]
+    #[arg(short, long, value_name = "CONFIG_FILE")]
     pub config: Option<PathBuf>,
 
     /// Optional path for report output

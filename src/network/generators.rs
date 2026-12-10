@@ -18,7 +18,7 @@ impl SimpleGraph {
     /// Edges are treated as undirected and stored in sorted order.
     ///
     /// # Errors
-    /// Returns [`IxaError::InvalidSimpleGraph`](crate::IxaError::InvalidSimpleGraph)
+    /// Returns [`IxaError::InvalidSimpleGraph`]
     /// if an edge is a self-loop, is duplicated, or refers to a vertex outside `0..n`.
     pub fn new(
         n: usize,

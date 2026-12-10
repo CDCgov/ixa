@@ -122,7 +122,7 @@ Ixa.
 > Because Rust's standard `Result<U, V>` expects a single error type `V`, a
 > function whose steps can fail with different error types would normally need a
 > custom error enum. The [`anyhow`](https://docs.rs/anyhow) crate avoids that
-> boilerplate: `anyhow::Result<T>` is shorthand for `Result<T, anyhow::Error>`,
+> boilerplate: `anyhow::Result\<T>` is shorthand for `Result<T, anyhow::Error>`,
 > where `anyhow::Error` can wrap any standard error type so `?` works across all
 > of them.
 
