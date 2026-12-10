@@ -137,7 +137,7 @@ context.set_susceptibility_modifier_fn(person, Vaccine, move |_context, _person,
 For a factor that follows the course of the infection, read
 `time_since_infection(person)` in the closure (`None` if never infected).
 
-An infectiousness closure must return values in `[0, 1]` because the loop cannot
+An infectiousness closure must return values in `\[0, 1]` because the loop cannot
 detect when it increases. If it can exceed `1.0`, declare an upper bound
 instead:
 
@@ -184,7 +184,7 @@ again replaces the previous closure, and
 `remove_population_infectiousness_modifier` removes it.
 
 As with per-person closures, a population infectiousness modifier must stay in
-`[0, 1]` so properties or time can change without reforecasting. If it can
+`\[0, 1]` so properties or time can change without reforecasting. If it can
 exceed `1.0`, use `set_population_infectiousness_modifier_with_max` to declare
 an upper bound; everyone is then forecast at that maximum.
 

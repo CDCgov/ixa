@@ -76,7 +76,7 @@ We will depend on a few external libraries in addition to Ixa. The `cargo add`
 command makes this easy.
 
 ```bash
-cargo add csv rand_distr serde
+cargo add anyhow csv rand_distr serde toml
 ```
 
 ### `Cargo.toml`
@@ -104,12 +104,16 @@ this:
 
 Don't let this code intimidate you—it's really quite simple. The first line says
 we want to use symbols from the `ixa` library in the code that follows. In
-`main()`, the first thing we do is create a `Context`. A `Context` keeps track
-of the state of the world for our model and is the primary way code interacts
-with anything in the running model. It is declared `mut` because setting up the
-model changes it. We give the random number generators a seed with
-`init_random()`, so that every run of the model makes the same random choices.
-The only other setup we do is schedule a plan at time 1.0. The plan is a closure
+`main()`, the first thing we do is read Ixa's standard command line arguments
+with `IxaArgs::parse()` and create a `Context` from them with
+`Context::from_args()`. A `Context` keeps track of the state of the world for
+our model and is the primary way code interacts with anything in the running
+model. It is declared `mut` because setting up the model changes it.
+`Context::from_args()` returns an error if, for example, a configuration file
+named on the command line cannot be read. The `?` passes such an error on to the
+caller, which is why `main()` returns a `Result`: if there is an error, the
+program prints it and exits, and otherwise `main()` ends with `Ok(())`. The only
+other setup we do is schedule a plan at time 1.0. The plan is a closure
 that prints the current simulation time.
 
 > [!INFO] Closures
@@ -130,39 +134,24 @@ We can build and run our model from the command line using Cargo:
 cargo run
 ```
 
-## Command Line Arguments
+The output looks like this (the wall time will differ):
 
-Ixa has a standard set of command line arguments that affect what is output
-and where, how much is logged, configuration input, and so forth. They are
-listed in [Command Line Usage](../cli-usage.md). Our model will use several of
-them, so let's have it accept them. Change `main()` to create the `Context`
-from the arguments:
-
-```rust
-// main.rs
-use ixa::prelude::*;
-
-fn main() -> Result<(), IxaError> {
-    let mut context = Context::from_args(IxaArgs::parse())?;
-
-    context.add_plan(1.0, |context| {
-        println!("The current time is {}", context.get_current_time());
-    });
-
-    context.execute();
-    Ok(())
-}
+```text
+Current log levels enabled: ERROR
+Run disease_model --help -v to see more options
+The current time is 1
+━━━━ Execution Summary ━━━━
+Wall time:               57us 917ns
 ```
 
-`IxaArgs::parse()` reads the arguments from the command line, and
-`Context::from_args()` creates a `Context` with them applied. One of them is
-the random seed (`--random-seed`, 0 if not given), so the call to
-`init_random()` is gone.
+## Command Line Arguments
 
-`Context::from_args()` returns an error if, for example, a configuration file
-named on the command line cannot be read. The `?` passes such an error on to the
-caller, which is why `main()` now returns a `Result`: if there is an error, the
-program prints it and exits, and otherwise `main()` ends with `Ok(())`.
+Because the model creates its `Context` with `Context::from_args()`, it accepts
+Ixa's standard set of command line arguments. They affect what is output and
+where, how much is logged, configuration input, and so forth, and are listed in
+[Command Line Usage](../cli-usage.md). Our model will use several of them. One
+of them is the random seed (`--random-seed`, 0 if not given), so every run of
+the model with the same seed makes the same random choices.
 
 A model can add arguments to the standard ones as well: see
 [Command Line Arguments](../topics/command-line-arguments.md).
@@ -195,8 +184,8 @@ cargo run -- --log-level disease_model=trace
 > - Enable only messages with a specified priority (for example, only warnings
 >   or higher).
 > - Filter messages to show only those emitted from a specific module, like the
->   `people` module we write in the next section.
+>   `people` module we write later in this chapter.
 >
 > See the logging documentation for more details.
 
-In the next section we will add people to our model.
+In the next section we will give our model a file of parameters.

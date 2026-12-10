@@ -13,7 +13,7 @@ The standard command line arguments of an Ixa model
 * `-r`, `--random-seed <RANDOM_SEED>` — Random seed
 
   Default value: `0`
-* `-c`, `--config <CONFIG>` — Optional path for a global properties config file
+* `-c`, `--config <CONFIG_FILE>` — Optional path for a global properties config file
 * `-o`, `--output <OUTPUT_DIR>` — Optional path for report output
 * `--prefix <FILE_PREFIX>` — Optional prefix for report files
 * `-f`, `--force-overwrite` — Overwrite existing report files?

@@ -52,7 +52,7 @@ ever sees `f64`s.
 `#[calendar]` marks a field of days: an `f64`, another calendar struct, or
 an `Option` or `Vec` of either. Options go in parentheses:
 
-- `#[calendar(reference)]` marks the start date, a `Date` or `Option<Date>`.
+- `#[calendar(reference)]` marks the start date, a `Date` or `Option\<Date>`.
   Its struct is the *root*, and passes the start date down to the structs
   inside it. A nested root uses its own start date, or the enclosing one if
   it has none.
@@ -242,7 +242,7 @@ date,weekday,epi_week,time,count
 2026-06-01,Mon,2026-W22,18.5,2
 ```
 
-- `set_start_date` takes a `Date` or an `Option<Date>`; `set_week_system`
+- `set_start_date` takes a `Date` or an `Option\<Date>`; `set_week_system`
   takes a `WeekSystem` or a root's `WEEK_SYSTEM` constant.
 - `get_current_date` returns `None` without a start date, written as an
   empty cell. `get_current_week` also returns `None` without a week system.

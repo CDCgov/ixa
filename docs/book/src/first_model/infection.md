@@ -1,68 +1,205 @@
-# The Infection Manager
+# The Infection Module
 
-The infection manager (`infection_manager.rs`) is responsible for the evolution
-of an infected person after they have been infected. In this simple model, there
-is only one thing for the infection manager to do: schedule the time an infected
-person recovers. We've already seen how to change a person's `InfectionStatus`
-property and how to schedule plans on the timeline in the transmission module.
-But how does the infection manager know about new infections?
+The infection module is in charge of everything that happens between people: who
+infects whom, when, and how long a person stays infectious. We will not write
+that machinery ourselves. Ixa ships a module called `core_epi` with the building
+blocks most transmission models share, and our job is to describe our pathogen to
+it.
 
-## Events
+Create the file `src/infection.rs` and add `mod infection;` to the top of
+`src/main.rs` right next to the `mod people;` statement.
 
-Modules can subscribe to events. The infection manager registers a function with
-Ixa that will be called in response to a change in a particular property.
+## Parameters
 
-```rust
-// in infection_manager.rs
-{{#rustdoc_include ../../models/disease_model/src/infection_manager.rs:infection_status_event}}
-```
+Recall our abstract model: an infectious person makes infection attempts at a
+constant rate for as long as they are infectious, and the infectious period is
+exponentially distributed. The infection module reads three values from our
+parameters file:
 
-This line isn't defining a new struct or even a new type. Rather, it defines an
-alias for `PropertyChangeEvent\<E: Entity, P: Property\<E>>` with the generic
-types instantiated for the property we want to monitor, `InfectionStatus`. This
-is effectively the name of the event we subscribe to in the module's `init()`
-function:
+- `infectiousness` is the number of infection attempts an infectious person
+  makes per day.
+- `infectious_period` is the mean number of days a person is infectious.
+- `initial_infections` is the number of people infected at the start.
 
-```rust
-// in infection_manager.rs
-{{#rustdoc_include ../../models/disease_model/src/infection_manager.rs:init}}
-```
+## Imports
 
-The event handler is just a regular Rust function that takes a `Context` and an
-`InfectionStatusEvent`, the latter of which holds the `PersonId` of the person
-whose `InfectionStatus` changed, the current `InfectionStatus` value, and the
-previous `InfectionStatus` value.
+`core_epi` has its own prelude, which we import beside Ixa's. You can have your
+IDE add the other imports for you as you go, or you can add them yourself now.
 
 ```rust
-// in infection_manager.rs
-{{#rustdoc_include ../../models/disease_model/src/infection_manager.rs:handle_infection_status_change}}
+// infection.rs
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:imports}}
+// ...the rest of the file...
 ```
 
-We only care about new infections in this model.
+## Random numbers
 
-## Scheduling Recovery
-
-As in `attempt_infection()`, we sample the recovery time from the exponential
-distribution with mean `INFECTION_DURATION`, a constant we define in `main.rs`.
-We define a random number source for this module's exclusive use with
-`define_rng!(InfectionRng)` as we did before.
+Each person's infectious period will be a random draw, so this module needs a
+random number source. We define one with `define_rng!`:
 
 ```rust
-{{#rustdoc_include ../../models/disease_model/src/infection_manager.rs:schedule_recovery}}
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:define_rng}}
 ```
 
-Notice that the plan is again just a Rust function, but this time it takes the
-form of a closure rather than a traditionally defined function. This is
+> [!INFO] Random Number Generators
+>
+> Each module generally defines its own random number source with `define_rng!`,
+> avoiding interfering with the random number sources used elsewhere in the
+> simulation in order to preserve determinism. In Monte Carlo simulations,
+> _deterministic_ pseudorandom number sequences are desirable because they
+> ensure reproducibility, improve efficiency, provide control over randomness,
+> enable consistent statistical testing, and reduce the likelihood of bias or
+> error. These qualities are critical in scientific computing, optimization
+> problems, and simulations that require precise and _verifiable_ results.
+
+## Naming the pathogen
+
+A model describes a pathogen to `core_epi` by implementing two traits on
+`Context`: `InfectionManager`, for what happens within an infected person, and
+`TransmissionManager`, for how infection passes between people. Both take a
+_marker type_ that names the pathogen:
+
+```rust
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:marker}}
+```
+
+`Pathogen` holds no data. It exists so that a model with two pathogens can
+implement the traits once for each.
+
+## The Infection Manager
+
+```rust
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:infection_manager}}
+```
+
+The first two lines of the implementation answer two questions `core_epi` has
+about our model:
+
+- `type Entity = Person` says who gets infected. `core_epi` does not define a
+  person; it uses the entity from our people module.
+- `type Details = ()` says that an infection carries no extra data. Details
+  can carry extra information about this particular infection instance.
+
+### How infectious is a person?
+
+`core_epi` calls `draw_infectiousness_rate_fn()` each time someone is infected.
+We return a _rate function_: how infectious this person is at each moment of
+their infection. In either case, the basic reproduction number is
+`R0 = infectiousness * mean_infectious_period` (with our defaults,
+`0.4 * 5.0 = 2.0`).
+
+Two ways we could model infectiousness:
+
+#### 1. Constant infectiousness over a constant infectious period
+
+Every infected person makes an average of `infectiousness` attempts per day for the same
+`infectious_period` days and none afterwards. `ConstantRateFn::new(rate, duration)`
+expresses that directly, and `.into()` converts it to the `RateAssignment` the
+method returns:
+
+```rust
+fn draw_infectiousness_rate_fn(
+    &mut self,
+    _person: PersonId,
+    _details: &Self::Details,
+) -> RateAssignment {
+    let &Parameters {
+        infectiousness,
+        infectious_period,
+        ..
+    } = self.get_parameters();
+    ConstantRateFn::new(infectiousness, infectious_period).into()
+}
+```
+
+#### 2. Constant infectiousness over an exponentially distributed infectious period
+
+Each infected person has the same constant rate `infectiousness`, but over a
+different infectious period sampled from an exponential distribution with mean
+`infectious_period`. This is what a standard compartmental SIR ODE model
+assumes: a constant transmission rate while infected and memoryless recovery at
+rate `1 / mean_infectious_period`. This is the version we use in our model:
+
+```rust
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:draw_infectiousness_rate_fn}}
+```
+
+`sample_distr()` draws each person's infectious period from the
+`InfectiousPeriodRng` we defined at the top of the module.
+
+### What happens to an infected person?
+
+`core_epi` keeps track of who is infected and how infectious they are, but it
+knows nothing about our `InfectionStatus` property and it has no notion of
+recovery. Those belong to our model, and `on_infected()` is where we take care
+of them. `core_epi` calls it for every new infection.
+
+```rust
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:on_infected}}
+```
+
+The method does two things:
+
+1. It changes the person's `InfectionStatus` to infected (`InfectionStatus::I`)
+   with `set_property()`.
+2. It schedules the person's recovery. `infectiousness_end_time()` gives the
+   time at which the rate function we drew for this person ends, and
+   `add_plan()` inserts a plan into the timeline for that time. When the
+   simulation reaches it, the plan sets the status to `InfectionStatus::R`.
+
+Notice that the plan is just a Rust function, written here as a closure. This is
 convenient when the function is only a line or two.
 
 > [!INFO] Closures and Captured Variables
 >
 > The `move` keyword in the syntax for Rust closures instructs the closure to
-> take ownership of any variables it uses from its surrounding context—these are
-> known as captured variables. Normally, when a closure refers to variables
+> take ownership of any variables it uses from its surrounding context, which
+> are known as captured variables. Normally, when a closure refers to variables
 > defined outside of its own body, it borrows them, which means it uses
 > references to those values. However, with `move`, the closure takes full
 > ownership by moving the variables into its own scope. This is especially
 > useful when the closure must outlive the current scope or be passed to another
 > thread, as it ensures that the closure has its own independent copy of the
 > data without relying on references that might become invalid.
+
+## The Transmission Manager
+
+```rust
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:transmission_manager}}
+```
+
+That is the whole implementation. Every method of `TransmissionManager` has a
+default, and together the defaults are exactly our abstract model:
+
+- Each attempt is aimed at one other person, chosen uniformly at random from the
+  whole population.
+- The attempt infects that person only if they have never been infected, so a
+  recovered person is immune.
+
+Behind this one line, `core_epi` schedules each infectious person's attempts as
+plans on the timeline, in the same way we scheduled recovery. A model in which
+people meet in households or schools, or in which immunity wanes, overrides the
+methods that differ. See the [`core_epi` topic](../topics/core-epi.md) when you
+get there.
+
+## The module's `init()` function
+
+```rust
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:init}}
+```
+
+`setup_transmission_loop()` tells `core_epi` to start scheduling infection
+attempts for anyone who is infected, and `seed_infections()` infects
+`initial_infections` people sampled at random from the population. The first
+argument of `seed_infections()` is a query. We pass `Person` and no property
+filters, which means we want to sample from everyone. If we wanted to, we could
+pass filters with the `with!` macro (e.g.,
+`with!(Person, Region("California"))`).
+
+Add `infection::init(&mut context);` to `main.rs` after `people::init(&mut context);`: the
+people have to exist before we can infect any of them.
+
+Notice how little this module knows about the rest of the model. It reads the
+parameters and imports the `Person` entity and the `InfectionStatus` property
+from the people module, and nothing else, demonstrating the software engineering principle of
+[modularity](https://en.wikipedia.org/wiki/Component-based_software_engineering).
