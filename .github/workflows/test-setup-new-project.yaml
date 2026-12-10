@@ -37,9 +37,9 @@ jobs:
           cd "$project_dir"
 
           if [ -z "${{ matrix.ixa_branch }}" ]; then
-            curl -s -f -L https://raw.githubusercontent.com/CDCgov/ixa/main/scripts/setup_new_ixa_project.sh | sh
+            sh < "$GITHUB_WORKSPACE/scripts/setup_new_ixa_project.sh"
           else
-            curl -s -f -L https://raw.githubusercontent.com/CDCgov/ixa/main/scripts/setup_new_ixa_project.sh | sh -s "${{ matrix.ixa_branch }}"
+            sh -s "${{ matrix.ixa_branch }}" < "$GITHUB_WORKSPACE/scripts/setup_new_ixa_project.sh"
           fi
 
       - name: cargo run
