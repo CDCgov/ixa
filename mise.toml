@@ -59,12 +59,25 @@ done
 [tasks.docs]
 description = "Build the Rust cli docs, API docs and Ixa website"
 run = '''
+  set -eu
   mise run rust:version
   IXA_WRITE_CLI_USAGE=1 cargo test -p ixa --lib cli_usage_page
-  cargo doc --all-features --no-deps
-  rm -rf website/{book,doc}
+  RUSTDOCFLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-D warnings" cargo doc --all-features --no-deps
+  rm -rf website/book website/doc
   cp -r target/doc website
-  mdbook build docs/book -d website/book
+
+  if ! mdbook_output=$(mdbook build docs/book -d website/book 2>&1); then
+    printf '%s\n' "$mdbook_output" >&2
+    exit 1
+  fi
+  printf '%s\n' "$mdbook_output"
+
+  # Strip ANSI escapes so log-level matching works in both TTYs and CI.
+  esc=$(printf '\033')
+  if printf '%s\n' "$mdbook_output" | sed "s/${esc}\[[0-9;]*m//g" | grep -Eq '(^[[:space:]]*(WARN|ERROR)([[:space:]:]|$)|^\[[^]]+[[:space:]](WARN|ERROR)[[:space:]])'; then
+    echo "error: mdbook reported warnings or errors" >&2
+    exit 1
+  fi
 '''
 
 [tasks.test-all]
