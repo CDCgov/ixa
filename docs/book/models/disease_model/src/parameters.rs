@@ -19,7 +19,7 @@ pub struct Parameters {
 // ANCHOR_END: parameters
 
 // ANCHOR: global_property
-define_global_property!(ParametersKey, Parameters);
+define_global_property!(ModelParameters, Parameters);
 // ANCHOR_END: global_property
 
 // ANCHOR: parameters_ext
@@ -29,7 +29,7 @@ pub trait ParametersExt {
 
 impl ParametersExt for Context {
     fn get_parameters(&self) -> &Parameters {
-        self.get_global_property_value(ParametersKey)
+        self.get_global_property_value(ModelParameters)
             .expect("parameters have not been loaded")
     }
 }
@@ -45,7 +45,7 @@ pub fn init(context: &mut Context) -> anyhow::Result<()> {
     let text = fs::read_to_string(path)?;
     let parameters: Parameters = toml::from_str(&text)?;
 
-    context.set_global_property_value(ParametersKey, parameters)?;
+    context.set_global_property_value(ModelParameters, parameters)?;
     Ok(())
 }
 // ANCHOR_END: init

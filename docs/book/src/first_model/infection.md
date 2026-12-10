@@ -13,8 +13,8 @@ Create the file `src/infection.rs` and add `mod infection;` to the top of
 
 Recall our abstract model: an infectious person makes infection attempts at a
 constant rate for as long as they are infectious, and the infectious period is
-exponentially distributed. Our parameters file already has a parameter for each
-of those, plus the number of people who are infected at the start:
+exponentially distributed. The infection module reads three values from our
+parameters file:
 
 - `infectiousness` is the number of infection attempts an infectious person
   makes per day.
@@ -31,6 +31,26 @@ IDE add the other imports for you as you go, or you can add them yourself now.
 {{#rustdoc_include ../../models/disease_model/src/infection.rs:imports}}
 // ...the rest of the file...
 ```
+
+## Random numbers
+
+Each person's infectious period will be a random draw, so this module needs a
+random number source. We define one with `define_rng!`:
+
+```rust
+{{#rustdoc_include ../../models/disease_model/src/infection.rs:define_rng}}
+```
+
+> [!INFO] Random Number Generators
+>
+> Each module generally defines its own random number source with `define_rng!`,
+> avoiding interfering with the random number sources used elsewhere in the
+> simulation in order to preserve determinism. In Monte Carlo simulations,
+> _deterministic_ pseudorandom number sequences are desirable because they
+> ensure reproducibility, improve efficiency, provide control over randomness,
+> enable consistent statistical testing, and reduce the likelihood of bias or
+> error. These qualities are critical in scientific computing, optimization
+> problems, and simulations that require precise and _verifiable_ results.
 
 ## Naming the pathogen
 
@@ -104,23 +124,8 @@ rate `1 / mean_infectious_period`. This is the version we use in our model:
 {{#rustdoc_include ../../models/disease_model/src/infection.rs:draw_infectiousness_rate_fn}}
 ```
 
-To sample a random number for each person's infectious period, we need a random
-number source, which we define with `define_rng!`:
-
-```rust
-{{#rustdoc_include ../../models/disease_model/src/infection.rs:define_rng}}
-```
-
-> [!INFO] Random Number Generators
->
-> Each module generally defines its own random number source with `define_rng!`,
-> avoiding interfering with the random number sources used elsewhere in the
-> simulation in order to preserve determinism. In Monte Carlo simulations,
-> _deterministic_ pseudorandom number sequences are desirable because they
-> ensure reproducibility, improve efficiency, provide control over randomness,
-> enable consistent statistical testing, and reduce the likelihood of bias or
-> error. These qualities are critical in scientific computing, optimization
-> problems, and simulations that require precise and _verifiable_ results.
+`sample_distr()` draws each person's infectious period from the
+`InfectiousPeriodRng` we defined at the top of the module.
 
 ### What happens to an infected person?
 

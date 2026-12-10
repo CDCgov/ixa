@@ -8,14 +8,14 @@ use crate::parameters::{Parameters, ParametersExt};
 use crate::people::{InfectionStatus, Person, PersonId};
 // ANCHOR_END: imports
 
+// ANCHOR: define_rng
+define_rng!(InfectiousPeriodRng);
+// ANCHOR_END: define_rng
+
 // ANCHOR: marker
 /// Names our pathogen for `core_epi`.
 pub struct Pathogen;
 // ANCHOR_END: marker
-
-// ANCHOR: define_rng
-define_rng!(InfectiousPeriodRng);
-// ANCHOR_END: define_rng
 
 // ANCHOR: infection_manager
 impl InfectionManager<Pathogen> for Context {
