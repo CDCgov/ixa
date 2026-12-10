@@ -102,6 +102,13 @@ mod tests {
 
     // Test network macro
     define_network!(TestNetwork, Person, layers = { Home, Work }, data = u8);
+    define_network!(
+        UndirectedTestNetwork,
+        Person,
+        layers = { Main, Casual },
+        data = u8,
+        undirected
+    );
 
     // Test report macro
     #[derive(Serialize, Deserialize)]
@@ -223,6 +230,58 @@ mod tests {
         // Now remove the edge and ensure it's gone
         assert!(ctx.remove_edge(TestNetwork::Home, p1, p2).is_some());
         assert!(ctx.get_edge(TestNetwork::Home, p1, p2).is_none());
+
+        // Undirected network: adds, updates, and removes both directions per layer.
+        ctx.add_edge(UndirectedTestNetwork::Main, p1, p2, 1u8)
+            .unwrap();
+        ctx.add_edge(UndirectedTestNetwork::Casual, p1, p2, 2u8)
+            .unwrap();
+        assert_eq!(
+            ctx.get_edge(UndirectedTestNetwork::Main, p2, p1)
+                .unwrap()
+                .data,
+            1
+        );
+        assert_eq!(ctx.get_edge_count(UndirectedTestNetwork::Main), 1);
+        assert_eq!(ctx.get_layer(UndirectedTestNetwork::Main).iter().count(), 1);
+
+        // Updating Main changes both directions in Main and leaves Casual untouched.
+        assert_eq!(
+            ctx.add_or_update_edge(UndirectedTestNetwork::Main, p2, p1, 3u8)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            ctx.get_edge(UndirectedTestNetwork::Main, p1, p2)
+                .unwrap()
+                .data,
+            3
+        );
+        assert_eq!(
+            ctx.get_edge(UndirectedTestNetwork::Main, p2, p1)
+                .unwrap()
+                .data,
+            3
+        );
+        assert_eq!(
+            ctx.get_edge(UndirectedTestNetwork::Casual, p1, p2)
+                .unwrap()
+                .data,
+            2
+        );
+
+        // Removing from Main removes both directions there and leaves Casual intact.
+        assert!(ctx
+            .remove_edge(UndirectedTestNetwork::Main, p2, p1)
+            .is_some());
+        assert_eq!(ctx.get_edge_count(UndirectedTestNetwork::Main), 0);
+        assert_eq!(ctx.get_edge_count(UndirectedTestNetwork::Casual), 1);
+        assert_eq!(
+            ctx.get_edge(UndirectedTestNetwork::Casual, p2, p1)
+                .unwrap()
+                .data,
+            2
+        );
 
         // Data plugin access
         let data: &Vec<u8> = ctx.get_data(TestDataPlugin);
