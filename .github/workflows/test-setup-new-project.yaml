@@ -17,8 +17,8 @@ jobs:
         include:
           - flow_name: default
             ixa_branch: ""
-          - flow_name: release
-            ixa_branch: release
+          - flow_name: main
+            ixa_branch: main
 
     steps:
       - uses: actions/checkout@v7
