@@ -31,6 +31,21 @@ Macros for defining networks.
 /// assert!(Shared::validate(&0.5).is_ok());
 /// assert!(Shared::validate(&1.5).is_err());
 /// ```
+///
+/// When `layers` is given, calls must name a layer variant; omitting the layer is a
+/// compile error:
+///
+/// ```compile_fail
+/// use ixa::prelude::*;
+///
+/// define_entity!(Person);
+/// define_network!(Partnership, Person, layers = { Main, Casual }, undirected);
+///
+/// let mut context = Context::new();
+/// let p1 = context.add_entity(with!(Person)).unwrap();
+/// let p2 = context.add_entity(with!(Person)).unwrap();
+/// let _ = context.add_edge(Partnership, p1, p2, ());
+/// ```
 #[macro_export]
 macro_rules! define_network {
     (

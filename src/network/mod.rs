@@ -1729,7 +1729,14 @@ mod test_api {
         ));
         assert_eq!(context.get_edge_count(WeightedUndirected::Home), 1);
 
-        // Removing from the reverse order removes both directions and returns `from -> to`.
+        // Adding the same pair in another layer is allowed and stays independent.
+        context
+            .add_edge(WeightedUndirected::Work, person1, person2, 0.8)
+            .unwrap();
+        assert_eq!(context.get_edge_count(WeightedUndirected::Work), 1);
+
+        // Removing from the reverse order removes both directions and returns `from -> to`,
+        // leaving the other layer untouched.
         let removed = context
             .remove_edge(WeightedUndirected::Home, person2, person1)
             .unwrap();
@@ -1745,6 +1752,21 @@ mod test_api {
         assert!(context
             .remove_edge(WeightedUndirected::Home, person1, person2)
             .is_none());
+        assert_eq!(
+            context
+                .get_edge(WeightedUndirected::Work, person1, person2)
+                .unwrap()
+                .data,
+            0.8
+        );
+        assert_eq!(
+            context
+                .get_edge(WeightedUndirected::Work, person2, person1)
+                .unwrap()
+                .data,
+            0.8
+        );
+        assert_eq!(context.get_edge_count(WeightedUndirected::Work), 1);
     }
 
     #[test]
@@ -1796,6 +1818,10 @@ mod test_api {
         let (mut context, person1, person2) = setup();
         let person3 = context.add_entity(with!(Person, Age(3))).unwrap();
         let home = WeightedUndirected::Home;
+        let work = WeightedUndirected::Work;
+
+        // Seed the same pair in another layer to verify updates stay layer-scoped.
+        context.add_edge(work, person1, person2, 0.9).unwrap();
 
         // add_or_update_edge adds both directions and returns None.
         assert_eq!(
@@ -1817,6 +1843,8 @@ mod test_api {
         );
         assert_eq!(context.get_edge(home, person1, person2).unwrap().data, 0.75);
         assert_eq!(context.get_edge(home, person2, person1).unwrap().data, 0.75);
+        assert_eq!(context.get_edge(work, person1, person2).unwrap().data, 0.9);
+        assert_eq!(context.get_edge(work, person2, person1).unwrap().data, 0.9);
         assert_eq!(context.get_edge_count(home), 2);
         let p1_neighbors: Vec<_> = context
             .get_edges(home, person1)
@@ -1836,6 +1864,8 @@ mod test_api {
         assert_eq!(calls, 1);
         assert_eq!(context.get_edge(home, person1, person2).unwrap().data, 0.5);
         assert_eq!(context.get_edge(home, person2, person1).unwrap().data, 0.5);
+        assert_eq!(context.get_edge(work, person1, person2).unwrap().data, 0.9);
+        assert_eq!(context.get_edge(work, person2, person1).unwrap().data, 0.9);
 
         // Rejected update leaves both directions unchanged.
         assert!(matches!(

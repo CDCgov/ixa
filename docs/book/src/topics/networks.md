@@ -1,8 +1,9 @@
 # Networks
 
-The `network` module stores directed edges between entities of one type, split
-into _layers_. A layer is a kind of relationship (household, school, workplace)
-and the same two people can be connected in several layers at once.
+The `network` module stores edges (directed by default, or undirected) between
+entities of one type, split into _layers_. A layer is a kind of relationship
+(household, school, workplace) and the same two people can be connected in
+several layers at once.
 
 ## Defining a network
 
@@ -26,14 +27,28 @@ directed); `data`, `validate`, and `undirected` may appear in any order after
 `layers`.
 
 On an undirected network, `add_edge`, `add_edges`, `remove_edge`, `update_edge`,
-and `add_or_update_edge` always act on both directions, `get_edge_count` and
-`LayerView::edge_count` count connected pairs, and `LayerView::iter` yields each
-pair once (from the lower id to the higher one).
+and `add_or_update_edge` always act on both directions with the same edge data,
+`get_edge_count` and `LayerView::edge_count` count connected pairs, and
+`LayerView::iter` yields each pair once (from the lower id to the higher one).
+Unlike calling the `*_bidi` methods on a directed network, both directions of an
+undirected edge always stay in sync and cannot be given separate data or removed
+independently.
 
-A pair is one edge whichever order it is given in. Adding `(b, a)` when `(a, b)`
-is already there is an `EdgeAlreadyExists` error, and `add_edges` adds nothing
-if its input lists a pair in both orders. For an edge list that has every pair
-twice, keep one order:
+Each layer is stored separately, so the same pair can be connected in multiple
+layers at once with independent data, and updating or removing an edge in one
+layer leaves other layers untouched:
+
+```rust
+context.add_edge(Partnership::Main, p1, p2, ())?;
+context.add_edge(Partnership::Casual, p1, p2, ())?;
+let _ = context.remove_edge(Partnership::Main, p1, p2);
+// Still connected in Partnership::Casual.
+```
+
+Within a layer, a pair is one edge whichever order it is given in. Adding
+`(b, a)` when `(a, b)` is already in that layer is an `EdgeAlreadyExists` error,
+and `add_edges` adds nothing if its input lists a pair in both orders. For an
+edge list that has every pair twice, keep one order:
 
 ```rust
 context.add_edges(Partnership::Main, rows.filter(|&(a, b, _)| a < b))?;
