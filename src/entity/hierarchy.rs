@@ -33,38 +33,6 @@ pub trait Hierarchy: Entity + Copy + Eq {
     fn store_mut<C: ContextBase>(context: &mut C) -> &mut HierarchyStore<Self>;
 }
 
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __impl_hierarchy {
-    ($vis:vis, $name:ident, $data:ty) => {
-        $crate::impl_entity!($vis, $name);
-
-        $crate::paste::paste! {
-            $crate::define_data_plugin!(
-                [<$name HierarchyPlugin>],
-                $crate::entity::hierarchy::HierarchyStore<$name>,
-                $crate::entity::hierarchy::HierarchyStore::default()
-            );
-
-            impl $crate::entity::hierarchy::Hierarchy for $name {
-                type Data = $data;
-
-                fn store<C: $crate::ContextBase>(
-                    context: &C,
-                ) -> &$crate::entity::hierarchy::HierarchyStore<Self> {
-                    context.get_data([<$name HierarchyPlugin>])
-                }
-
-                fn store_mut<C: $crate::ContextBase>(
-                    context: &mut C,
-                ) -> &mut $crate::entity::hierarchy::HierarchyStore<Self> {
-                    context.get_data_mut([<$name HierarchyPlugin>])
-                }
-            }
-        }
-    };
-}
-
 /// Declares an entity-backed hierarchy with optional named levels and optional
 /// per-node data (defaulting to `()`).
 ///
@@ -109,7 +77,7 @@ macro_rules! define_hierarchy {
         #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
         $vis struct $name;
 
-        $crate::__impl_hierarchy!($vis, $name, $data);
+        $crate::define_hierarchy!(@impl $vis, $name, $data);
     };
     ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }) => {
         $crate::define_hierarchy!($vis $name { $first $(, $rest)* }, data = ());
@@ -128,19 +96,46 @@ macro_rules! define_hierarchy {
             }
         }
 
-        $crate::__impl_hierarchy!($vis, $name, $data);
+        $crate::define_hierarchy!(@impl $vis, $name, $data);
+    };
+    (@impl $vis:vis, $name:ident, $data:ty) => {
+        $crate::impl_entity!($vis, $name);
+
+        $crate::paste::paste! {
+            $crate::define_data_plugin!(
+                [<$name HierarchyPlugin>],
+                $crate::entity::hierarchy::HierarchyStore<$name>,
+                $crate::entity::hierarchy::HierarchyStore::default()
+            );
+
+            impl $crate::entity::hierarchy::Hierarchy for $name {
+                type Data = $data;
+
+                fn store<C: $crate::ContextBase>(
+                    context: &C,
+                ) -> &$crate::entity::hierarchy::HierarchyStore<Self> {
+                    context.get_data([<$name HierarchyPlugin>])
+                }
+
+                fn store_mut<C: $crate::ContextBase>(
+                    context: &mut C,
+                ) -> &mut $crate::entity::hierarchy::HierarchyStore<Self> {
+                    context.get_data_mut([<$name HierarchyPlugin>])
+                }
+            }
+        }
     };
 }
 
 /// Inline builder macro for constructing a tree or DAG of hierarchy nodes and
 /// binding each node's [`EntityId`] to a local variable.
 ///
-/// Each entry has the shape:
-/// `name [: Level] [[extra_parent, ...]] [= data_expr] [=> { children... }]`
+/// Each comma-separated entry has the shape:
+/// `name [: Level] [(data_expr)] [[extra_parent, ...]] [{ children... }]`
 ///
 /// - Omit `: Level` for unleveled hierarchies (`define_hierarchy!(Region)`).
-/// - Omit `= data_expr` when `data = ()`.
-/// - Nest children inside `=> { ... }` to attach the enclosing node as a parent.
+/// - Omit `(data_expr)` when `data = ()`.
+/// - Nest children inside `{ ... }` to attach the enclosing node as a parent.
 /// - Add `[parent_a, parent_b]` to attach explicit parents (in addition to any
 ///   enclosing parent).
 ///
@@ -156,10 +151,10 @@ macro_rules! define_hierarchy {
 ///
 /// let mut context = Context::new();
 /// hierarchy!(&mut context, Zone {
-///     marion: County = "Marion County".into(),
-///     central: HealthZone = "Central Health".into(),
-///     northside: SchoolDistrict [marion, central] = "Northside District".into() => {
-///         lincoln: School = "Lincoln High".into(),
+///     marion: County("Marion County".into()),
+///     central: HealthZone("Central Health".into()),
+///     northside: SchoolDistrict("Northside District".into()) [marion, central] {
+///         lincoln: School("Lincoln High".into()),
 ///     },
 /// });
 ///
@@ -169,171 +164,33 @@ macro_rules! define_hierarchy {
 /// ```
 #[macro_export]
 macro_rules! hierarchy {
-    ($ctx:expr, $($hierarchy:ident)::+ { $($body:tt)* }) => {
-        $crate::__hierarchy_nodes!($ctx, [$($hierarchy)::+], []; $($body)*);
+    ($ctx:expr, $($h:ident)::+ { $($body:tt)* }) => {
+        $crate::hierarchy!(@nodes $ctx, [$($h)::+], []; $($body)*);
     };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __hierarchy_nodes {
-    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*];) => {};
-    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*]; , $($rest:tt)*) => {
-        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
-    };
-    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*]; $var:ident : $level:ident $($rest:tt)*) => {
-        $crate::__hierarchy_parents!($ctx, [$($h)+], [$($parents),*], $var, $($h)+::$level; $($rest)*);
-    };
-    ($ctx:expr, [$($h:tt)+], [$($parents:expr),*]; $var:ident $($rest:tt)*) => {
-        $crate::__hierarchy_parents!($ctx, [$($h)+], [$($parents),*], $var, $($h)+; $($rest)*);
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __hierarchy_parents {
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr;
-        [$($extra:expr),* $(,)?] $($rest:tt)*
+    (@nodes $ctx:expr, $h:tt, $parent:tt;
+        $(
+            $var:ident
+            $(: $level:ident)?
+            $(($data:expr))?
+            $([$($extra:expr),* $(,)?])?
+            $({ $($children:tt)* })?
+        ),* $(,)?
     ) => {
-        $crate::__hierarchy_data!(
-            $ctx,
-            [$($h)+],
-            [$($parents),*],
-            $var,
-            $node_level,
-            [$($parents,)* $($extra),*];
-            $($rest)*
-        );
+        $(
+            let $var = $crate::entity::ContextHierarchyExt::add_node(
+                &mut *$ctx,
+                $crate::hierarchy!(@level $h $($level)?),
+                $crate::hierarchy!(@parents $parent [$($($extra),*)?]),
+                $crate::hierarchy!(@data $($data)?),
+            );
+            $( $crate::hierarchy!(@nodes $ctx, $h, [$var]; $($children)*); )?
+        )*
     };
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr;
-        $($rest:tt)*
-    ) => {
-        $crate::__hierarchy_data!(
-            $ctx,
-            [$($h)+],
-            [$($parents),*],
-            $var,
-            $node_level,
-            [$($parents),*];
-            $($rest)*
-        );
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __hierarchy_data {
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr,
-        [$($all_parents:expr),* $(,)?];
-        = $data:expr => { $($children:tt)* } $($rest:tt)*
-    ) => {
-        let $var = $crate::entity::ContextHierarchyExt::add_node(
-            &mut *$ctx,
-            $node_level,
-            [$($all_parents),*],
-            $data,
-        );
-        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$var]; $($children)*);
-        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
-    };
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr,
-        [$($all_parents:expr),* $(,)?];
-        = $data:expr , $($rest:tt)*
-    ) => {
-        let $var = $crate::entity::ContextHierarchyExt::add_node(
-            &mut *$ctx,
-            $node_level,
-            [$($all_parents),*],
-            $data,
-        );
-        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
-    };
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr,
-        [$($all_parents:expr),* $(,)?];
-        = $data:expr
-    ) => {
-        let $var = $crate::entity::ContextHierarchyExt::add_node(
-            &mut *$ctx,
-            $node_level,
-            [$($all_parents),*],
-            $data,
-        );
-    };
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr,
-        [$($all_parents:expr),* $(,)?];
-        => { $($children:tt)* } $($rest:tt)*
-    ) => {
-        let $var = $crate::entity::ContextHierarchyExt::add_node(
-            &mut *$ctx,
-            $node_level,
-            [$($all_parents),*],
-            (),
-        );
-        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$var]; $($children)*);
-        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
-    };
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr,
-        [$($all_parents:expr),* $(,)?];
-        , $($rest:tt)*
-    ) => {
-        let $var = $crate::entity::ContextHierarchyExt::add_node(
-            &mut *$ctx,
-            $node_level,
-            [$($all_parents),*],
-            (),
-        );
-        $crate::__hierarchy_nodes!($ctx, [$($h)+], [$($parents),*]; $($rest)*);
-    };
-    (
-        $ctx:expr,
-        [$($h:tt)+],
-        [$($parents:expr),*],
-        $var:ident,
-        $node_level:expr,
-        [$($all_parents:expr),* $(,)?];
-    ) => {
-        let $var = $crate::entity::ContextHierarchyExt::add_node(
-            &mut *$ctx,
-            $node_level,
-            [$($all_parents),*],
-            (),
-        );
-    };
+    (@level [$($h:tt)+] $level:ident) => { $($h)+::$level };
+    (@level [$($h:tt)+]) => { $($h)+ };
+    (@parents [$($parent:expr)?] [$($extra:expr),*]) => { [$($parent,)? $($extra),*] };
+    (@data $data:expr) => { $data };
+    (@data) => { () };
 }
 
 const NO_PARENT: u32 = u32::MAX;
@@ -454,7 +311,7 @@ impl<H: Hierarchy> HierarchyStore<H> {
         false
     }
 
-    fn add_parent_unchecked(&mut self, child: EntityId<H>, parent: EntityId<H>) -> bool {
+    fn add_parent_unchecked(&mut self, child: EntityId<H>, parent: EntityId<H>) {
         assert!(
             parent.0 < self.children.len(),
             "parent node was not created with add_node"
@@ -463,19 +320,18 @@ impl<H: Hierarchy> HierarchyStore<H> {
         let parent_idx = u32::try_from(parent.0).expect("too many hierarchy nodes");
         let primary = self.parents[child.0];
         if primary == parent_idx {
-            return false;
+            return;
         }
         if primary == NO_PARENT {
             self.parents[child.0] = parent_idx;
         } else {
             let extra = self.extra_parents.entry(child_idx).or_default();
             if extra.contains(&parent_idx) {
-                return false;
+                return;
             }
             extra.push(parent_idx);
         }
         self.children[parent.0].push(child);
-        true
     }
 }
 
@@ -530,7 +386,7 @@ impl<H: Hierarchy> Iterator for Ancestors<'_, H> {
 }
 
 /// Hierarchy node creation, data access, and traversal helpers on [`Context`].
-pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt + AsRef<Context> {
+pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
     /// Add a new node to hierarchy `H` at `level` (for an unleveled hierarchy,
     /// pass the hierarchy marker itself; for a leveled hierarchy, pass a level
     /// variant like `Zone::County`) with `parents` (`None` for a root,
@@ -1094,13 +950,13 @@ mod tests {
 
         // 1. Unleveled, unit data.
         hierarchy!(&mut context, FlatRegion {
-            us => {
-                indiana => {
+            us {
+                indiana {
                     marion,
                     hamilton,
-                }
-                ohio
-            }
+                },
+                ohio,
+            },
         });
         assert!(context.hierarchy_contains(us, marion));
         assert!(context.hierarchy_contains(indiana, hamilton));
@@ -1109,11 +965,11 @@ mod tests {
         // 2. Unleveled, with data, passing an `&mut Context` variable.
         let ctx_ref = &mut context;
         hierarchy!(ctx_ref, NamedRegion {
-            root = "Root".into() => {
-                branch_a = "A".into() => {
-                    leaf_1 = "Leaf 1".into(),
+            root("Root".into()) {
+                branch_a("A".into()) {
+                    leaf_1("Leaf 1".into()),
                 },
-                branch_b = "B".into(),
+                branch_b("B".into()),
             },
         });
         assert_eq!(context.node_data(root), "Root");
@@ -1125,7 +981,7 @@ mod tests {
         hierarchy!(&mut context, LeveledUnit {
             c1: County,
             hz1: HealthZone,
-            d1: District [c1, hz1] => {
+            d1: District [c1, hz1] {
                 s1: School,
             },
         });
@@ -1138,11 +994,11 @@ mod tests {
 
         // 4. Module-qualified leveled hierarchy with data + nested extra DAG parent.
         hierarchy!(&mut context, nested::ScopedZone {
-            central_health: HealthZone = "Central Health".into(),
-            marion_county: County = "Marion County".into() => {
+            central_health: HealthZone("Central Health".into()),
+            marion_county: County("Marion County".into()) {
                 // Combines enclosing parent `marion_county` with extra parent `central_health`.
-                northside: SchoolDistrict [central_health] = "Northside".into() => {
-                    lincoln: School = "Lincoln High".into(),
+                northside: SchoolDistrict("Northside".into()) [central_health] {
+                    lincoln: School("Lincoln High".into()),
                 },
             },
         });

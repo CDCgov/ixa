@@ -26,12 +26,12 @@ define_hierarchy!(pub Region, data = String);
 
 let mut context = Context::new();
 hierarchy!(&mut context, Region {
-    indiana = "Indiana".into() => {
-        marion = "Marion County".into() => {
-            tract_1 = "Tract 1".into(),
-            tract_2 = "Tract 2".into(),
+    indiana("Indiana".into()) {
+        marion("Marion County".into()) {
+            tract_1("Tract 1".into()),
+            tract_2("Tract 2".into()),
         },
-        hamilton = "Hamilton County".into(),
+        hamilton("Hamilton County".into()),
     },
 });
 
@@ -45,15 +45,15 @@ binds `indiana`, `marion`, `tract_1`, `tract_2`, and `hamilton` as local
 `RegionId` variables.
 
 If you do not need to store any data on each node, omit `, data = ...` and the
-`= ...` expressions:
+`(...)` data expressions:
 
 ```rust
 define_hierarchy!(pub Region);
 
 let mut context = Context::new();
 hierarchy!(&mut context, Region {
-    indiana => {
-        marion => { tract_1, tract_2 },
+    indiana {
+        marion { tract_1, tract_2 },
         hamilton,
     },
 });
@@ -112,18 +112,18 @@ define_hierarchy!(pub Zone {
 
 let mut context = Context::new();
 hierarchy!(&mut context, Zone {
-    marion_county: County = ZoneData::named("Marion County"),
-    central_health: HealthZone = ZoneData::with_mask("Central Health District", 0.6),
-    hamilton_county: County = ZoneData::named("Hamilton County"),
+    marion_county: County(ZoneData::named("Marion County")),
+    central_health: HealthZone(ZoneData::with_mask("Central Health District", 0.6)),
+    hamilton_county: County(ZoneData::named("Hamilton County")),
 
-    northside_district: SchoolDistrict [marion_county, central_health]
-        = ZoneData::named("Northside District") => {
-        lincoln_high: School = ZoneData::named("Lincoln High"),
+    northside_district: SchoolDistrict(ZoneData::named("Northside District"))
+        [marion_county, central_health] {
+        lincoln_high: School(ZoneData::named("Lincoln High")),
     },
-    riverview_district: SchoolDistrict [central_health, hamilton_county]
-        = ZoneData::named("Riverview District") => {
-        oakridge_middle: School = ZoneData::named("Oakridge Middle"),
-        maple_elementary: School = ZoneData::named("Maple Elementary"),
+    riverview_district: SchoolDistrict(ZoneData::named("Riverview District"))
+        [central_health, hamilton_county] {
+        oakridge_middle: School(ZoneData::named("Oakridge Middle")),
+        maple_elementary: School(ZoneData::named("Maple Elementary")),
     },
 });
 ```
@@ -132,7 +132,7 @@ Ixa checks both parent paths automatically, so `lincoln_high` counts as being
 inside `northside_district`, `marion_county`, and `central_health`.
 
 You can also combine nesting with extra parents in brackets: a node inside
-`marion_county => { northside_district: SchoolDistrict [central_health] => { ... } }`
+`marion_county { northside_district: SchoolDistrict [central_health] { ... } }`
 gets both `marion_county` (from nesting) and `central_health` (from brackets).
 
 When building nodes dynamically in loops rather than inline, call `add_node`
