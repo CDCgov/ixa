@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.0.0](https://github.com/CDCgov/ixa/compare/ixa-v5.1.0...ixa-v6.0.0) - 2026-11-30
+
+### Added
+
+- add calendar, triggers, and profiling to PluginContext ([#1127](https://github.com/CDCgov/ixa/pull/1127))
+- add ConstantRateFn::with_delay for latent periods ([#1124](https://github.com/CDCgov/ixa/pull/1124))
+
+### Other
+
+- speed up EmpiricalRateFn lookups with a guide table ([#1121](https://github.com/CDCgov/ixa/pull/1121))
+
 ## [5.1.0](https://github.com/CDCgov/ixa/compare/ixa-v5.0.0...ixa-v5.1.0) - 2026-11-21
 
 ### Added
