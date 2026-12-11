@@ -17,7 +17,7 @@ homepage = "https://github.com/CDCgov/ixa"
 authors = ["The Ixa Developers <cfa@cdc.gov>"]
 
 [workspace.dependencies]
-approx = "^0.5.1"
+approx = "^0.7.0"
 rand = { version = "^0.10.2", default-features = false, features = [
     "std",
     "std_rng",
