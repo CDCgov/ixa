@@ -341,6 +341,80 @@ mod tests {
     }
 
     #[test]
+    fn gnp_generates_edges_with_requested_probability() {
+        const RUNS: usize = 1_000;
+        const N: usize = 5;
+        const PROBABILITIES: [f64; 2] = [0.2, 0.8];
+        const TOLERANCE: f64 = 0.03;
+
+        for probability in PROBABILITIES {
+            let mut edge_counts = [[0_usize; N]; N];
+            let mut random = rng(0);
+
+            for _ in 0..RUNS {
+                let graph = erdos_renyi_gnp(N, probability, &mut random).unwrap();
+                for &(left, right) in graph.edges() {
+                    edge_counts[left][right] += 1;
+                }
+            }
+
+            for (left, counts) in edge_counts.iter().enumerate() {
+                for (right, &count) in counts.iter().enumerate().skip(left + 1) {
+                    let observed_probability = count as f64 / RUNS as f64;
+                    assert!(
+                        (observed_probability - probability).abs() <= TOLERANCE,
+                        "edge ({left}, {right}) appeared with probability {observed_probability:.4}, expected {probability}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gnp_generates_expected_edge_count() {
+        const RUNS: usize = 1_000;
+        const N: usize = 10;
+        const PROBABILITIES: [f64; 2] = [0.2, 0.8];
+        const MEAN_TOLERANCE_SIGMAS: f64 = 2.0;
+        const VARIANCE_RELATIVE_TOLERANCE: f64 = 0.03;
+
+        for probability in PROBABILITIES {
+            let mut random = rng(0);
+
+            let possible_edges = (N * (N - 1) / 2) as f64;
+            let expected_edges = possible_edges * probability;
+            let expected_edge_variance = possible_edges * probability * (1.0 - probability);
+
+            let edge_counts: Vec<_> = (0..RUNS)
+                .map(|_| {
+                    erdos_renyi_gnp(N, probability, &mut random)
+                        .unwrap()
+                        .edges()
+                        .len() as f64
+                })
+                .collect();
+
+            let observed_average = edge_counts.iter().sum::<f64>() / RUNS as f64;
+            let mean_standard_error = (expected_edge_variance / RUNS as f64).sqrt();
+            assert!(
+                (observed_average - expected_edges).abs()
+                    <= MEAN_TOLERANCE_SIGMAS * mean_standard_error,
+                "for probability {probability}, observed average edge count {observed_average:.4}, expected {expected_edges}"
+            );
+            let observed_variance = edge_counts
+                .iter()
+                .map(|&count| (count - observed_average).powi(2))
+                .sum::<f64>()
+                / (RUNS - 1) as f64;
+            assert!(
+                (observed_variance - expected_edge_variance).abs()
+                    <= VARIANCE_RELATIVE_TOLERANCE * expected_edge_variance,
+                "for probability {probability}, observed edge count variance {observed_variance:.4}, expected {expected_edge_variance}"
+            );
+        }
+    }
+
+    #[test]
     fn gnm_generates_exact_edge_counts() {
         for n in [0_usize, 1, 8] {
             let possible_edges = n * n.saturating_sub(1) / 2;
