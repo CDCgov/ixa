@@ -198,8 +198,8 @@ Real-world boundaries often overlap instead of forming a strict tree:
 When building nodes directly in Rust (for tests, synthetic setups, or custom
 loaders), call `add_node` with the level constant (or the hierarchy marker
 itself for unleveled hierarchies), the parent or parents (`None` for a root,
-`Some(parent)` for one parent, or `[parent_a, parent_b]` for multiple parents),
-and the node's data. Use `add_parent(child, parent)` if you need to wire parent
+`Some(parent)` for one parent, or an array for multiple parents, as in
+`add_node(level, [parent_a, parent_b], data)`), and the node's data. Use `add_parent(child, parent)` if you need to wire parent
 links after nodes are already created:
 
 ```rust
@@ -322,7 +322,7 @@ struct PlaceData {
 | `define_hierarchy!(pub H [, data = T])` | Declares an unleveled hierarchy `H` and ID type `HId` |
 | `define_hierarchy!(pub H { L1, L2, ... } [, data = T])` | Declares a leveled hierarchy `H`, level enum `HLevel`, and ID type `HId` |
 | `load_hierarchy(nodes)` | Validates and loads a list or tree of `HierarchyNode\<H, K>` (from JSON, TOML, etc.) into an `IdRegistry\<K, HId>` |
-| `add_node(level, parents, data)` | Creates a node at `level` with no parent (`None`), one parent (`Some(p)`), or multiple parents (`[p1, p2]`) |
+| `add_node(level, parents, data)` | Creates a node at `level` with no parent (`None`), one parent (`Some(p)`), or multiple parents (an array, as in `add_node(level, [p1, p2], data)`) |
 | `add_parent(child, parent)` | Links an existing `parent` above an existing `child` (idempotent; panics on cycles) |
 | `node_level(node)` | Returns the level of `node` |
 | `node_data(node)` / `node_data_mut(node)` | Reads or updates the data stored on `node` |
