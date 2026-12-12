@@ -91,8 +91,8 @@ impl InfectionManager<CoreEpiExample> for Context {
     }
 }
 
-// Homogeneous mixing is the default; the antiviral reaches the loop through
-// `intrinsic_infectiousness`.
+// Homogeneous mixing is the default; the transmission loop applies the
+// antiviral modifier automatically.
 impl TransmissionManager<CoreEpiExample> for Context {}
 
 /// Final number infected and treated.

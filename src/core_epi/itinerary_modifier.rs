@@ -645,3 +645,567 @@ pub(super) fn apply_itinerary_modifiers<S: SettingKind>(
     }
     current
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ItineraryModifier;
+    use crate::core_epi::settings::test_support::*;
+    use crate::core_epi::settings::{Itinerary, ItineraryAssignment, SettingsExt};
+    use crate::prelude::*;
+    use crate::{define_modifier, define_settings};
+
+    #[test]
+    fn personal_itinerary_modifier_overrides_the_assignment() {
+        let (mut context, people) = context_with(3);
+        let home = home_for_all(&mut context, &people);
+        let community = context.create_population_setting_group(COMMUNITY, ());
+        assert_eq!(context.sample_setting::<Setting>(people[0]), None);
+        // The bound does not wait for an itinerary.
+        assert_eq!(context.max_setting_multiplier::<Setting>(people[0]), 2.0);
+
+        context.set_itinerary_assignment(Itinerary::new([(COMMUNITY, 1.0)]));
+        context.set_itinerary_modifier(
+            people[1],
+            CustomItinerary,
+            ItineraryModifier::new().replace(Itinerary::new([(HOME, 1.0)])),
+        );
+        assert_eq!(
+            context.sample_setting(people[0]),
+            Some((COMMUNITY, community))
+        );
+        assert_eq!(context.sample_setting(people[1]), Some((HOME, home)));
+        // Both are members at home, so both bounds allow for it.
+        assert_eq!(context.max_setting_multiplier::<Setting>(people[0]), 2.0);
+        assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 2.0);
+    }
+
+    #[test]
+    fn itinerary_modifier_zeroes_excluded_shares_without_mutating_membership() {
+        let (mut context, people) = context_with_work_alpha(3, 1.0);
+        let home = home_for_all(&mut context, &people);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.5), (WORK, 0.5)]));
+
+        let handle = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        // Membership stays intact, while effective presence and sampling exclude people[0] at work.
+        assert_eq!(context.setting_group(people[0], WORK), Some(work));
+        assert_eq!(context.setting_group(people[0], HOME), Some(home));
+        assert_eq!(context.setting_group_size(work), 3);
+        assert_eq!(context.setting_group_participants(work), 2);
+        assert_eq!(context.setting_member_share(people[0], work), 0.0);
+        assert_eq!(context.setting_member_multiplier(people[0], work), 0.0);
+        for _ in 0..20 {
+            assert_eq!(
+                context.sample_setting_contact(people[1], work),
+                Some(people[2])
+            );
+        }
+
+        // Replacing the same kind updates it; stale handle leaves the replacement untouched.
+        context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([WORK]),
+        );
+        context.clear_itinerary_modifier::<Setting>(handle);
+        assert_eq!(context.setting_member_share(people[0], work), 1.0);
+        assert_eq!(context.setting_member_share(people[0], home), 0.0);
+
+        context.remove_itinerary_modifier::<Setting>(people[0], HomeIsolation);
+        assert_eq!(context.setting_group_participants(work), 3);
+        assert!((context.setting_member_share(people[0], home) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bound_holds_across_itinerary_modifiers_and_removal() {
+        // Alone at home (multiplier 0), with two others at work (multiplier 2).
+        let (mut context, people) = context_with_work_alpha(3, 1.0);
+        home_for_all(&mut context, &people[..1]);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.5), (WORK, 0.5)]));
+
+        // Isolated at home: a bound from the current itinerary alone would be
+        // 0, ending the transmission loop before isolation does.
+        let handle = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        let bound = context.max_setting_multiplier::<Setting>(people[0]);
+        assert_eq!(bound, 2.0);
+
+        context.clear_itinerary_modifier::<Setting>(handle);
+        for _ in 0..50 {
+            let (_setting, group) = context.sample_setting::<Setting>(people[0]).unwrap();
+            assert!(context.setting_member_multiplier(people[0], group) <= bound);
+        }
+        assert_eq!(context.max_setting_multiplier::<Setting>(people[0]), bound);
+    }
+
+    #[test]
+    fn composable_itinerary_modifiers_stack_by_priority_and_preserve_independent_lifetimes() {
+        let (mut context, people) = context_with_work_alpha(4, 1.0);
+        let hospital = context.add_setting_kind::<Setting>("Hospital", 0.0);
+        let home = home_for_all(&mut context, &people);
+        let work = context.create_setting_group(WORK, ());
+        let ward = context.create_setting_group(hospital, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+            context.add_setting_member(ward, p);
+        }
+        context.create_population_setting_group(COMMUNITY, ());
+        context.set_itinerary_assignment(Itinerary::new([
+            (HOME, 0.3),
+            (WORK, 0.5),
+            (COMMUNITY, 0.2),
+        ]));
+
+        // Policy (priority 0): weekend shifts Work 50/50 to Home and Community.
+        context.set_itinerary_policy(
+            Weekend,
+            ItineraryModifier::new().redirect(WORK, [(HOME, 0.5), (COMMUNITY, 0.5)]),
+        );
+        let p0 = people[0];
+        let after_weekend = context.itinerary::<Setting>(p0).unwrap();
+        assert!((after_weekend.ratio(HOME) - 0.55).abs() < 1e-12);
+        assert_eq!(after_weekend.ratio(WORK), 0.0);
+        assert!((after_weekend.ratio(COMMUNITY) - 0.45).abs() < 1e-12);
+
+        // Per-person isolation (priority 10) + quarantine (priority 10) stack independently.
+        let iso = context.set_itinerary_modifier(
+            p0,
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]).priority(10),
+        );
+        let quar = context.set_itinerary_modifier(
+            p0,
+            Quarantine,
+            ItineraryModifier::new().restrict([HOME]).priority(10),
+        );
+        assert_eq!(context.itinerary::<Setting>(p0).unwrap().ratio(HOME), 1.0);
+
+        // Hospitalization (priority 20) overrides isolation and quarantine.
+        let hosp = context.set_itinerary_modifier(
+            p0,
+            Hospitalized,
+            ItineraryModifier::new()
+                .replace(Itinerary::new([(hospital, 1.0)]))
+                .priority(20),
+        );
+        assert_eq!(
+            context.itinerary::<Setting>(p0).unwrap().ratio(hospital),
+            1.0
+        );
+        assert_eq!(context.setting_member_share(p0, ward), 1.0);
+        assert_eq!(context.setting_member_share(p0, home), 0.0);
+
+        // Discharge restores HomeIsolation + Quarantine underneath.
+        context.clear_itinerary_modifier::<Setting>(hosp);
+        assert_eq!(context.itinerary::<Setting>(p0).unwrap().ratio(HOME), 1.0);
+
+        // Clearing isolation leaves quarantine active.
+        context.clear_itinerary_modifier::<Setting>(iso);
+        assert_eq!(context.itinerary::<Setting>(p0).unwrap().ratio(HOME), 1.0);
+
+        // Clearing quarantine restores the Weekend policy underneath.
+        context.clear_itinerary_modifier::<Setting>(quar);
+        let restored = context.itinerary::<Setting>(p0).unwrap();
+        assert!((restored.ratio(HOME) - 0.55).abs() < 1e-12);
+        assert!((restored.ratio(COMMUNITY) - 0.45).abs() < 1e-12);
+
+        // Complete isolation (`clear`) zeroes all shares and returns None.
+        let full_iso = context.set_itinerary_modifier(
+            p0,
+            HomeIsolation,
+            ItineraryModifier::<Setting>::new().clear().priority(30),
+        );
+        assert_eq!(context.itinerary::<Setting>(p0), None);
+        assert_eq!(context.setting_member_share(p0, home), 0.0);
+        context.clear_itinerary_modifier::<Setting>(full_iso);
+
+        // Clearing the Weekend policy restores the base itinerary.
+        context.clear_itinerary_policy::<Setting>(Weekend);
+        let base = context.itinerary::<Setting>(p0).unwrap();
+        assert!((base.ratio(WORK) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn itinerary_modifier_group_resolves_highest_priority_and_supports_exemptions() {
+        let (mut context, people) = context_with_work_alpha(3, 1.0);
+        home_for_all(&mut context, &people);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.2), (WORK, 0.8)]));
+
+        let county_resident = people[0];
+        let exempted = people[1];
+        let state_only = people[2];
+
+        // State WFH: 50% of Work -> Home (priority 1).
+        context.set_itinerary_policy(
+            StateWfh,
+            ItineraryModifier::new()
+                .redirect(WORK, [(HOME, 0.5)])
+                .group(WfhGroup)
+                .priority(1),
+        );
+        // County WFH: 80% of Work -> Home (priority 2) for county_resident and exempted.
+        context.set_itinerary_policy(
+            CountyWfh,
+            ItineraryModifier::new()
+                .redirect(WORK, [(HOME, 0.8)])
+                .group(WfhGroup)
+                .priority(2)
+                .when(move |_, p| p == county_resident || p == exempted),
+        );
+        // Exemption: priority 3 no-op in WfhGroup cancels lower-priority WFH rules for `exempted`.
+        context.set_itinerary_modifier(
+            exempted,
+            WfhExemption,
+            ItineraryModifier::<Setting>::new()
+                .group(WfhGroup)
+                .priority(3),
+        );
+
+        // State-only: 50% of 0.8 = 0.4 left at Work.
+        assert!(
+            (context
+                .itinerary::<Setting>(state_only)
+                .unwrap()
+                .ratio(WORK)
+                - 0.4)
+                .abs()
+                < 1e-12
+        );
+        // County resident: 20% of 0.8 = 0.16 left at Work (not stacked to 0.08!).
+        assert!(
+            (context
+                .itinerary::<Setting>(county_resident)
+                .unwrap()
+                .ratio(WORK)
+                - 0.16)
+                .abs()
+                < 1e-12
+        );
+        // Exempted worker: full 0.8 at Work.
+        assert!((context.itinerary::<Setting>(exempted).unwrap().ratio(WORK) - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    #[should_panic(expected = "Combine::HighestPriority")]
+    fn itinerary_modifier_group_rejects_non_priority_combine_rules() {
+        let _ = ItineraryModifier::<Setting>::new().group(MinGroup);
+    }
+
+    #[test]
+    fn clock_time_itinerary_modifiers_sync_participation_lazily_without_scheduling_plans() {
+        let (mut context, people) = context_with_work_alpha(20, 1.0);
+        let home = home_for_all(&mut context, &people[..2]);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        let community = context.create_population_setting_group(COMMUNITY, ());
+        context.set_itinerary_assignment(Itinerary::new([
+            (HOME, 0.2),
+            (WORK, 0.5),
+            (COMMUNITY, 0.3),
+        ]));
+
+        // Windowed per-person isolation (5.0..10.0) and windowed policy (15.0..20.0).
+        context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new()
+                .restrict([HOME])
+                .clock_time(5.0..10.0),
+        );
+        context.set_itinerary_policy(
+            Weekend,
+            ItineraryModifier::new()
+                .redirect(WORK, [(HOME, 1.0)])
+                .clock_time(15.0..20.0),
+        );
+
+        // Without any plans, execute() finishes immediately at t = 0.0 (windows do not keep sim alive).
+        context.execute();
+        assert_eq!(context.get_current_time(), 0.0);
+
+        // Prime caches at t = 0.0 (neither window active).
+        let base_home = context.setting_group_effective_size(home);
+        let base_work = context.setting_group_effective_size(work);
+        let base_comm = context.setting_group_effective_size(community);
+        assert!((base_home - 0.4).abs() < 1e-12);
+        assert_eq!(context.setting_group_participants(work), 20);
+
+        let p0 = people[0];
+        context.add_plan(6.0, move |ctx| {
+            // Per-person isolation window is active: p0 is 100% at Home, 0% at Work/Community.
+            assert_eq!(ctx.setting_member_share(p0, home), 1.0);
+            assert_eq!(ctx.setting_member_share(p0, work), 0.0);
+            assert!((ctx.setting_group_effective_size(home) - 1.2).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(work) - (base_work - 0.5)).abs() < 1e-12);
+            assert!(
+                (ctx.setting_group_effective_size(community) - (base_comm - 0.3)).abs() < 1e-12
+            );
+            assert_eq!(ctx.setting_group_participants(work), 19);
+        });
+        context.add_plan(11.0, move |ctx| {
+            // Per-person isolation window ended: all caches return to base.
+            assert!((ctx.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(work) - base_work).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(community) - base_comm).abs() < 1e-12);
+            assert_eq!(ctx.setting_group_participants(work), 20);
+        });
+        context.add_plan(16.0, move |ctx| {
+            // Policy window active: everyone's Work share moved to Home (so p0, p1 have 0.7 Home;
+            // p2..p20 have no Home group so their 0.3 Community renormalizes to 1.0).
+            assert_eq!(ctx.setting_group_participants(work), 0);
+            assert_eq!(ctx.setting_group_effective_size(work), 0.0);
+            assert!((ctx.setting_group_effective_size(home) - 1.4).abs() < 1e-12);
+        });
+        context.add_plan(21.0, move |ctx| {
+            // Policy window ended: all caches return to base.
+            assert!((ctx.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(work) - base_work).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(community) - base_comm).abs() < 1e-12);
+            assert_eq!(ctx.setting_group_participants(work), 20);
+        });
+        context.execute();
+    }
+
+    #[test]
+    fn when_property_itinerary_policy_syncs_caches_and_unsubscribes_on_clear() {
+        let (mut context, people) = context_with_work_alpha(20, 1.0);
+        let home = home_for_all(&mut context, &people[..2]);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.4), (WORK, 0.6)]));
+
+        let policy_handle = context.set_itinerary_policy(
+            ChildStayHome,
+            ItineraryModifier::new()
+                .exclude([WORK])
+                .when_property(|is_child: IsChild| is_child.0),
+        );
+
+        // Prime caches while everyone is Adult.
+        let base_home = context.setting_group_effective_size(home);
+        let base_work = context.setting_group_effective_size(work);
+        assert!((base_home - 0.8).abs() < 1e-12);
+        assert_eq!(context.setting_group_participants(work), 20);
+
+        // Flipping AgeGroup -> Child updates derived IsChild and syncs both caches immediately.
+        context.set_property(people[0], AgeGroup::Child);
+        assert!((context.setting_group_effective_size(home) - 1.4).abs() < 1e-12);
+        assert!((context.setting_group_effective_size(work) - (base_work - 0.6)).abs() < 1e-12);
+        assert_eq!(context.setting_group_participants(work), 19);
+
+        // Clearing policy restores shares and unsubscribes the hook cleanly.
+        context.clear_itinerary_policy::<Setting>(policy_handle);
+        assert!((context.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+        assert!((context.setting_group_effective_size(work) - base_work).abs() < 1e-12);
+        context.set_property(people[0], AgeGroup::Adult);
+        assert!((context.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scale_transform_and_setting_group_data_mut_work() {
+        define_settings!(DataSetting for Person { Home, Work }, data = usize);
+        let mut context = Context::new();
+        context.set_setting_alpha(DataSetting::Home, 1.0);
+        context.set_setting_alpha(DataSetting::Work, 1.0);
+        let home = context.create_setting_group(DataSetting::Home, 0);
+        *context.setting_group_data_mut(home) += 5;
+        assert_eq!(*context.setting_group_data(home), 5);
+
+        let person = context.add_entity(Person).unwrap();
+        context.set_itinerary_assignment(Itinerary::new([
+            (DataSetting::Home, 0.5),
+            (DataSetting::Work, 0.5),
+        ]));
+        context.set_itinerary_modifier(
+            person,
+            CustomItinerary,
+            ItineraryModifier::new().scale(DataSetting::Work, 3.0),
+        );
+        let scaled = context.itinerary::<DataSetting>(person).unwrap();
+        assert!((scaled.ratio(DataSetting::Home) - 0.25).abs() < 1e-12);
+        assert!((scaled.ratio(DataSetting::Work) - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    #[should_panic(expected = "different setting type")]
+    fn itinerary_modifier_handle_cannot_clear_another_setting_type() {
+        define_settings!(OtherSetting for Person { Room });
+        let (mut context, people) = context_with(1);
+        context.set_setting_alpha(OtherSetting::Room, 1.0);
+        let handle = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        context.clear_itinerary_modifier::<OtherSetting>(handle);
+    }
+
+    #[test]
+    fn clear_all_itinerary_modifiers_wipes_only_target_kind_across_people() {
+        let (mut context, people) = context_with(2);
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.5), (WORK, 0.5)]));
+        let work = context.create_setting_group(WORK, ());
+        let home = context.create_setting_group(HOME, ());
+        for &person in &people {
+            context.add_setting_member(home, person);
+            context.add_setting_member(work, person);
+        }
+
+        context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        context.set_itinerary_modifier(
+            people[1],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        context.set_itinerary_modifier(
+            people[1],
+            Quarantine,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+
+        assert!((context.setting_group_effective_size(work) - 0.0).abs() < 1e-12);
+
+        context.clear_all_itinerary_modifiers::<Setting>(HomeIsolation);
+
+        // people[0] returns to Work; people[1] still has Quarantine keeping them at Home.
+        assert!((context.setting_member_share(people[0], work) - 0.5).abs() < 1e-12);
+        assert!((context.setting_member_share(people[1], work) - 0.0).abs() < 1e-12);
+        assert!((context.setting_group_effective_size(work) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multiple_property_hooks_on_same_property_and_derived_keep_caches_exact() {
+        define_property!(
+            enum DiseaseState {
+                Susceptible,
+                Mild,
+                Severe,
+            },
+            Person,
+            default_const = DiseaseState::Susceptible
+        );
+        define_derived_property!(
+            struct IsSevere(bool),
+            Person,
+            [DiseaseState],
+            |state| IsSevere(state == DiseaseState::Severe)
+        );
+        define_modifier!(MildHome);
+        define_modifier!(SevereClear);
+        define_modifier!(DerivedSevereBoost);
+
+        // Use > 16 members so groups stay on the incremental delta cache path.
+        let (mut context, people) = context_with(24);
+        let home = context.create_setting_group(HOME, ());
+        let work = context.create_setting_group(WORK, ());
+        for &person in &people {
+            context.add_setting_member(home, person);
+            context.add_setting_member(work, person);
+        }
+
+        // Combine by_property + two when_property policies on DiseaseState + derived IsSevere.
+        context.set_itinerary_assignment(ItineraryAssignment::by_property(
+            |state: DiseaseState| match state {
+                DiseaseState::Susceptible => Itinerary::new([(HOME, 0.4), (WORK, 0.6)]),
+                DiseaseState::Mild => Itinerary::new([(HOME, 0.8), (WORK, 0.2)]),
+                DiseaseState::Severe => Itinerary::new([(HOME, 0.5), (WORK, 0.5)]),
+            },
+        ));
+        context.set_itinerary_policy(
+            MildHome,
+            ItineraryModifier::new()
+                .restrict([HOME])
+                .when_property(|state: DiseaseState| state == DiseaseState::Mild)
+                .priority(5),
+        );
+        context.set_itinerary_policy(
+            SevereClear,
+            ItineraryModifier::<Setting>::new()
+                .clear()
+                .when_property(|state: DiseaseState| state == DiseaseState::Severe)
+                .priority(10),
+        );
+        context.set_itinerary_policy(
+            DerivedSevereBoost,
+            ItineraryModifier::<Setting>::new()
+                .clear()
+                .when_property(|severe: IsSevere| severe.0)
+                .priority(15),
+        );
+
+        let assert_exact = |ctx: &Context| {
+            for group in [home, work] {
+                let expected_total: f64 = people
+                    .iter()
+                    .map(|&p| ctx.setting_member_share(p, group))
+                    .sum();
+                let expected_participants = people
+                    .iter()
+                    .filter(|&&p| ctx.setting_member_share(p, group) > 0.0)
+                    .count();
+                assert!(
+                    (ctx.setting_group_effective_size(group) - expected_total).abs() < 1e-10,
+                    "effective size mismatch: got {}, expected {}",
+                    ctx.setting_group_effective_size(group),
+                    expected_total
+                );
+                assert_eq!(ctx.setting_group_participants(group), expected_participants);
+            }
+        };
+
+        // Prime caches.
+        assert_exact(&context);
+
+        // Transition Mild -> Severe -> Susceptible -> Mild across several people.
+        for &person in &people[..6] {
+            context.set_property(person, DiseaseState::Mild);
+            assert_exact(&context);
+            context.set_property(person, DiseaseState::Severe);
+            assert_exact(&context);
+            // Setting the same value again must not corrupt caches or leak a pending snapshot.
+            context.set_property(person, DiseaseState::Severe);
+            assert_exact(&context);
+            context.set_property(person, DiseaseState::Susceptible);
+            assert_exact(&context);
+        }
+
+        // Re-entrant set_property inside a PropertyChangeEvent handler must also stay exact.
+        let trigger = people[6];
+        let follower = people[7];
+        context.subscribe_to_event(
+            move |ctx, event: PropertyChangeEvent<Person, DiseaseState>| {
+                if event.entity_id == trigger && event.current == DiseaseState::Severe {
+                    ctx.set_property(follower, DiseaseState::Mild);
+                }
+            },
+        );
+        context.set_property(trigger, DiseaseState::Severe);
+        assert_exact(&context);
+    }
+}

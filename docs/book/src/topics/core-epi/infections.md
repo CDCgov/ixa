@@ -88,7 +88,7 @@ carries two pieces of metadata:
   and `on_infected`. Seeds carry `Details::default()` (or explicit details via
   `seed_infections_with`).
 - **`InfectionManager::Place`**: transient metadata about **how or
-  where the contact attempt occurred** (such as `(Setting, SettingGroupId<Setting>)` or
+  where the contact attempt occurred** (such as `(Setting, SettingGroupId\<Setting>)` or
   a hybrid contact enum, or `()`). It is passed to modifiers, policies, and
   `on_infected` (`None` for seeds), and is not stored on past infections.
 

@@ -45,7 +45,7 @@ fn accept_proposal(&self, person: PersonId, total: f64, forecast: f64) -> bool {
 When a proposal fires:
 
 1. `evaluate_forecast` thins the proposal against `forecast` (the model's base
-   rate times contact bound) and returns `Option<ContactAttempt<Entity, Details, Place>>`.
+   rate times contact bound) and returns `Option\<ContactAttempt\<Entity, Details, Place>>`.
 2. The loop evaluates the infector's active infectiousness
    [modifiers and policies](modifiers.md) using `attempt.place` and
    thins against the infector's modifier bound.
@@ -73,12 +73,12 @@ Most models describe contact structure with these `TransmissionManager` methods:
 | `sample_contact(person)`         | `ContactAttempt` carrying contact, details, and place     | Uniformly random other person, with `details_from`     |
 | `details_from(person)`           | Infection details passed on by `person`                   | `Details::default()`                                   |
 
-`ContactAttempt<E, D, R>` carries three fields:
+`ContactAttempt\<E, D, R>` carries three fields:
 
-- `contact`: the contacted `EntityId<E>`.
+- `contact`: the contacted `EntityId\<E>`.
 - `details`: persistent [infection details](infections.md#infection-details-vs-place)
   (such as a variant, or `()`).
-- `place`: an `Option<Self::Place>` describing **how or
+- `place`: an `Option\<Self::Place>` describing **how or
   where** this contact attempt happened. Unlike `Details`, `Place` is
   transient: it is passed to modifiers, policies, and `on_infected`, and is not
   stored on `PastInfection`. It does not need to implement `Default`.

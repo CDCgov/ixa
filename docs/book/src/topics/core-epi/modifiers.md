@@ -26,11 +26,11 @@ Each family has two scopes:
 | --- | --- | --- |
 | Builder | `TransmissionModifier::new()` | `ItineraryModifier::new()` |
 | Per-person install | `set_modifier(person, kind, effect)` | `set_itinerary_modifier(person, kind, effect)` |
-| Per-person remove | `remove_modifier(person, kind)` | `remove_itinerary_modifier::<S>(person, kind)` |
-| Clear handle | `clear_modifier(handle)` | `clear_itinerary_modifier::<S>(handle)` |
-| Clear kind for all | `clear_all_modifiers(kind)` | `clear_all_itinerary_modifiers::<S>(kind)` |
+| Per-person remove | `remove_modifier(person, kind)` | `remove_itinerary_modifier::\<S>(person, kind)` |
+| Clear handle | `clear_modifier(handle)` | `clear_itinerary_modifier::\<S>(handle)` |
+| Clear kind for all | `clear_all_modifiers(kind)` | `clear_all_itinerary_modifiers::\<S>(kind)` |
 | Policy install | `set_policy(kind, effect)` | `set_itinerary_policy(kind, effect)` |
-| Policy clear | `clear_policy(handle_or_kind)` | `clear_itinerary_policy::<S>(handle_or_kind)` |
+| Policy clear | `clear_policy(handle_or_kind)` | `clear_itinerary_policy::\<S>(handle_or_kind)` |
 | Handle types | `ModifierHandle`, `PolicyHandle` | `ItineraryModifierHandle`, `ItineraryPolicyHandle` |
 
 ## Shared building blocks
@@ -80,12 +80,12 @@ to its pathogen model or setting type):
   installation. If the kind was already replaced by a newer installation, the
   stale handle is a no-op.
 - Pass a **kind** to `remove_modifier(person, kind)` /
-  `remove_itinerary_modifier::<S>(person, kind)` to remove that kind from one
+  `remove_itinerary_modifier::\<S>(person, kind)` to remove that kind from one
   person.
 - Pass a **kind** to `clear_all_modifiers(kind)` /
-  `clear_all_itinerary_modifiers::<S>(kind)` to clear that per-person kind
+  `clear_all_itinerary_modifiers::\<S>(kind)` to clear that per-person kind
   across every person, or to `clear_policy(kind)` /
-  `clear_itinerary_policy::<S>(kind)` to clear a policy unconditionally.
+  `clear_itinerary_policy::\<S>(kind)` to clear a policy unconditionally.
 - Passing an empty ungrouped modifier (`TransmissionModifier::new()` or
   `ItineraryModifier::new()`) to `set_*` also removes that entry.
 
@@ -215,7 +215,7 @@ reforecasts that person; raising a policy bound reforecasts all currently
 infectious people automatically.
 
 When constructing a `TransmissionModifier` outside a `set_modifier` or
-`set_policy` call, use `TransmissionModifier::for_model::<MyModel>()` so chained
+`set_policy` call, use `TransmissionModifier::for_model::\<MyModel>()` so chained
 `.when(...)` and `.when_place(...)` closures infer their parameter types without
 annotations.
 
@@ -326,7 +326,7 @@ context.set_policy(
 > Each installed policy is evaluated on every contact attempt (`O(policies)`).
 > That is fast for a handful of statewide or regional policies. If your model
 > has dozens to thousands of county- or district-specific policies, store the
-> per-zone factor (such as `Option<StepFn>`) on each node in a
+> per-zone factor (such as `Option\<StepFn>`) on each node in a
 > [hierarchy](../hierarchies.md) and install a **single** policy whose closure
 > walks `ctx.ancestors(zone)` in `O(depth)`:
 >
@@ -419,7 +419,7 @@ Transforms on an `ItineraryModifier` chain in call order:
 | `.scale(setting, factor)` | Multiplies `setting`'s share by `factor` and renormalizes |
 | `.replace(itinerary)` | Replaces the current itinerary outright |
 | `.clear()` | Complete isolation: empties the itinerary (`None`, zero contacts everywhere) |
-| `.transform(f)` | Custom `Fn(&Context, EntityId, Option<Itinerary>) -> Option<Itinerary>` |
+| `.transform(f)` | Custom `Fn(&Context, EntityId, Option\<Itinerary>) -> Option\<Itinerary>` |
 
 ### Stacking order, priorities, and groups
 
@@ -427,7 +427,7 @@ Because itinerary transforms do not commute, active matching modifiers are
 applied in a deterministic pipeline:
 
 1. Within any `.group(G)` (`Combine::HighestPriority`), only the highest-priority
-   active entry runs. An empty `ItineraryModifier::<Setting>::new().group(G).priority(high)`
+   active entry runs. An empty `ItineraryModifier::\<Setting>::new().group(G).priority(high)`
    acts as an exemption canceling lower-priority entries in `G`.
 2. Surviving modifiers run sequentially in **ascending `.priority(...)`** order
    (on equal priority: policies run before per-person modifiers, then in
@@ -542,8 +542,8 @@ context.set_itinerary_policy(
   person's share in a setting, their `setting_member_share` becomes `0.0`, they
   contribute `0.0` to `setting_group_effective_size`, they drop out of
   `setting_group_participants`, and they are never sampled as a contact there.
-- **Inspecting the result**: `context.itinerary::<Setting>(person)` returns the
-  final composed `Option<Itinerary<Setting>>` at the current simulation time.
+- **Inspecting the result**: `context.itinerary::\<Setting>(person)` returns the
+  final composed `Option\<Itinerary\<Setting>>` at the current simulation time.
 - **Transmission loop**: models that use itinerary modifiers should use
   `max_setting_multiplier` and `evaluate_setting_forecast` (see
   [Changing itineraries or groups](settings.md#using-settings-in-the-loop)).

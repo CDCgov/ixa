@@ -62,7 +62,7 @@ assert_eq!(context.setting_kind_by_name::<Setting>("church"), Some(church));
 ## Group data and hierarchies
 
 Each group instance is identified by a lightweight typed handle
-`SettingGroupId<Setting>`. Pass `, data = T` to `define_settings!` (mirroring
+`SettingGroupId\<Setting>`. Pass `, data = T` to `define_settings!` (mirroring
 `define_network!`) to store arbitrary per-group data directly on each group,
 with no `Copy` bound and no `Property` machinery. When `, data = ...` is
 omitted, the data type defaults to `()`.
@@ -246,9 +246,9 @@ them should use the "Changing itineraries or groups" approach below.
 
 ## Using settings in the loop
 
-Set `type Place = (Setting, SettingGroupId<Setting>);` on `InfectionManager` so
+Set `type Place = (Setting, SettingGroupId\<Setting>);` on `InfectionManager` so
 every attempt carries both the setting kind and the specific
-`SettingGroupId<Setting>` where it happened. Policies can then inspect the
+`SettingGroupId\<Setting>` where it happened. Policies can then inspect the
 setting kind, the group ID, or any data stored on the group via
 `setting_group_data`.
 
@@ -261,7 +261,7 @@ drawn in proportion to each other member's participation share.
 `current_setting_multiplier`: the average of the person's group multipliers,
 weighted by their itinerary. The forecast uses that multiplier directly, so no
 proposals are rejected, and `sample_contact` delegates to
-`sample_setting_attempt::<Setting>`:
+`sample_setting_attempt::\<Setting>`:
 
 ```rust
 impl TransmissionManager<Flu> for Context {
@@ -281,7 +281,7 @@ impl TransmissionManager<Flu> for Context {
 **Changing itineraries or groups.** When members are deactivated and reactivated,
 groups open and close, or itinerary modifiers are active, forecast at
 `max_setting_multiplier` and delegate `evaluate_forecast` to
-`evaluate_setting_forecast::<Setting>`:
+`evaluate_setting_forecast::\<Setting>`:
 
 ```rust
 impl TransmissionManager<Flu> for Context {
