@@ -156,7 +156,7 @@ with `is_setting_member_active(group, person)`, or query assigned groups
 `assigned_setting_group(person, setting)` and
 `assigned_setting_groups(person, setting)`.
 
-To close or reopen an entire group in O(1) without touching its member list,
+To close or reopen an entire group without modifying its member list,
 call `set_setting_group_active(group, false / true)`:
 
 ```rust

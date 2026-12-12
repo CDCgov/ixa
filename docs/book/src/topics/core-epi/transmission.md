@@ -227,7 +227,9 @@ This is always safe to call and is a no-op for uninfected people. Call it when:
   when they join or become active in a group, its current members
   (`setting_group_members`), whose multipliers rise too;
 - you use `max_setting_multiplier` and groups gain new members:
-  - a person joins a group: reforecast that person;
+  - a person joins a group, or leaves their last list group of a kind that has
+    a population group (which returns them to the population group): reforecast
+    that person;
   - a group exceeds its previous maximum size: reforecast its current members
     (`setting_group_members`);
   - a person becomes active again in a group via `set_setting_member_active` or

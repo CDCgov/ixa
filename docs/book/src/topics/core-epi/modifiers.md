@@ -85,10 +85,10 @@ that kind from `person`.
 ## Time windows and time-varying factors
 
 `clock_time` limits a modifier or policy to a simulation-time range
-(`10.0..60.0`, `10.0..`, `..=60.0`), while `infection_time` limits it to a
-window relative to each person's current infection time (`1.0..5.0`, `0.0..`).
-Windows are checked on read, so they schedule no plans and do not keep the
-simulation running:
+(`10.0..60.0`, `10.0..`, `..=60.0`). Windows are checked on read, so they
+schedule no plans and do not keep the simulation running. For windows relative
+to a person's infection time, check `ctx.infection_time(person)` inside
+`infectiousness_fn` or `.when(...)`:
 
 ```rust
 // Clock-time window on one person:
@@ -334,7 +334,10 @@ fn combine_infectiousness_modifiers(
 ```
 
 `ActiveModifiers` methods: `product()`, `min()`, `max()`,
-`contains(kind)`, `get(kind)`, `values()`, `len()`, and `is_empty()`.
+`contains(kind)`, `get(kind)`, `contains_group(group)`, `get_group(group)`,
+`values()`, `len()`, and `is_empty()`. Entries in a `ModifierGroup` are resolved
+before reaching `ActiveModifiers` and are inspected with `contains_group` /
+`get_group`.
 
 On infectiousness, the combined factor must stay at or below the product of the
 active factors clamped to at least `1.0` so the transmission loop's forecast

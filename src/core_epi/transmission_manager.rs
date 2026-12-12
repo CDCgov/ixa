@@ -311,13 +311,13 @@ fn schedule_proposal<M, C>(
                 .rate(d)
                 .max(forecast_fn.rate(d_prev))
                 .max(forecast_fn.rate(d_next));
-            (proposal_time, model_forecast * bound)
+            (proposal_time, model_forecast)
         })
     };
 
-    if let Some((proposal_time, forecast)) = proposal {
+    if let Some((proposal_time, model_forecast)) = proposal {
         context.add_plan(proposal_time, move |ctx| {
-            handle_proposal::<M>(ctx, infector, forecast, generation);
+            handle_proposal::<M>(ctx, infector, model_forecast, bound, generation);
         });
     }
 }
@@ -325,7 +325,8 @@ fn schedule_proposal<M, C>(
 fn handle_proposal<M>(
     context: &mut Context,
     infector: EntityId<<Context as InfectionManager<M>>::Entity>,
-    forecast: f64,
+    model_forecast: f64,
+    scheduled_bound: f64,
     generation: u32,
 ) where
     M: 'static,
@@ -337,12 +338,6 @@ fn handle_proposal<M>(
     if state.generation != generation {
         return;
     }
-    let bound = state.bound;
-    let model_forecast = if bound == 1.0 {
-        forecast
-    } else {
-        forecast / bound
-    };
     let attempt = if model_forecast > 0.0 {
         context.evaluate_forecast(infector, model_forecast)
     } else {
@@ -353,12 +348,14 @@ fn handle_proposal<M>(
             let infectiousness =
                 infectiousness_through::<M, _>(context, infector, attempt.place.as_ref());
             assert!(
-                infectiousness <= bound * (1.0 + BOUND_TOLERANCE),
+                infectiousness <= scheduled_bound * (1.0 + BOUND_TOLERANCE),
                 "infectiousness modifiers of {infector:?} combine to {infectiousness}, above \
-                 their bound {bound}: a combiner must not exceed the product of the factors \
-                 above 1"
+                 their bound {scheduled_bound}: a combiner must not exceed the product of the \
+                 factors above 1"
             );
-            sample_if_uncertain(context, infectiousness / bound)
+            sample_if_uncertain(context, infectiousness / scheduled_bound)
+        } else if scheduled_bound > 1.0 {
+            sample_if_uncertain(context, 1.0 / scheduled_bound)
         } else {
             true
         };

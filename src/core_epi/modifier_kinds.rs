@@ -56,6 +56,7 @@ pub struct ModifierHandle(pub(super) Option<PersonModifierRef>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PersonModifierRef {
+    pub(super) model: TypeId,
     pub(super) person: usize,
     pub(super) key: ModifierKey,
     pub(super) generation: u32,
@@ -64,8 +65,9 @@ pub(super) struct PersonModifierRef {
 impl ModifierHandle {
     pub(super) const EMPTY: Self = Self(None);
 
-    pub(super) fn new(person: usize, key: ModifierKey, generation: u32) -> Self {
+    pub(super) fn new<M: 'static>(person: usize, key: ModifierKey, generation: u32) -> Self {
         Self(Some(PersonModifierRef {
+            model: TypeId::of::<M>(),
             person,
             key,
             generation,
@@ -112,6 +114,7 @@ pub struct PolicyHandle(pub(super) Option<PolicyRef>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PolicyRef {
+    pub(super) model: TypeId,
     pub(super) key: ModifierKey,
     pub(super) generation: u32,
 }
@@ -119,8 +122,12 @@ pub(super) struct PolicyRef {
 impl PolicyHandle {
     pub(super) const EMPTY: Self = Self(None);
 
-    pub(super) fn new(key: ModifierKey, generation: u32) -> Self {
-        Self(Some(PolicyRef { key, generation }))
+    pub(super) fn new<M: 'static>(key: ModifierKey, generation: u32) -> Self {
+        Self(Some(PolicyRef {
+            model: TypeId::of::<M>(),
+            key,
+            generation,
+        }))
     }
 }
 
@@ -259,18 +266,28 @@ macro_rules! define_modifier_group {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ActiveEntryKey {
+    Kind(ModifierKey),
+    Group(ModifierGroupKey),
+}
+
 /// Active modifiers and policies on a person for one read, passed to
 /// [`InfectionManager::combine_infectiousness_modifiers`](crate::core_epi::InfectionManager::combine_infectiousness_modifiers)
 /// and
 /// [`InfectionManager::combine_susceptibility_modifiers`](crate::core_epi::InfectionManager::combine_susceptibility_modifiers).
+///
+/// Entries belonging to a [`ModifierGroup`] are resolved using the group's
+/// [`Combine`] rule before reaching this view and are inspected via
+/// [`contains_group`](Self::contains_group) and [`get_group`](Self::get_group).
 #[derive(Debug)]
 pub struct ActiveModifiers<'a> {
-    entries: &'a [(ModifierKey, f64)],
+    entries: &'a [(ActiveEntryKey, f64)],
 }
 
 impl<'a> ActiveModifiers<'a> {
     #[inline]
-    pub(super) fn new(entries: &'a [(ModifierKey, f64)]) -> Self {
+    pub(super) fn new(entries: &'a [(ActiveEntryKey, f64)]) -> Self {
         Self { entries }
     }
 
@@ -284,18 +301,18 @@ impl<'a> ActiveModifiers<'a> {
         self.entries.len()
     }
 
-    /// Whether any active entry has kind `kind`.
+    /// Whether any active ungrouped entry has kind `kind`.
     #[inline]
     pub fn contains<K: ModifierKind>(&self, kind: K) -> bool {
-        let key = kind.key();
+        let key = ActiveEntryKey::Kind(kind.key());
         self.entries.iter().any(|&(entry_key, _)| entry_key == key)
     }
 
-    /// Factor of `kind`, if active. If both a per-person modifier and a policy
-    /// share `kind`, returns their product.
+    /// Factor of ungrouped `kind`, if active. If both a per-person modifier and
+    /// a policy share `kind`, returns their product.
     #[inline]
     pub fn get<K: ModifierKind>(&self, kind: K) -> Option<f64> {
-        let key = kind.key();
+        let key = ActiveEntryKey::Kind(kind.key());
         let mut found = false;
         let mut product = 1.0;
         for &(entry_key, factor) in self.entries {
@@ -305,6 +322,23 @@ impl<'a> ActiveModifiers<'a> {
             }
         }
         found.then_some(product)
+    }
+
+    /// Whether any active entry resolved under [`ModifierGroup`] `group`.
+    #[inline]
+    pub fn contains_group<G: ModifierGroup>(&self, group: G) -> bool {
+        let key = ActiveEntryKey::Group(group.key());
+        self.entries.iter().any(|&(entry_key, _)| entry_key == key)
+    }
+
+    /// Resolved factor of [`ModifierGroup`] `group`, if active.
+    #[inline]
+    pub fn get_group<G: ModifierGroup>(&self, group: G) -> Option<f64> {
+        let key = ActiveEntryKey::Group(group.key());
+        self.entries
+            .iter()
+            .find(|&&(entry_key, _)| entry_key == key)
+            .map(|&(_, factor)| factor)
     }
 
     /// Every active factor.

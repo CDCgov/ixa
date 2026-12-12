@@ -7,7 +7,8 @@ pub use crate::entity::events::{
 };
 pub use crate::entity::property::{IndexableProperty, Property};
 pub use crate::entity::{
-    ContextEntitiesExt, ContextHierarchyExt, Entity, EntityId, Hierarchy, IdRegistry,
+    ContextEntitiesExt, ContextHierarchyExt, Entity, EntityId, Hierarchy, HierarchyLevel,
+    IdRegistry,
 };
 pub use crate::error::IxaError;
 pub use crate::global_properties::ContextGlobalPropertiesExt;

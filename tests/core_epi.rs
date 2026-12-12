@@ -2968,3 +2968,298 @@ fn delayed_constant_rate_stays_under_forecast_at_step_boundary() {
         context.execute();
     }
 }
+
+#[test]
+#[should_panic(expected = "different model")]
+fn modifier_handle_cannot_clear_another_models_modifier() {
+    struct ModelAlpha;
+    struct ModelBeta;
+
+    impl InfectionManager<ModelAlpha> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+    }
+
+    impl InfectionManager<ModelBeta> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+    }
+
+    define_modifier!(SharedKind);
+
+    let mut context = Context::new();
+    let person = context.add_entity(Person).unwrap();
+
+    let alpha_handle = InfectionManager::<ModelAlpha>::set_modifier(
+        &mut context,
+        person,
+        SharedKind,
+        TransmissionModifier::new().infectiousness(0.5),
+    );
+    let _beta_handle = InfectionManager::<ModelBeta>::set_modifier(
+        &mut context,
+        person,
+        SharedKind,
+        TransmissionModifier::new().infectiousness(0.25),
+    );
+
+    InfectionManager::<ModelBeta>::clear_modifier(&mut context, alpha_handle);
+}
+
+#[test]
+#[should_panic(expected = "different model")]
+fn policy_handle_cannot_clear_another_models_policy() {
+    struct ModelAlpha;
+    struct ModelBeta;
+
+    impl InfectionManager<ModelAlpha> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+    }
+
+    impl InfectionManager<ModelBeta> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+    }
+
+    define_modifier!(SharedPolicy);
+
+    let mut context = Context::new();
+    let alpha_handle = InfectionManager::<ModelAlpha>::set_policy(
+        &mut context,
+        SharedPolicy,
+        TransmissionModifier::new().infectiousness(0.5),
+    );
+    let _beta_handle = InfectionManager::<ModelBeta>::set_policy(
+        &mut context,
+        SharedPolicy,
+        TransmissionModifier::new().infectiousness(0.25),
+    );
+
+    InfectionManager::<ModelBeta>::clear_policy(&mut context, alpha_handle);
+}
+
+#[test]
+fn removing_high_infectiousness_modifier_preserves_model_forecast_and_rate() {
+    #[derive(Default)]
+    struct ForecastCheckState {
+        accepted_attempts: usize,
+    }
+
+    define_data_plugin!(
+        ForecastCheckPlugin,
+        ForecastCheckState,
+        ForecastCheckState::default()
+    );
+    define_modifier!(Cough);
+
+    struct ForecastCheckModel;
+
+    impl InfectionManager<ForecastCheckModel> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(2.0, 200.0).into()
+        }
+
+        fn base_susceptibility(&self, person: PersonId, infector: Option<PersonId>, _: &()) -> f64 {
+            if infector.is_some() && Some(person) != infector {
+                1.0
+            } else {
+                0.0
+            }
+        }
+
+        fn on_infected(
+            &mut self,
+            infector: Option<PersonId>,
+            infectee: PersonId,
+            _: (),
+            _: Option<()>,
+        ) {
+            if infector.is_some() {
+                self.get_data_mut(ForecastCheckPlugin).accepted_attempts += 1;
+                InfectionManager::<ForecastCheckModel>::set_infectiousness_rate_fn(
+                    self,
+                    infectee,
+                    ConstantRateFn::new(0.0, 0.0),
+                    (),
+                );
+            }
+        }
+    }
+
+    impl TransmissionManager<ForecastCheckModel> for Context {
+        fn evaluate_forecast(
+            &self,
+            person: PersonId,
+            forecast: f64,
+        ) -> Option<ContactAttempt<Person, (), ()>> {
+            assert!(
+                (forecast - 2.0).abs() < 1e-12,
+                "evaluate_forecast should receive the model forecast 2.0, got {forecast}"
+            );
+            let total = InfectionManager::<ForecastCheckModel>::infectiousness_rate(self, person)?;
+            if !TransmissionManager::<ForecastCheckModel>::accept_proposal(
+                self, person, total, forecast,
+            ) {
+                return None;
+            }
+            TransmissionManager::<ForecastCheckModel>::sample_contact(self, person)
+        }
+    }
+
+    let mut context = Context::new();
+    context.init_random(99);
+    let infector = context.add_entity(Person).unwrap();
+    let _target = context.add_entity(Person).unwrap();
+
+    // Schedule proposals at bound = 3.0, then clear the modifier before they fire.
+    InfectionManager::<ForecastCheckModel>::set_modifier(
+        &mut context,
+        infector,
+        Cough,
+        TransmissionModifier::new().infectiousness(3.0),
+    );
+    TransmissionManager::<ForecastCheckModel>::setup_transmission_loop(&mut context);
+    TransmissionManager::<ForecastCheckModel>::seed_infection(&mut context, infector);
+    context.add_plan(0.01, move |ctx| {
+        InfectionManager::<ForecastCheckModel>::remove_modifier(ctx, infector, Cough);
+    });
+    context.execute();
+
+    // Expected attempts over ~200 days at rate 2.0 is ~400 (unthinned 3x would be ~1200).
+    let attempts = context.get_data(ForecastCheckPlugin).accepted_attempts;
+    assert!(
+        (300..=500).contains(&attempts),
+        "expected ~400 attempts after clearing 3x modifier, got {attempts}"
+    );
+}
+
+#[test]
+fn active_modifiers_exposes_resolved_groups_deterministically() {
+    use ixa::core_epi::{ActiveModifiers, Combine};
+    use ixa::define_modifier_group;
+
+    define_modifier_group!(MaskingGroup, Combine::HighestPriority);
+    define_modifier!(CountyMask);
+    define_modifier!(DistrictMask);
+    define_modifier!(Antiviral);
+
+    struct GroupCombinerModel;
+
+    impl InfectionManager<GroupCombinerModel> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+
+        fn combine_infectiousness_modifiers(
+            &self,
+            _person: PersonId,
+            active: &ActiveModifiers,
+        ) -> f64 {
+            assert!(active.contains_group(MaskingGroup));
+            assert!(!active.contains(CountyMask));
+            assert!(!active.contains(DistrictMask));
+            assert!(active.contains(Antiviral));
+            let masking = active.get_group(MaskingGroup).unwrap();
+            let antiviral = active.get(Antiviral).unwrap();
+            assert!((masking - 0.4).abs() < 1e-12);
+            assert!((antiviral - 0.5).abs() < 1e-12);
+            masking * antiviral
+        }
+    }
+
+    let mut context = Context::new();
+    let person = context.add_entity(Person).unwrap();
+
+    InfectionManager::<GroupCombinerModel>::set_policy(
+        &mut context,
+        CountyMask,
+        TransmissionModifier::new()
+            .group(MaskingGroup)
+            .priority(1)
+            .infectiousness(0.6),
+    );
+    InfectionManager::<GroupCombinerModel>::set_policy(
+        &mut context,
+        DistrictMask,
+        TransmissionModifier::new()
+            .group(MaskingGroup)
+            .priority(2)
+            .infectiousness(0.4),
+    );
+    InfectionManager::<GroupCombinerModel>::set_modifier(
+        &mut context,
+        person,
+        Antiviral,
+        TransmissionModifier::new().infectiousness(0.5),
+    );
+
+    let combined =
+        TransmissibilityExt::<GroupCombinerModel>::infectiousness_multiplier(&context, person);
+    assert!((combined - 0.2).abs() < 1e-12);
+}
+
+#[test]
+#[should_panic(expected = "infectiousness modifier must return finite values in [0, 1]")]
+fn infectiousness_fn_above_one_panics_even_with_other_modifiers() {
+    struct CheckedFnModel;
+
+    impl InfectionManager<CheckedFnModel> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+    }
+
+    define_modifier!(Mask);
+    define_modifier!(BadFn);
+
+    let mut context = Context::new();
+    let person = context.add_entity(Person).unwrap();
+
+    InfectionManager::<CheckedFnModel>::set_modifier(
+        &mut context,
+        person,
+        Mask,
+        TransmissionModifier::new().infectiousness(0.5),
+    );
+    InfectionManager::<CheckedFnModel>::set_modifier(
+        &mut context,
+        person,
+        BadFn,
+        TransmissionModifier::new().infectiousness_fn(|_, _, _| 1.5),
+    );
+
+    let _ = TransmissibilityExt::<CheckedFnModel>::infectiousness_multiplier(&context, person);
+}

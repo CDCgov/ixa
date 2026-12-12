@@ -5,9 +5,9 @@ use std::ops::{Bound, RangeBounds};
 use smallvec::SmallVec;
 
 use crate::core_epi::modifier_kinds::{
-    ActiveModifiers, ClearModifier, ClearModifierTarget, ClearPolicy, ClearPolicyTarget, Combine,
-    ModifierGroupKey, ModifierGroupSpec, ModifierHandle, ModifierKey, ModifierKind,
-    PersonModifierRef, PolicyHandle, PolicyRef,
+    ActiveEntryKey, ActiveModifiers, ClearModifier, ClearModifierTarget, ClearPolicy,
+    ClearPolicyTarget, Combine, ModifierGroupKey, ModifierGroupSpec, ModifierHandle, ModifierKey,
+    ModifierKind, PersonModifierRef, PolicyHandle, PolicyRef,
 };
 use crate::core_epi::rate::{AnyInfectionRate, InvertibleRate, TransformedInvertibleRateFn};
 use crate::core_epi::transmission_modifier::{Condition, Factor, TransmissionModifier};
@@ -457,7 +457,6 @@ where
 
 pub(super) struct ProposalState {
     pub(super) generation: u32,
-    pub(super) bound: f64,
     pub(super) has_infectiousness_modifiers: bool,
     pub(super) has_any_susceptibility_modifiers: bool,
 }
@@ -474,7 +473,6 @@ where
     let assigned = state.assigned.get(person)?;
     Some(ProposalState {
         generation: assigned.forecast_generation,
-        bound: assigned.modifier_bound * state.policy_bound,
         has_infectiousness_modifiers: state.has_infectiousness_for(person),
         has_any_susceptibility_modifiers: state.has_any_susceptibility_modifiers(),
     })
@@ -487,66 +485,58 @@ struct RawModifierEntry {
     factor: f64,
 }
 
-fn resolve_grouped_entries(raw: &[RawModifierEntry]) -> SmallVec<[(ModifierKey, f64); 4]> {
-    let mut resolved: SmallVec<[(ModifierKey, f64); 4]> = SmallVec::new();
+fn resolve_grouped_entries(raw: &[RawModifierEntry]) -> SmallVec<[(ActiveEntryKey, f64); 4]> {
+    let mut resolved: SmallVec<[(ActiveEntryKey, f64); 4]> = SmallVec::new();
     let mut seen_groups: SmallVec<[ModifierGroupKey; 4]> = SmallVec::new();
     for entry in raw {
         let Some(spec) = entry.group else {
-            resolved.push((entry.key, entry.factor));
+            resolved.push((ActiveEntryKey::Kind(entry.key), entry.factor));
             continue;
         };
         if seen_groups.contains(&spec.key) {
             continue;
         }
         seen_groups.push(spec.key);
-        let (winning_key, combined) = match spec.combine {
-            Combine::Multiply => (
-                entry.key,
-                raw.iter()
-                    .filter(|other| other.group.is_some_and(|group| group.key == spec.key))
-                    .map(|other| other.factor)
-                    .product(),
-            ),
+        let combined = match spec.combine {
+            Combine::Multiply => raw
+                .iter()
+                .filter(|other| other.group.is_some_and(|group| group.key == spec.key))
+                .map(|other| other.factor)
+                .product(),
             Combine::Min => {
-                let mut best_key = entry.key;
                 let mut best = f64::INFINITY;
                 for other in raw {
                     if other.group.is_some_and(|group| group.key == spec.key) && other.factor < best
                     {
                         best = other.factor;
-                        best_key = other.key;
                     }
                 }
-                (best_key, best)
+                best
             }
             Combine::Max => {
-                let mut best_key = entry.key;
                 let mut best = f64::NEG_INFINITY;
                 for other in raw {
                     if other.group.is_some_and(|group| group.key == spec.key) && other.factor > best
                     {
                         best = other.factor;
-                        best_key = other.key;
                     }
                 }
-                (best_key, best)
+                best
             }
             Combine::HighestPriority => {
-                let mut best_key = entry.key;
                 let mut best_priority = i32::MIN;
                 let mut product = 1.0;
                 for other in raw {
                     if other.group.is_some_and(|group| group.key == spec.key) {
                         if other.priority > best_priority {
                             best_priority = other.priority;
-                            best_key = other.key;
                             product = other.factor;
                         } else if other.priority == best_priority {
                             product *= other.factor;
                         }
                     }
                 }
-                (best_key, product)
+                product
             }
             Combine::Custom(combine_fn) => {
                 let factors: SmallVec<[f64; 8]> = raw
@@ -559,10 +549,10 @@ fn resolve_grouped_entries(raw: &[RawModifierEntry]) -> SmallVec<[(ModifierKey, 
                     value.is_finite() && value >= 0.0,
                     "custom modifier group combiner must return a finite non-negative value, got {value}"
                 );
-                (entry.key, value)
+                value
             }
         };
-        resolved.push((winning_key, combined));
+        resolved.push((ActiveEntryKey::Group(spec.key), combined));
     }
     resolved
 }
@@ -572,7 +562,7 @@ fn collect_modifier_entries<E: Entity, D, C>(
     policies: &[ModifierEntry<E, D, C>],
     any_grouped: bool,
     mut eval: impl FnMut(&ModifierEntry<E, D, C>) -> Option<f64>,
-) -> SmallVec<[(ModifierKey, f64); 4]> {
+) -> SmallVec<[(ActiveEntryKey, f64); 4]> {
     if any_grouped {
         let mut raw: SmallVec<[RawModifierEntry; 4]> = SmallVec::new();
         for entry in personal.iter().chain(policies.iter()) {
@@ -591,10 +581,10 @@ fn collect_modifier_entries<E: Entity, D, C>(
             resolve_grouped_entries(&raw)
         }
     } else {
-        let mut entries: SmallVec<[(ModifierKey, f64); 4]> = SmallVec::new();
+        let mut entries: SmallVec<[(ActiveEntryKey, f64); 4]> = SmallVec::new();
         for entry in personal.iter().chain(policies.iter()) {
             if let Some(factor) = eval(entry) {
-                entries.push((entry.key, factor));
+                entries.push((ActiveEntryKey::Kind(entry.key), factor));
             }
         }
         entries
@@ -1004,7 +994,7 @@ where
         }
         sync_person_bound::<M, _>(self, person);
         if inserted {
-            ModifierHandle::new(person.0, key, generation)
+            ModifierHandle::new::<M>(person.0, key, generation)
         } else {
             ModifierHandle::EMPTY
         }
@@ -1029,10 +1019,16 @@ where
         match target.clear_modifier_target() {
             ClearModifierTarget::Handle(ModifierHandle(None)) => {}
             ClearModifierTarget::Handle(ModifierHandle(Some(PersonModifierRef {
+                model,
                 person,
                 key,
                 generation,
             }))) => {
+                assert_eq!(
+                    model,
+                    TypeId::of::<M>(),
+                    "modifier handle belongs to a different model"
+                );
                 let person_id = EntityId::new(person);
                 let state = state_mut::<M, _>(self);
                 if let Some(personal) = state.person_modifiers.get_mut(person_id) {
@@ -1095,7 +1091,7 @@ where
         state.refresh_policy_flags();
         notify_all_if_policy_bound_raised::<M, _>(self, old_bound);
         if inserted {
-            PolicyHandle::new(key, generation)
+            PolicyHandle::new::<M>(key, generation)
         } else {
             PolicyHandle::EMPTY
         }
@@ -1108,7 +1104,16 @@ where
         let removed =
             match target.clear_policy_target() {
                 ClearPolicyTarget::Handle(PolicyHandle(None)) => false,
-                ClearPolicyTarget::Handle(PolicyHandle(Some(PolicyRef { key, generation }))) => {
+                ClearPolicyTarget::Handle(PolicyHandle(Some(PolicyRef {
+                    model,
+                    key,
+                    generation,
+                }))) => {
+                    assert_eq!(
+                        model,
+                        TypeId::of::<M>(),
+                        "policy handle belongs to a different model"
+                    );
                     if let Some(pos) = state.policies.iter().position(|existing| {
                         existing.key == key && existing.generation == generation
                     }) {

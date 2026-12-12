@@ -22,7 +22,11 @@ use crate::{Context, ContextBase, HashMap, HashSet};
 
 /// A declared entity-backed hierarchy created with
 /// [`define_hierarchy!`](crate::define_hierarchy).
-pub trait Hierarchy: Entity + Copy + Eq {
+pub trait Hierarchy: Entity + Copy {
+    /// Level tag stored per node (`Self` for unleveled hierarchies, or the
+    /// generated `<Name>Level` enum for leveled hierarchies).
+    type Level: HierarchyLevel<Hierarchy = Self>;
+
     /// Per-node data stored with each node in this hierarchy (no `Copy` bound).
     type Data: 'static;
 
@@ -33,13 +37,34 @@ pub trait Hierarchy: Entity + Copy + Eq {
     fn store_mut<C: ContextBase>(context: &mut C) -> &mut HierarchyStore<Self>;
 }
 
+/// A level tag belonging to a [`Hierarchy`]. Implemented automatically by
+/// [`define_hierarchy!`](crate::define_hierarchy) for the hierarchy marker
+/// (unleveled) or its generated `<Name>Level` enum (leveled).
+pub trait HierarchyLevel: Copy + Eq + 'static {
+    type Hierarchy: Hierarchy<Level = Self>;
+}
+
 /// Declares an entity-backed hierarchy with optional named levels and optional
 /// per-node data (defaulting to `()`).
 ///
-/// Generates `$name` (an [`Entity`]) and `<$name>Id = EntityId<$name>`, with
-/// no properties registered on `$name`. Without a `{ Level1, Level2, ... }`
-/// block, `$name` is a zero-sized struct; with one, `$name` is a `Copy` enum
-/// whose variants tag each node's level (1 byte per node).
+/// Generates `$name` (a zero-sized [`Entity`] struct) and
+/// `<$name>Id = EntityId<$name>`, with no properties registered on `$name`.
+/// With a `{ Level1, Level2, ... }` block, also generates a `Copy` enum
+/// `<$name>Level` (1 byte per node) and associated constants
+/// `$name::Level1`, `$name::Level2`, ... on `$name`.
+///
+/// Because level values have type `<$name>Level` rather than `$name`, passing
+/// a level such as `Zone::School` to an entity query or `add_entity` does not
+/// compile:
+///
+/// ```compile_fail
+/// use ixa::prelude::*;
+///
+/// define_hierarchy!(pub Zone { County, School });
+///
+/// let context = Context::new();
+/// let _ = context.query_entity_count(Zone::School);
+/// ```
 ///
 /// ```
 /// use ixa::prelude::*;
@@ -77,28 +102,34 @@ macro_rules! define_hierarchy {
         #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
         $vis struct $name;
 
-        $crate::define_hierarchy!(@impl $vis, $name, $data);
+        $crate::define_hierarchy!(@impl $vis, $name, $name, $data);
     };
     ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }) => {
         $crate::define_hierarchy!($vis $name { $first $(, $rest)* }, data = ());
     };
     ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }, data = $data:ty) => {
         #[allow(unused)]
-        #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-        $vis enum $name {
-            $first,
-            $($rest),*
-        }
+        #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
+        $vis struct $name;
 
-        impl Default for $name {
-            fn default() -> Self {
-                Self::$first
+        $crate::paste::paste! {
+            #[allow(unused)]
+            #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+            $vis enum [<$name Level>] {
+                $first,
+                $($rest),*
             }
-        }
 
-        $crate::define_hierarchy!(@impl $vis, $name, $data);
+            #[allow(non_upper_case_globals, unused)]
+            impl $name {
+                pub const $first: [<$name Level>] = [<$name Level>]::$first;
+                $(pub const $rest: [<$name Level>] = [<$name Level>]::$rest;)*
+            }
+
+            $crate::define_hierarchy!(@impl $vis, $name, [<$name Level>], $data);
+        }
     };
-    (@impl $vis:vis, $name:ident, $data:ty) => {
+    (@impl $vis:vis, $name:ident, $level:ty, $data:ty) => {
         $crate::impl_entity!($vis, $name);
 
         $crate::paste::paste! {
@@ -108,7 +139,12 @@ macro_rules! define_hierarchy {
                 $crate::entity::hierarchy::HierarchyStore::default()
             );
 
+            impl $crate::entity::hierarchy::HierarchyLevel for $level {
+                type Hierarchy = $name;
+            }
+
             impl $crate::entity::hierarchy::Hierarchy for $name {
+                type Level = $level;
                 type Data = $data;
 
                 fn store<C: $crate::ContextBase>(
@@ -203,7 +239,7 @@ const NO_PARENT: u32 = u32::MAX;
 pub struct HierarchyStore<H: Hierarchy> {
     parents: Vec<u32>,
     extra_parents: HashMap<u32, SmallVec<[u32; 2]>>,
-    levels: Vec<H>,
+    levels: Vec<H::Level>,
     data: Vec<H::Data>,
     children: Vec<Vec<EntityId<H>>>,
 }
@@ -387,21 +423,21 @@ impl<H: Hierarchy> Iterator for Ancestors<'_, H> {
 
 /// Hierarchy node creation, data access, and traversal helpers on [`Context`].
 pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
-    /// Add a new node to hierarchy `H` at `level` (for an unleveled hierarchy,
-    /// pass the hierarchy marker itself; for a leveled hierarchy, pass a level
-    /// variant like `Zone::County`) with `parents` (`None` for a root,
-    /// `Some(parent)` for a single parent, or `[parent_a, parent_b]` for
-    /// multiple parents) and `data`.
-    fn add_node<H: Hierarchy>(
+    /// Add a new node to hierarchy `L::Hierarchy` at `level` (for an unleveled
+    /// hierarchy, pass the hierarchy marker itself; for a leveled hierarchy,
+    /// pass a level constant or enum variant like `Zone::County`) with
+    /// `parents` (`None` for a root, `Some(parent)` for a single parent, or
+    /// `[parent_a, parent_b]` for multiple parents) and `data`.
+    fn add_node<L: HierarchyLevel>(
         &mut self,
-        level: H,
-        parents: impl IntoIterator<Item = EntityId<H>>,
-        data: H::Data,
-    ) -> EntityId<H> {
+        level: L,
+        parents: impl IntoIterator<Item = EntityId<L::Hierarchy>>,
+        data: <L::Hierarchy as Hierarchy>::Data,
+    ) -> EntityId<L::Hierarchy> {
         let id = self
-            .add_entity::<H, H>(H::default())
+            .add_entity::<L::Hierarchy, L::Hierarchy>(L::Hierarchy::default())
             .expect("hierarchy entity should not have required properties");
-        let store = H::store_mut(self);
+        let store = L::Hierarchy::store_mut(self);
         assert_eq!(
             id.0,
             store.parents.len(),
@@ -421,7 +457,7 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
     /// The level of `node` (for unleveled hierarchies, returns the hierarchy
     /// marker itself).
     #[inline]
-    fn node_level<H: Hierarchy>(&self, node: EntityId<H>) -> H {
+    fn node_level<H: Hierarchy>(&self, node: EntityId<H>) -> H::Level {
         *H::store(self)
             .levels
             .get(node.0)
@@ -431,14 +467,18 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
     /// First node in [`ancestors`](Self::ancestors) of `node` (starting with
     /// `node` itself) whose level equals `level`.
     #[inline]
-    fn ancestor_at_level<H: Hierarchy>(&self, node: EntityId<H>, level: H) -> Option<EntityId<H>> {
+    fn ancestor_at_level<H: Hierarchy>(
+        &self,
+        node: EntityId<H>,
+        level: H::Level,
+    ) -> Option<EntityId<H>> {
         self.ancestors(node)
             .find(|&id| self.node_level(id) == level)
     }
 
-    /// Every node in hierarchy `H` created at `level`, in creation order.
-    fn nodes_at_level<H: Hierarchy>(&self, level: H) -> Vec<EntityId<H>> {
-        H::store(self)
+    /// Every node in hierarchy `L::Hierarchy` created at `level`, in creation order.
+    fn nodes_at_level<L: HierarchyLevel>(&self, level: L) -> Vec<EntityId<L::Hierarchy>> {
+        L::Hierarchy::store(self)
             .levels
             .iter()
             .enumerate()
@@ -907,9 +947,10 @@ mod tests {
 
     #[test]
     fn leveled_hierarchy_levels_ancestors_and_zst_unleveled() {
-        // Unleveled hierarchies stay zero-sized so `levels: Vec<H>` allocates nothing.
+        // Both entity markers are zero-sized; leveled tags take 1 byte per node.
         assert_eq!(std::mem::size_of::<FlatRegion>(), 0);
-        assert_eq!(std::mem::size_of::<LeveledUnit>(), 1);
+        assert_eq!(std::mem::size_of::<LeveledUnit>(), 0);
+        assert_eq!(std::mem::size_of::<LeveledUnitLevel>(), 1);
 
         let mut context = Context::new();
         let county = context.add_node(LeveledUnit::County, None, ());
@@ -942,6 +983,14 @@ mod tests {
             vec![school_a, school_b]
         );
         assert_eq!(context.nodes_at_level(LeveledUnit::County), vec![county]);
+        assert_eq!(context.query_entity_count(LeveledUnit), 5);
+        let level_label = match context.node_level(district) {
+            LeveledUnitLevel::County => "county",
+            LeveledUnitLevel::HealthZone => "health_zone",
+            LeveledUnitLevel::District => "district",
+            LeveledUnitLevel::School => "school",
+        };
+        assert_eq!(level_label, "district");
     }
 
     #[test]

@@ -82,10 +82,11 @@ of forming a strict tree:
 ```
 
 Declare levels directly inside `define_hierarchy!` using `{ Level1, Level2, ... }`.
-That generates a `Copy` enum `Zone` (1 byte per node) alongside `ZoneId`, so you
-do not need to define a separate `ZoneKind` enum or store it in your data
-struct. In `hierarchy!`, tag each node with `: Level` and pass multiple parents
-in brackets `[parent_1, parent_2]`:
+That generates a zero-sized entity struct `Zone` (with `ZoneId`), a `Copy`
+enum `ZoneLevel` (1 byte per node), and level constants `Zone::County`,
+`Zone::School`, and so on, so you do not need to define a separate `ZoneKind`
+enum or store it in your data struct. In `hierarchy!`, tag each node with
+`: Level` and pass multiple parents in brackets `[parent_1, parent_2]`:
 
 ```rust
 struct ZoneData {
@@ -258,7 +259,7 @@ when kept in a `Context` data plugin.
 | Macro or method | What it does |
 | --------------- | ------------ |
 | `define_hierarchy!(pub H [, data = T])` | Declares an unleveled hierarchy `H` and ID type `HId` |
-| `define_hierarchy!(pub H { L1, L2, ... } [, data = T])` | Declares a leveled hierarchy enum `H` and ID type `HId` |
+| `define_hierarchy!(pub H { L1, L2, ... } [, data = T])` | Declares a leveled hierarchy `H`, level enum `HLevel`, and ID type `HId` |
 | `hierarchy!(&mut ctx, H { ... })` | Builds a tree or DAG inline and binds each node's `HId` to a local variable |
 | `add_node(level, parents, data)` | Creates a node at `level` with no parent (`None`), one parent (`Some(p)`), or multiple parents (`[p1, p2]`) |
 | `node_level(node)` | Returns the level of `node` |

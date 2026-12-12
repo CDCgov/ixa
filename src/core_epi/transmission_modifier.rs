@@ -99,7 +99,7 @@ impl<E: Entity, A: 'static> Factor<E, A> {
     ) -> Self {
         let checked = move |context: &Context, person: EntityId<E>, elapsed: f64, arg: &A| {
             let factor = f(context, person, elapsed, arg);
-            debug_assert!(
+            assert!(
                 factor.is_finite() && (0.0..=max).contains(&factor),
                 "{side} modifier must return finite values in [0, {max}], got {factor}"
             );
@@ -255,8 +255,8 @@ impl<E: Entity, D, R> TransmissionModifier<E, D, R> {
     }
 
     /// A modifier typed for `M`'s `Entity`, `Details`, and `Place`, so chained
-    /// `.when(...)`, `.when_details(...)`, and `.when_place(...)` closures infer
-    /// their argument types without explicit annotations.
+    /// `.when(...)` and `.when_place(...)` closures infer their argument types
+    /// without explicit annotations.
     #[must_use]
     pub fn for_model<M: 'static>() -> Self
     where

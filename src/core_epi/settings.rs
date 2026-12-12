@@ -562,7 +562,7 @@ struct Group<D> {
     kind: u8,
     /// Whether this group is open. When `false`, its current multiplier is 0
     /// and sampling skips it, while its member list and `max_size` remain
-    /// intact so reopening is O(1) with no reforecast.
+    /// intact so reopening requires no reforecast.
     active: bool,
     /// Active member indices, inline for the small groups most households are.
     members: SmallVec<[u32; 4]>,
@@ -1699,7 +1699,10 @@ pub trait SettingsExt:
     /// Open (`true`) or close (`false`) `group`. Closing a group makes its
     /// members inactive there (size 0, multiplier 0, skipped during sampling)
     /// while preserving its member list and `max_size`, so reopening restores
-    /// everyone without reforecasting.
+    /// everyone without reforecasting. Note: when participation caches are
+    /// active, toggling a list group updates cached shares for its members
+    /// (`O(members)`), and toggling a population group invalidates cached
+    /// participation summaries.
     fn set_setting_group_active<S: SettingKind>(&mut self, group: SettingGroupId<S>, active: bool) {
         let group_idx = group.index;
         let (was_active, is_pop, cached) = {
