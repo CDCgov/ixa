@@ -15,6 +15,7 @@ use crate::core_epi::modifier_kinds::{
 use crate::core_epi::settings::{Itinerary, SettingKind, UnsubscribeFn};
 use crate::core_epi::transmission_modifier::parse_time_range;
 use crate::entity::property::Property;
+use crate::entity::property_value_store_core::PropertyChangeHook;
 use crate::entity::{ContextEntitiesExt, Entity, EntityId};
 use crate::Context;
 
@@ -111,7 +112,7 @@ type TransformFn<S> = Rc<
         Option<Itinerary<S>>,
     ) -> Option<Itinerary<S>>,
 >;
-type PropertyWatchFactory<E> = Rc<dyn Fn(&mut Context, u64, Option<EntityId<E>>) -> UnsubscribeFn>;
+type PropertyWatchFactory<E> = Rc<dyn Fn(&mut Context, Option<EntityId<E>>) -> UnsubscribeFn>;
 
 struct PropertyClauseSpec<E: Entity> {
     eval: PersonPredicate<E>,
@@ -388,34 +389,31 @@ impl<S: SettingKind> ItineraryModifier<S> {
     where
         P: Property<S::Entity>,
     {
-        let pred = Rc::new(predicate);
-        let pred_eval = Rc::clone(&pred);
         let eval: PersonPredicate<S::Entity> =
-            Rc::new(move |ctx, person| pred_eval(ctx.get_property::<S::Entity, P>(person)));
-        let install: PropertyWatchFactory<S::Entity> = Rc::new(
-            move |context: &mut Context, clause_id: u64, target_person| {
-                let pred_hook = Rc::clone(&pred);
+            Rc::new(move |ctx, person| predicate(ctx.get_property::<S::Entity, P>(person)));
+        let install: PropertyWatchFactory<S::Entity> =
+            Rc::new(move |context: &mut Context, target_person| {
                 let hook_id = context
                     .get_property_value_store_mut::<S::Entity, P>()
-                    .add_change_hook(Rc::new(move |ctx, person, previous, current| {
-                        if target_person.is_some_and(|target| target != person) {
-                            return;
-                        }
-                        let was = pred_hook(previous);
-                        let now = pred_hook(current);
-                        if was == now {
-                            return;
-                        }
-                        super::settings::on_itinerary_property_clause_changed::<S>(
-                            ctx, person, clause_id, was,
-                        );
-                    }));
+                    .add_change_hook(PropertyChangeHook {
+                        before: Rc::new(move |ctx, person| {
+                            if target_person.is_some_and(|target| target != person) {
+                                return;
+                            }
+                            super::settings::before_itinerary_property_change::<S>(ctx, person);
+                        }),
+                        after: Rc::new(move |ctx, person| {
+                            if target_person.is_some_and(|target| target != person) {
+                                return;
+                            }
+                            super::settings::after_itinerary_property_change::<S>(ctx, person);
+                        }),
+                    });
                 Box::new(move |ctx: &mut Context| {
                     ctx.get_property_value_store_mut::<S::Entity, P>()
                         .remove_change_hook(hook_id);
                 })
-            },
-        );
+            });
         self.property_clauses
             .push(PropertyClauseSpec { eval, install });
         self
@@ -455,7 +453,6 @@ impl<S: SettingKind> ItineraryModifier<S> {
 }
 
 pub(super) struct InstalledPropertyClause<E: Entity> {
-    pub(super) id: u64,
     pub(super) eval: PersonPredicate<E>,
     pub(super) unsubscribe: UnsubscribeFn,
 }
@@ -487,7 +484,6 @@ impl<S: SettingKind> ItineraryModifierEntry<S> {
         generation: u32,
         now: f64,
         target_person: Option<EntityId<S::Entity>>,
-        next_clause_id: &mut u64,
         modifier: ItineraryModifier<S>,
     ) -> Option<Self> {
         let already_ended = match modifier.active.1 {
@@ -500,11 +496,8 @@ impl<S: SettingKind> ItineraryModifierEntry<S> {
         }
         let mut property_clauses = SmallVec::new();
         for spec in modifier.property_clauses {
-            let clause_id = *next_clause_id;
-            *next_clause_id = next_clause_id.wrapping_add(1);
-            let unsubscribe = (spec.install)(context, clause_id, target_person);
+            let unsubscribe = (spec.install)(context, target_person);
             property_clauses.push(InstalledPropertyClause {
-                id: clause_id,
                 eval: spec.eval,
                 unsubscribe,
             });
@@ -547,7 +540,6 @@ impl<S: SettingKind> ItineraryModifierEntry<S> {
         context: &Context,
         person: EntityId<S::Entity>,
         time: f64,
-        clause_override: Option<(u64, bool)>,
     ) -> bool {
         if !self.active.contains(&time) {
             return false;
@@ -558,11 +550,7 @@ impl<S: SettingKind> ItineraryModifierEntry<S> {
             }
         }
         for clause in &self.property_clauses {
-            let matched = match clause_override {
-                Some((id, value)) if id == clause.id => value,
-                _ => (clause.eval)(context, person),
-            };
-            if !matched {
+            if !(clause.eval)(context, person) {
                 return false;
             }
         }
@@ -593,7 +581,6 @@ pub(super) fn apply_itinerary_modifiers<S: SettingKind>(
     base: Option<Itinerary<S>>,
     policies: &[ItineraryModifierEntry<S>],
     personal: &[ItineraryModifierEntry<S>],
-    clause_override: Option<(u64, bool)>,
 ) -> Option<Itinerary<S>> {
     struct Matched<'a, S: SettingKind> {
         entry: &'a ItineraryModifierEntry<S>,
@@ -603,7 +590,7 @@ pub(super) fn apply_itinerary_modifiers<S: SettingKind>(
     let mut matched: SmallVec<[Matched<'_, S>; 4]> = SmallVec::new();
     let mut any_grouped = false;
     for entry in policies {
-        if entry.matches(context, person, time, clause_override) {
+        if entry.matches(context, person, time) {
             any_grouped |= entry.group.is_some();
             matched.push(Matched {
                 entry,
@@ -612,7 +599,7 @@ pub(super) fn apply_itinerary_modifiers<S: SettingKind>(
         }
     }
     for entry in personal {
-        if entry.matches(context, person, time, clause_override) {
+        if entry.matches(context, person, time) {
             any_grouped |= entry.group.is_some();
             matched.push(Matched {
                 entry,

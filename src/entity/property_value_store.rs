@@ -150,6 +150,10 @@ impl<E: Entity, P: Property<E>> PropertyValueStore<E> for PropertyValueStoreCore
             self.get(entity_id)
         };
 
+        for (_, hook) in &self.change_hooks {
+            (hook.before)(context, entity_id);
+        }
+
         smallbox::smallbox!(PartialPropertyChangeEventCore::<E, P>::new(
             entity_id,
             previous_value,

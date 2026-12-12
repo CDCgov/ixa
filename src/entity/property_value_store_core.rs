@@ -19,8 +19,15 @@ use crate::entity::property_value_store::PropertyValueStore;
 use crate::entity::value_change_counter::ValueChangeCounter;
 use crate::Context;
 
-/// Synchronous internal callback invoked immediately after a property changes.
-pub(crate) type PropertyChangeHook<E, P> = Rc<dyn Fn(&mut Context, EntityId<E>, P, P)>;
+/// Synchronous callback invoked on one side of a property change.
+pub(crate) type PropertyChangeCallback<E> = Rc<dyn Fn(&Context, EntityId<E>)>;
+
+/// Synchronous internal hook invoked before and after a property changes.
+#[derive(Clone)]
+pub(crate) struct PropertyChangeHook<E: Entity> {
+    pub(crate) before: PropertyChangeCallback<E>,
+    pub(crate) after: PropertyChangeCallback<E>,
+}
 /// The underlying storage type for property values.
 pub(crate) type RawPropertyValueVec<P> = Vec<P>;
 
@@ -32,7 +39,7 @@ pub(crate) struct PropertyValueStoreCore<E: Entity, P: Property<E>> {
     /// Value change counters for this property.
     pub(crate) value_change_counters: Vec<RefCell<Box<dyn ValueChangeCounter<E, P>>>>,
     /// Synchronous internal hooks invoked when this property's value changes.
-    pub(crate) change_hooks: Vec<(u64, PropertyChangeHook<E, P>)>,
+    pub(crate) change_hooks: Vec<(u64, PropertyChangeHook<E>)>,
     next_change_hook_id: u64,
 }
 
@@ -76,7 +83,7 @@ impl<E: Entity, P: Property<E>> PropertyValueStoreCore<E, P> {
     }
 
     /// Registers a synchronous change hook and returns an ID for removal.
-    pub(crate) fn add_change_hook(&mut self, hook: PropertyChangeHook<E, P>) -> u64 {
+    pub(crate) fn add_change_hook(&mut self, hook: PropertyChangeHook<E>) -> u64 {
         let id = self.next_change_hook_id;
         self.next_change_hook_id = self.next_change_hook_id.wrapping_add(1);
         self.change_hooks.push((id, hook));

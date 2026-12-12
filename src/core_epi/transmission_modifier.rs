@@ -1,6 +1,6 @@
 //! Builder for infectiousness and susceptibility modifiers and policies,
-//! installed with [`InfectionManager::set_modifier`](crate::core_epi::InfectionManager::set_modifier)
-//! and [`InfectionManager::set_policy`](crate::core_epi::InfectionManager::set_policy).
+//! installed with [`InfectionManager::set_modifier`]
+//! and [`InfectionManager::set_policy`].
 
 use std::fmt;
 use std::ops::{Bound, RangeBounds};

@@ -30,6 +30,7 @@ use crate::core_epi::itinerary_modifier::{
 use crate::core_epi::modifier_kinds::ModifierKind;
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
+use crate::entity::property_value_store_core::PropertyChangeHook;
 use crate::entity::{Entity, EntityId};
 use crate::rand::{Rng, RngExt};
 use crate::random::sample_single_excluding;
@@ -386,29 +387,15 @@ impl<S: SettingKind> ItineraryAssignment<S> {
         P: Property<S::Entity>,
         F: Fn(P) -> Itinerary<S> + 'static,
     {
-        let f = Rc::new(f);
-        let f_eval = Rc::clone(&f);
         let subscribe: PropertySubscribeFn = Box::new(move |context: &mut Context| {
-            let f_hook = Rc::clone(&f);
             let hook_id = context
                 .get_property_value_store_mut::<S::Entity, P>()
-                .add_change_hook(Rc::new(move |ctx, person, previous, current| {
-                    let now = ctx.get_current_time();
-                    let store = S::store(ctx);
-                    store.sync_time_transitions(ctx);
-                    if !store.any_participation_cached.get() {
-                        return;
-                    }
-                    let population = ctx.get_entity_count::<S::Entity>();
-                    let old_itinerary = f_hook(previous);
-                    let new_itinerary = f_hook(current);
-                    let before =
-                        store.active_shares_with_base(ctx, person, now, Some(old_itinerary), None);
-                    let after =
-                        store.active_shares_with_base(ctx, person, now, Some(new_itinerary), None);
-                    store.apply_share_deltas(population, &before, &after);
-                    store.cache_time.set(now);
-                }));
+                .add_change_hook(PropertyChangeHook {
+                    before: Rc::new(|ctx, person| {
+                        before_itinerary_property_change::<S>(ctx, person)
+                    }),
+                    after: Rc::new(|ctx, person| after_itinerary_property_change::<S>(ctx, person)),
+                });
             Box::new(move |ctx: &mut Context| {
                 ctx.get_property_value_store_mut::<S::Entity, P>()
                     .remove_change_hook(hook_id);
@@ -416,7 +403,7 @@ impl<S: SettingKind> ItineraryAssignment<S> {
         });
         Self {
             assign: Assign::Individual(Box::new(move |context, person| {
-                f_eval(context.get_property(person))
+                f(context.get_property(person))
             })),
             subscribe: Some(subscribe),
         }
@@ -471,6 +458,8 @@ fn density_multiplier(alpha: f64, n: usize) -> f64 {
         1.0
     } else if alpha == 1.0 {
         others
+    } else if alpha == 0.5 {
+        others.sqrt()
     } else {
         others.powf(alpha)
     }
@@ -584,13 +573,11 @@ struct Participation {
     /// Upper bound on `max_{m in g} pi_{m, g}` for O(1) rejection sampling.
     max_share: f64,
     /// Number of active members with positive share (`>= 2` needed for contacts).
-    participants: usize,
-    /// Entity count when cached (validated on population groups).
-    population: usize,
-    /// True if all active participants share the exact same participation weight.
-    uniform: bool,
+    participants: u32,
     /// Number of incremental deltas applied since last full computation.
     deltas: u32,
+    /// True if all active participants share the exact same participation weight.
+    uniform: bool,
 }
 
 impl Participation {
@@ -599,9 +586,8 @@ impl Participation {
         scale: 0.0,
         max_share: 0.0,
         participants: 0,
-        population: 0,
-        uniform: true,
         deltas: 0,
+        uniform: true,
     };
 }
 
@@ -615,6 +601,8 @@ struct Kind {
     /// Distinct people with at least one list group of this kind, who are
     /// therefore not in the population group.
     in_list_groups: usize,
+    /// Entity count when this kind's population group was last cached.
+    cached_population: Cell<usize>,
 }
 
 struct Group<D> {
@@ -626,11 +614,9 @@ struct Group<D> {
     /// Active member indices, inline for the small groups most households are.
     members: SmallVec<[u32; 4]>,
     /// Total people assigned to this group (active or inactive).
-    assigned: usize,
+    assigned: u32,
     /// Largest `assigned` count the group has ever had.
-    max_size: usize,
-    /// Cached upper bound for `max_size` (`f64::NAN` if uncached).
-    cached_largest: Cell<f64>,
+    max_size: u32,
     /// Lazily computed participation summary for full contact symmetry.
     participation: Cell<Option<Participation>>,
     data: D,
@@ -642,24 +628,17 @@ impl<D> Group<D> {
     }
 
     fn record_assigned(&mut self) {
-        self.assigned += 1;
+        self.assigned = self
+            .assigned
+            .checked_add(1)
+            .expect("too many group members");
         if self.assigned > self.max_size {
             self.max_size = self.assigned;
-            self.cached_largest.set(f64::NAN);
         }
-    }
-
-    #[inline]
-    fn largest_multiplier(&self, alpha: f64) -> f64 {
-        let cached = self.cached_largest.get();
-        if !cached.is_nan() {
-            return cached;
-        }
-        let largest = max_bound_for_size(alpha, self.max_size);
-        self.cached_largest.set(largest);
-        largest
     }
 }
+
+type ShareList = SmallVec<[(u32, f64); 4]>;
 
 /// Storage for one setting type; defined per type by
 /// [`define_settings!`](crate::define_settings).
@@ -692,8 +671,10 @@ pub struct SettingsStore<S: SettingKind> {
     policies: Vec<ItineraryModifierEntry<S>>,
     /// Monotone generation counter for itinerary modifier and policy installs.
     modifier_set_count: u32,
-    /// Monotone ID generator for `when_property` clauses.
-    next_clause_id: u64,
+    /// Pre-mutation share snapshot captured during `set_property` Phase 1 and
+    /// consumed once in Phase 3 so multiple hooks on the same property (or its
+    /// derived properties) apply a single exact delta.
+    pending_property_snapshot: RefCell<Option<(EntityId<S::Entity>, ShareList)>>,
     /// Earliest future clock-time boundary across installed itinerary policies.
     next_policy_transition: Cell<f64>,
     /// Earliest future clock-time boundary across per-person itinerary modifiers.
@@ -726,7 +707,7 @@ impl<S: SettingKind> SettingsStore<S> {
             person_modifiers: EntityMap::new(),
             policies: Vec::new(),
             modifier_set_count: 0,
-            next_clause_id: 0,
+            pending_property_snapshot: RefCell::new(None),
             next_policy_transition: Cell::new(f64::INFINITY),
             next_person_transition: Cell::new(f64::INFINITY),
             person_transitions: RefCell::new(BinaryHeap::new()),
@@ -822,8 +803,8 @@ impl<S: SettingKind> SettingsStore<S> {
             let population = context.get_entity_count::<S::Entity>();
             for person_idx in transitioned {
                 let person = EntityId::new(person_idx as usize);
-                let before = self.active_shares_at(context, person, prev_time, None);
-                let after = self.active_shares_at(context, person, now, None);
+                let before = self.active_shares_at(context, person, prev_time);
+                let after = self.active_shares_at(context, person, now);
                 self.apply_share_deltas(population, &before, &after);
             }
             self.cache_time.set(now);
@@ -901,6 +882,7 @@ impl<S: SettingKind> SettingsStore<S> {
             alpha,
             population_group: None,
             in_list_groups: 0,
+            cached_population: Cell::new(0),
         });
         S::from_index(old_stride)
     }
@@ -1103,25 +1085,8 @@ impl<S: SettingKind> SettingsStore<S> {
         context: &Context,
         person: EntityId<S::Entity>,
         time: f64,
-        clause_override: Option<(u64, bool)>,
     ) -> SmallVec<[(u32, f64); 4]> {
-        let Some(itinerary) = self.itinerary_at(context, person, time, clause_override) else {
-            return SmallVec::new();
-        };
-        self.active_shares_with_itinerary(person, itinerary)
-    }
-
-    fn active_shares_with_base(
-        &self,
-        context: &Context,
-        person: EntityId<S::Entity>,
-        time: f64,
-        base: Option<Itinerary<S>>,
-        clause_override: Option<(u64, bool)>,
-    ) -> SmallVec<[(u32, f64); 4]> {
-        let Some(itinerary) =
-            self.apply_modifiers_to_base(context, person, time, base, clause_override)
-        else {
+        let Some(itinerary) = self.itinerary_at(context, person, time) else {
             return SmallVec::new();
         };
         self.active_shares_with_itinerary(person, itinerary)
@@ -1132,7 +1097,7 @@ impl<S: SettingKind> SettingsStore<S> {
         context: &Context,
         person: EntityId<S::Entity>,
     ) -> SmallVec<[(u32, f64); 4]> {
-        self.active_shares_at(context, person, context.get_current_time(), None)
+        self.active_shares_at(context, person, context.get_current_time())
     }
 
     /// `person`'s effective normalized time share `pi_{person, group}` in
@@ -1200,7 +1165,10 @@ impl<S: SettingKind> SettingsStore<S> {
         }
         let is_population = self.is_population_group(setting, group_idx);
         if let Some(cached) = record.participation.get() {
-            if !is_population || cached.population == context.get_entity_count::<S::Entity>() {
+            if !is_population
+                || self.kinds[setting.index()].cached_population.get()
+                    == context.get_entity_count::<S::Entity>()
+            {
                 return cached;
             }
         }
@@ -1211,8 +1179,8 @@ impl<S: SettingKind> SettingsStore<S> {
         let mut total = 0.0;
         let mut min_share = f64::INFINITY;
         let mut max_share = 0.0_f64;
-        let mut participants = 0usize;
-        let population = if is_population {
+        let mut participants = 0u32;
+        if is_population {
             let pop = context.get_entity_count::<S::Entity>();
             for person in context.get_entity_iterator::<S::Entity>() {
                 if self.member(person, setting).group == NO_GROUP {
@@ -1225,7 +1193,7 @@ impl<S: SettingKind> SettingsStore<S> {
                     }
                 }
             }
-            pop
+            self.kinds[setting.index()].cached_population.set(pop);
         } else {
             for &member_idx in &record.members {
                 let person = EntityId::new(member_idx as usize);
@@ -1237,17 +1205,15 @@ impl<S: SettingKind> SettingsStore<S> {
                     participants += 1;
                 }
             }
-            0
-        };
+        }
         let alpha = self.alpha(setting);
         let summary = Participation {
             total,
             scale: scale_for_effective_size(alpha, total),
             max_share,
             participants,
-            population,
-            uniform: participants <= 1 || (max_share - min_share) <= 1e-12,
             deltas: 0,
+            uniform: participants <= 1 || (max_share - min_share) <= 1e-12,
         };
         record.participation.set(Some(summary));
         if !self.any_participation_cached.get() {
@@ -1272,7 +1238,7 @@ impl<S: SettingKind> SettingsStore<S> {
             record.participation.set(None);
             return;
         }
-        if is_population && participation.population != population {
+        if is_population && self.kinds[setting.index()].cached_population.get() != population {
             record.participation.set(None);
             return;
         }
@@ -1346,23 +1312,24 @@ impl<S: SettingKind> SettingsStore<S> {
     }
 
     fn group_largest_multiplier(&self, group: u32, setting: S, population: usize) -> f64 {
-        if self.is_population_group(setting, group) {
-            let size = self.population_group_size(setting, population);
-            max_bound_for_size(self.alpha(setting), size)
+        let size = if self.is_population_group(setting, group) {
+            self.population_group_size(setting, population)
         } else {
-            self.group(group).largest_multiplier(self.alpha(setting))
-        }
+            self.group(group).max_size as usize
+        };
+        max_bound_for_size(self.alpha(setting), size)
     }
 
-    #[inline]
-    fn apply_modifiers_to_base(
+    fn itinerary_at(
         &self,
         context: &Context,
         person: EntityId<S::Entity>,
         time: f64,
-        base: Option<Itinerary<S>>,
-        clause_override: Option<(u64, bool)>,
     ) -> Option<Itinerary<S>> {
+        let base = self
+            .assignment
+            .as_ref()
+            .map(|assignment| assignment.resolve(context, person));
         let personal = if self.person_modifiers.is_empty() {
             &[][..]
         } else {
@@ -1373,34 +1340,12 @@ impl<S: SettingKind> SettingsStore<S> {
         if self.policies.is_empty() && personal.is_empty() {
             return base;
         }
-        apply_itinerary_modifiers(
-            context,
-            person,
-            time,
-            base,
-            &self.policies,
-            personal,
-            clause_override,
-        )
-    }
-
-    fn itinerary_at(
-        &self,
-        context: &Context,
-        person: EntityId<S::Entity>,
-        time: f64,
-        clause_override: Option<(u64, bool)>,
-    ) -> Option<Itinerary<S>> {
-        let base = self
-            .assignment
-            .as_ref()
-            .map(|assignment| assignment.resolve(context, person));
-        self.apply_modifiers_to_base(context, person, time, base, clause_override)
+        apply_itinerary_modifiers(context, person, time, base, &self.policies, personal)
     }
 
     #[inline]
     fn itinerary(&self, context: &Context, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
-        self.itinerary_at(context, person, context.get_current_time(), None)
+        self.itinerary_at(context, person, context.get_current_time())
     }
 
     fn find_member_mut(
@@ -1569,7 +1514,7 @@ impl<S: SettingKind> SettingsStore<S> {
             return None;
         }
         // Fast path 1: all active members share the exact same participation weight.
-        if participation.uniform && participation.participants == active_size {
+        if participation.uniform && participation.participants as usize == active_size {
             return if is_population {
                 for _ in 0..64 {
                     let contact = context
@@ -1593,7 +1538,7 @@ impl<S: SettingKind> SettingsStore<S> {
                 person,
                 setting,
                 group,
-                other_total,
+                Some(other_total),
             );
         }
         // Fast path 3: large list groups and population groups use O(1) expected rejection.
@@ -1624,22 +1569,7 @@ impl<S: SettingKind> SettingsStore<S> {
                 }
             }
             // Extreme-skew fallback: exact two-pass weighted scan guarantees termination.
-            let mut exact_total = 0.0;
-            for &member_idx in &record.members {
-                if member_idx as usize == person.0 {
-                    continue;
-                }
-                exact_total += self.person_share_in_group(
-                    context,
-                    EntityId::new(member_idx as usize),
-                    setting,
-                    group,
-                );
-            }
-            if exact_total <= 0.0 {
-                return None;
-            }
-            self.sample_contact_weighted_scan(context, rng, person, setting, group, exact_total)
+            self.sample_contact_weighted_scan(context, rng, person, setting, group, None)
         }
     }
 
@@ -1687,12 +1617,33 @@ impl<S: SettingKind> SettingsStore<S> {
         person: EntityId<S::Entity>,
         setting: S,
         group: u32,
-        other_total: f64,
+        other_total: Option<f64>,
     ) -> Option<EntityId<S::Entity>> {
-        let target = rng.random::<f64>() * other_total;
+        let members = &self.group(group).members;
+        let total = match other_total {
+            Some(total) => total,
+            None => {
+                let mut exact = 0.0;
+                for &member_idx in members {
+                    if member_idx as usize != person.0 {
+                        exact += self.person_share_in_group(
+                            context,
+                            EntityId::new(member_idx as usize),
+                            setting,
+                            group,
+                        );
+                    }
+                }
+                if exact <= 0.0 {
+                    return None;
+                }
+                exact
+            }
+        };
+        let target = rng.random::<f64>() * total;
         let mut acc = 0.0;
         let mut last = None;
-        for &member_idx in &self.group(group).members {
+        for &member_idx in members {
             if member_idx as usize == person.0 {
                 continue;
             }
@@ -1751,21 +1702,35 @@ fn draw_setting<S: SettingKind>(weights: &[f64; MAX_SETTINGS], unit_draw: f64) -
     last
 }
 
-pub(super) fn on_itinerary_property_clause_changed<S: SettingKind>(
-    context: &mut Context,
+pub(super) fn before_itinerary_property_change<S: SettingKind>(
+    context: &Context,
     person: EntityId<S::Entity>,
-    clause_id: u64,
-    was_matching: bool,
 ) {
-    let now = context.get_current_time();
     let store = S::store(context);
+    if store.pending_property_snapshot.borrow().is_some() {
+        return;
+    }
     store.sync_time_transitions(context);
     if !store.any_participation_cached.get() {
         return;
     }
+    let now = context.get_current_time();
+    let before = store.active_shares_at(context, person, now);
+    *store.pending_property_snapshot.borrow_mut() = Some((person, before));
+}
+
+pub(super) fn after_itinerary_property_change<S: SettingKind>(
+    context: &Context,
+    person: EntityId<S::Entity>,
+) {
+    let store = S::store(context);
+    let Some((snap_person, before)) = store.pending_property_snapshot.borrow_mut().take() else {
+        return;
+    };
+    debug_assert_eq!(snap_person, person);
+    let now = context.get_current_time();
+    let after = store.active_shares_at(context, person, now);
     let population = context.get_entity_count::<S::Entity>();
-    let before = store.active_shares_at(context, person, now, Some((clause_id, was_matching)));
-    let after = store.active_shares_at(context, person, now, None);
     store.apply_share_deltas(population, &before, &after);
     store.cache_time.set(now);
 }
@@ -1781,7 +1746,7 @@ fn with_person_share_deltas<S: SettingKind, C: SettingsExt, R>(
     let track_deltas = S::store(context).any_participation_cached.get();
     let now = context.get_current_time();
     let before = if track_deltas {
-        S::store(context).active_shares_at(context.as_ref(), person, now, None)
+        S::store(context).active_shares_at(context.as_ref(), person, now)
     } else {
         SmallVec::new()
     };
@@ -1793,7 +1758,7 @@ fn with_person_share_deltas<S: SettingKind, C: SettingsExt, R>(
     let result = mutate(S::store_mut(context));
     if track_deltas {
         let store = S::store(context);
-        let after = store.active_shares_at(context.as_ref(), person, now, None);
+        let after = store.active_shares_at(context.as_ref(), person, now);
         store.apply_share_deltas(population, &before, &after);
         store.cache_time.set(now);
     }
@@ -1897,7 +1862,6 @@ pub trait SettingsExt:
             members: SmallVec::new(),
             assigned: 0,
             max_size: 0,
-            cached_largest: Cell::new(f64::NAN),
             participation: Cell::new(None),
             data,
         });
@@ -1952,7 +1916,7 @@ pub trait SettingsExt:
             .collect();
         let befores: Vec<SmallVec<[(u32, f64); 4]>> = members
             .iter()
-            .map(|&person| S::store(self).active_shares_at(self.as_ref(), person, now, None))
+            .map(|&person| S::store(self).active_shares_at(self.as_ref(), person, now))
             .collect();
         {
             let store = S::store_mut(self);
@@ -1967,7 +1931,7 @@ pub trait SettingsExt:
         }
         let store = S::store(self);
         for (person, before) in members.into_iter().zip(befores) {
-            let after = store.active_shares_at(self.as_ref(), person, now, None);
+            let after = store.active_shares_at(self.as_ref(), person, now);
             store.apply_share_deltas(population, &before, &after);
         }
         store.cache_time.set(now);
@@ -2277,7 +2241,7 @@ pub trait SettingsExt:
         let setting = S::from_index(usize::from(store.group(group_idx).kind));
         store
             .group_participation(self.as_ref(), setting, group_idx)
-            .participants
+            .participants as usize
     }
 
     /// Where base itineraries come from before itinerary modifiers and policies:
@@ -2315,11 +2279,11 @@ pub trait SettingsExt:
     ) -> ItineraryModifierHandle {
         let key = kind.key();
         let now = self.get_current_time();
-        let (generation, mut next_clause_id) = {
+        let generation = {
             let store = S::store_mut(self);
             let generation = store.modifier_set_count;
             store.modifier_set_count = store.modifier_set_count.wrapping_add(1);
-            (generation, store.next_clause_id)
+            generation
         };
         let entry = ItineraryModifierEntry::from_modifier(
             self.as_mut(),
@@ -2327,7 +2291,6 @@ pub trait SettingsExt:
             generation,
             now,
             Some(person),
-            &mut next_clause_id,
             effect,
         );
         let inserted = entry.is_some();
@@ -2336,7 +2299,6 @@ pub trait SettingsExt:
             .map_or([None, None], ItineraryModifierEntry::transition_times);
         let mut unsubscribes = Vec::new();
         with_person_share_deltas::<S, _, _>(self, person, |store| {
-            store.next_clause_id = next_clause_id;
             if let Some(new_entry) = entry {
                 let list = store
                     .person_modifiers
@@ -2469,11 +2431,11 @@ pub trait SettingsExt:
     ) -> ItineraryPolicyHandle {
         let key = kind.key();
         let now = self.get_current_time();
-        let (generation, mut next_clause_id) = {
+        let generation = {
             let store = S::store_mut(self);
             let generation = store.modifier_set_count;
             store.modifier_set_count = store.modifier_set_count.wrapping_add(1);
-            (generation, store.next_clause_id)
+            generation
         };
         let entry = ItineraryModifierEntry::from_modifier(
             self.as_mut(),
@@ -2481,14 +2443,12 @@ pub trait SettingsExt:
             generation,
             now,
             None,
-            &mut next_clause_id,
             effect,
         );
         let inserted = entry.is_some();
         let mut unsubscribes = Vec::new();
         {
             let store = S::store_mut(self);
-            store.next_clause_id = next_clause_id;
             let position = store
                 .policies
                 .iter()
@@ -2698,31 +2658,16 @@ fn sample_setting_with_share<S: SettingKind, C: SettingsExt>(
 ) -> Option<(S, u32, f64)> {
     let store = S::store(context);
     let itinerary = store.itinerary(context.as_ref(), person)?;
-    if store.extra_memberships.is_empty() || store.extra_memberships.get(person).is_none() {
-        let mut ratios = [0.0; MAX_SETTINGS];
-        let mut groups = [NO_GROUP; MAX_SETTINGS];
-        let mut ratio_sum = 0.0;
-        for (setting, ratio) in itinerary.entries() {
-            if let Some(group) = store.first_active_group_of(person, setting) {
-                ratios[setting.index()] = ratio;
-                groups[setting.index()] = group;
-                ratio_sum += ratio;
-            }
-        }
-        if ratio_sum <= 0.0 {
-            return None;
-        }
-        let setting: S = context.sample(CoreEpiSettingsRng, |rng| {
-            draw_setting(&ratios, rng.random())
-        })?;
-        let idx = setting.index();
-        return Some((setting, groups[idx], ratios[idx] / ratio_sum));
-    }
+    let single_group =
+        store.extra_memberships.is_empty() || store.extra_memberships.get(person).is_none();
     let mut ratios = [0.0; MAX_SETTINGS];
+    let mut first_groups = [NO_GROUP; MAX_SETTINGS];
     let mut ratio_sum = 0.0;
     for (setting, ratio) in itinerary.entries() {
-        if store.first_active_group_of(person, setting).is_some() {
-            ratios[setting.index()] = ratio;
+        if let Some(group) = store.first_active_group_of(person, setting) {
+            let idx = setting.index();
+            ratios[idx] = ratio;
+            first_groups[idx] = group;
             ratio_sum += ratio;
         }
     }
@@ -2732,6 +2677,11 @@ fn sample_setting_with_share<S: SettingKind, C: SettingsExt>(
     let setting: S = context.sample(CoreEpiSettingsRng, |rng| {
         draw_setting(&ratios, rng.random())
     })?;
+    let idx = setting.index();
+    let kind_share = ratios[idx] / ratio_sum;
+    if single_group {
+        return Some((setting, first_groups[idx], kind_share));
+    }
     let active = store.active_groups_of(person, setting);
     let (group_idx, within_share) = if active.len() == 1 {
         (active[0].0, 1.0)
@@ -2746,8 +2696,7 @@ fn sample_setting_with_share<S: SettingKind, C: SettingsExt>(
             .map_or(0.0, |&(_, weight)| weight);
         (drawn, weight / weight_sum)
     };
-    let share = (ratios[setting.index()] / ratio_sum) * within_share;
-    Some((setting, group_idx, share))
+    Some((setting, group_idx, kind_share * within_share))
 }
 
 /// Draw a setting, active open group, and `person`'s exact participation-symmetric
@@ -4368,7 +4317,7 @@ mod tests {
                     oracle_total
                 );
                 assert_eq!(
-                    cached.participants, oracle_participants,
+                    cached.participants as usize, oracle_participants,
                     "step {step} group {group:?}: cached participants != oracle"
                 );
                 if oracle_participants > 0 {
@@ -4878,5 +4827,115 @@ mod tests {
         assert!((context.setting_member_share(people[0], work) - 0.5).abs() < 1e-12);
         assert!((context.setting_member_share(people[1], work) - 0.0).abs() < 1e-12);
         assert!((context.setting_group_effective_size(work) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multiple_property_hooks_on_same_property_and_derived_keep_caches_exact() {
+        define_property!(
+            enum DiseaseState {
+                Susceptible,
+                Mild,
+                Severe,
+            },
+            Person,
+            default_const = DiseaseState::Susceptible
+        );
+        define_derived_property!(
+            struct IsSevere(bool),
+            Person,
+            [DiseaseState],
+            |state| IsSevere(state == DiseaseState::Severe)
+        );
+        define_modifier!(MildHome);
+        define_modifier!(SevereClear);
+        define_modifier!(DerivedSevereBoost);
+
+        // Use > 16 members so groups stay on the incremental delta cache path.
+        let (mut context, people) = context_with(24);
+        let home = context.create_setting_group(HOME, ());
+        let work = context.create_setting_group(WORK, ());
+        for &person in &people {
+            context.add_setting_member(home, person);
+            context.add_setting_member(work, person);
+        }
+
+        // Combine by_property + two when_property policies on DiseaseState + derived IsSevere.
+        context.set_itinerary_assignment(ItineraryAssignment::by_property(
+            |state: DiseaseState| match state {
+                DiseaseState::Susceptible => Itinerary::new([(HOME, 0.4), (WORK, 0.6)]),
+                DiseaseState::Mild => Itinerary::new([(HOME, 0.8), (WORK, 0.2)]),
+                DiseaseState::Severe => Itinerary::new([(HOME, 0.5), (WORK, 0.5)]),
+            },
+        ));
+        context.set_itinerary_policy(
+            MildHome,
+            ItineraryModifier::new()
+                .restrict([HOME])
+                .when_property(|state: DiseaseState| state == DiseaseState::Mild)
+                .priority(5),
+        );
+        context.set_itinerary_policy(
+            SevereClear,
+            ItineraryModifier::<Setting>::new()
+                .clear()
+                .when_property(|state: DiseaseState| state == DiseaseState::Severe)
+                .priority(10),
+        );
+        context.set_itinerary_policy(
+            DerivedSevereBoost,
+            ItineraryModifier::<Setting>::new()
+                .clear()
+                .when_property(|severe: IsSevere| severe.0)
+                .priority(15),
+        );
+
+        let assert_exact = |ctx: &Context| {
+            for group in [home, work] {
+                let expected_total: f64 = people
+                    .iter()
+                    .map(|&p| ctx.setting_member_share(p, group))
+                    .sum();
+                let expected_participants = people
+                    .iter()
+                    .filter(|&&p| ctx.setting_member_share(p, group) > 0.0)
+                    .count();
+                assert!(
+                    (ctx.setting_group_effective_size(group) - expected_total).abs() < 1e-10,
+                    "effective size mismatch: got {}, expected {}",
+                    ctx.setting_group_effective_size(group),
+                    expected_total
+                );
+                assert_eq!(ctx.setting_group_participants(group), expected_participants);
+            }
+        };
+
+        // Prime caches.
+        assert_exact(&context);
+
+        // Transition Mild -> Severe -> Susceptible -> Mild across several people.
+        for &person in &people[..6] {
+            context.set_property(person, DiseaseState::Mild);
+            assert_exact(&context);
+            context.set_property(person, DiseaseState::Severe);
+            assert_exact(&context);
+            // Setting the same value again must not corrupt caches or leak a pending snapshot.
+            context.set_property(person, DiseaseState::Severe);
+            assert_exact(&context);
+            context.set_property(person, DiseaseState::Susceptible);
+            assert_exact(&context);
+        }
+
+        // Re-entrant set_property inside a PropertyChangeEvent handler must also stay exact.
+        let trigger = people[6];
+        let follower = people[7];
+        context.subscribe_to_event(
+            move |ctx, event: PropertyChangeEvent<Person, DiseaseState>| {
+                if event.entity_id == trigger && event.current == DiseaseState::Severe {
+                    ctx.set_property(follower, DiseaseState::Mild);
+                }
+            },
+        );
+        context.set_property(trigger, DiseaseState::Severe);
+        assert_exact(&context);
     }
 }

@@ -61,15 +61,16 @@ pub(crate) type PartialPropertyChangeEventBox = SmallBox<dyn PartialPropertyChan
 /// Type-erased interface to `PartialPropertyChangeEvent<E, P>`.
 /// Interacts with the index on behalf of the erased type.
 pub(crate) trait PartialPropertyChangeEvent {
-    /// Updates the index with the current property value and emits a change event.
-    fn emit_in_context(&mut self, context: &mut Context);
+    /// Updates counters, indexes, and synchronous internal hooks for the changed property.
+    fn apply_change_in_context(&mut self, context: &mut Context);
+    /// Emits the corresponding `PropertyChangeEvent` to listeners.
+    fn emit_event_in_context(&mut self, context: &mut Context);
 }
 
 impl<E: Entity, P: Property<E>> PartialPropertyChangeEvent
     for PartialPropertyChangeEventCore<E, P>
 {
-    /// Updates the index with the current property value and emits a change event.
-    fn emit_in_context(&mut self, context: &mut Context) {
+    fn apply_change_in_context(&mut self, context: &mut Context) {
         self.0.current = context.get_property(self.0.entity_id);
 
         {
@@ -93,18 +94,12 @@ impl<E: Entity, P: Property<E>> PartialPropertyChangeEvent
             index.add_entity(&self.0.current, self.0.entity_id);
         }
 
-        if self.0.current != self.0.previous {
-            let hooks: smallvec::SmallVec<[_; 2]> = context
-                .get_property_value_store::<E, P>()
-                .change_hooks
-                .iter()
-                .map(|(_, hook)| std::rc::Rc::clone(hook))
-                .collect();
-            for hook in hooks {
-                hook(context, self.0.entity_id, self.0.previous, self.0.current);
-            }
+        for (_, hook) in &context.get_property_value_store::<E, P>().change_hooks {
+            (hook.after)(context, self.0.entity_id);
         }
+    }
 
+    fn emit_event_in_context(&mut self, context: &mut Context) {
         // We decided not to do the following check.
         // See `src/entity/context_extension::ContextEntitiesExt::set_property`.
         // if self.0.current != self.0.previous {

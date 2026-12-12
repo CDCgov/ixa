@@ -462,10 +462,14 @@ impl ContextEntitiesExt for Context {
         let property_value_store = self.get_property_value_store_mut::<E, P>();
         property_value_store.set(entity_id, property_value);
 
-        // Mutable: After updating the value, we update its dependents, removing old values and
-        // storing the new values in their respective indexes, and emit the property change event.
+        // Mutable: After updating the value, apply all counter, index, and internal hook
+        // updates before emitting user-facing property change events so listeners see a
+        // consistent snapshot across derived properties and caches.
+        for dependent in &mut dependents {
+            dependent.apply_change_in_context(self);
+        }
         for mut dependent in dependents {
-            dependent.emit_in_context(self)
+            dependent.emit_event_in_context(self);
         }
     }
 

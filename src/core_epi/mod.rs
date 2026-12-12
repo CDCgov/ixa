@@ -8,6 +8,8 @@
 //! - [`modifier_kinds`]: the kinds and handles that key modifiers and policies.
 //! - [`transmission_modifier`]: builder for infectiousness and susceptibility
 //!   modifiers and policies.
+//! - [`itinerary_modifier`]: composable builder for per-person and population
+//!   itinerary modifiers and policies.
 //! - [`transmission_manager`]: the continuous-time NHPP transmission loop and
 //!   its forecast contract.
 //! - [`settings`]: contact groups with per-group data, weighted memberships,

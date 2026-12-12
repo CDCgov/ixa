@@ -1,5 +1,5 @@
-//! Every item `core_epi` exports plus the `define_modifier!` and
-//! `define_settings!` macros, for a glob import.
+//! Every item `core_epi` exports plus the `define_modifier!`,
+//! `define_modifier_group!`, and `define_settings!` macros, for a glob import.
 //!
 //! ```
 //! use ixa::core_epi::prelude::*;

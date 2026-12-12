@@ -194,7 +194,7 @@ pub(super) struct ModifierGroupSpec {
 
 /// A named group of modifiers that share a [`Combine`] rule (for example,
 /// masking policies across overlapping jurisdictions). Declared with
-/// [`define_modifier_group!`].
+/// [`define_modifier_group!`](crate::define_modifier_group).
 pub trait ModifierGroup: Copy + 'static {
     /// How active entries in this group combine.
     fn combine(self) -> Combine;
