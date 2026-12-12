@@ -192,7 +192,7 @@ impl TransmissionManager<Flu> for Context {
 }
 ```
 
-Any [policy](modifiers.md#policies-set_policy) can then match on `HybridPlace` to apply
+Any [policy](modifiers.md#transmission-policies-set_policy) can then match on `HybridPlace` to apply
 rules across households, specific setting groups, zones, or roles using the
 same API.
 
@@ -232,9 +232,9 @@ This is always safe to call and is a no-op for uninfected people. Call it when:
     that person;
   - a group exceeds its previous maximum size: reforecast its current members
     (`setting_group_members`);
-  - a person becomes active again in a group via `set_setting_member_active` or
-    `clear_itinerary_override`: reforecast that person, since the group may have
-    exceeded its previous maximum size while they were inactive.
+  - a person becomes active again in a group via `set_setting_member_active`:
+    reforecast that person, since the group may have exceeded its previous
+    maximum size while they were inactive.
 
   A population group requires reforecasting whenever it grows with `alpha > 0`,
   or grows from 1 to 2 members with any `alpha`. If groups only deactivate and

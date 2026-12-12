@@ -3263,3 +3263,117 @@ fn infectiousness_fn_above_one_panics_even_with_other_modifiers() {
 
     let _ = TransmissibilityExt::<CheckedFnModel>::infectiousness_multiplier(&context, person);
 }
+
+#[test]
+fn transmission_modifier_when_property_tracks_stored_derived_and_chained_predicates() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+    enum Venue {
+        Home,
+        School,
+    }
+
+    struct PropPolicyModel;
+
+    impl InfectionManager<PropPolicyModel> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = Venue;
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+    }
+
+    define_property!(struct Masked(bool), Person, default_const = Masked(false));
+    define_property!(struct AgeYears(u8), Person, default_const = AgeYears(30));
+    define_derived_property!(
+        struct IsChild(bool),
+        Person,
+        [AgeYears],
+        |age| IsChild(age.0 < 18)
+    );
+    define_modifier!(MaskPolicy);
+    define_modifier!(ChildSchoolPolicy);
+
+    let mut context = Context::new();
+    let adult = context.add_entity(with!(Person, AgeYears(35))).unwrap();
+    let child = context.add_entity(with!(Person, AgeYears(10))).unwrap();
+
+    // Stored property predicate on a policy.
+    InfectionManager::<PropPolicyModel>::set_policy(
+        &mut context,
+        MaskPolicy,
+        TransmissionModifier::new()
+            .infectiousness(0.5)
+            .when_property(|masked: Masked| masked.0),
+    );
+
+    // Derived property chained with .when and .when_place.
+    InfectionManager::<PropPolicyModel>::set_policy(
+        &mut context,
+        ChildSchoolPolicy,
+        TransmissionModifier::new()
+            .susceptibility(0.25)
+            .when_property(|is_child: IsChild| is_child.0)
+            .when(|ctx, person| ctx.get_property::<Person, AgeYears>(person).0 >= 5)
+            .when_place(|_ctx, _person, place| *place == Venue::School),
+    );
+
+    assert!(
+        (TransmissibilityExt::<PropPolicyModel>::infectiousness_multiplier(&context, adult) - 1.0)
+            .abs()
+            < 1e-12
+    );
+
+    context.set_property(adult, Masked(true));
+    assert!(
+        (TransmissibilityExt::<PropPolicyModel>::infectiousness_multiplier(&context, adult) - 0.5)
+            .abs()
+            < 1e-12
+    );
+
+    // ChildSchoolPolicy matches child at School, not at Home, and not adult at School.
+    assert!(
+        (TransmissibilityExt::<PropPolicyModel>::susceptibility_multiplier_at(
+            &context,
+            child,
+            &(),
+            &Venue::School
+        ) - 0.25)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (TransmissibilityExt::<PropPolicyModel>::susceptibility_multiplier_at(
+            &context,
+            child,
+            &(),
+            &Venue::Home
+        ) - 1.0)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (TransmissibilityExt::<PropPolicyModel>::susceptibility_multiplier_at(
+            &context,
+            adult,
+            &(),
+            &Venue::School
+        ) - 1.0)
+            .abs()
+            < 1e-12
+    );
+
+    // Updating the underlying AgeYears updates IsChild and disables the policy.
+    context.set_property(child, AgeYears(18));
+    assert!(
+        (TransmissibilityExt::<PropPolicyModel>::susceptibility_multiplier_at(
+            &context,
+            child,
+            &(),
+            &Venue::School
+        ) - 1.0)
+            .abs()
+            < 1e-12
+    );
+}

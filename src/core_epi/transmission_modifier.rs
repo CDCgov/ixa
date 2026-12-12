@@ -9,7 +9,8 @@ use std::rc::Rc;
 use crate::core_epi::infection_manager::InfectionManager;
 use crate::core_epi::modifier_kinds::{ModifierGroup, ModifierGroupSpec};
 use crate::core_epi::step_fn::StepFn;
-use crate::entity::{Entity, EntityId};
+use crate::entity::property::Property;
+use crate::entity::{ContextEntitiesExt, Entity, EntityId};
 use crate::Context;
 
 /// A factor that is a constant or a [`StepFn`] of the time elapsed since the
@@ -310,8 +311,8 @@ impl<E: Entity, D, R> TransmissionModifier<E, D, R> {
 
 impl<E: Entity, D: 'static, R: 'static> TransmissionModifier<E, D, R> {
     /// Restrict this modifier to people for whom `predicate(context, person)`
-    /// is `true`. Calling `when` or `when_place` multiple times combines
-    /// conditions with logical AND.
+    /// is `true`. Calling `when`, `when_property`, or `when_place` multiple
+    /// times combines conditions with logical AND.
     #[must_use]
     pub fn when(mut self, predicate: impl Fn(&Context, EntityId<E>) -> bool + 'static) -> Self {
         let next = Rc::new(predicate);
@@ -327,11 +328,22 @@ impl<E: Entity, D: 'static, R: 'static> TransmissionModifier<E, D, R> {
         self
     }
 
+    /// Restrict this modifier to people whose property `P` satisfies
+    /// `predicate`. Calling `when`, `when_property`, or `when_place` multiple
+    /// times combines conditions with logical AND.
+    #[must_use]
+    pub fn when_property<P>(self, predicate: impl Fn(P) -> bool + 'static) -> Self
+    where
+        P: Property<E>,
+    {
+        self.when(move |ctx, person| predicate(ctx.get_property::<E, P>(person)))
+    }
+
     /// Restrict this modifier to contact attempts where
     /// `predicate(context, person, place)` is `true`. Modifiers with a place
     /// condition only apply during contact attempts (or reads with a place).
-    /// Calling `when` or `when_place` multiple times combines conditions with
-    /// logical AND.
+    /// Calling `when`, `when_property`, or `when_place` multiple times combines
+    /// conditions with logical AND.
     #[must_use]
     pub fn when_place(
         mut self,

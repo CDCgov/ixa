@@ -233,7 +233,7 @@ Introduce a variant by seeding it:
 context.seed_infections_with(Person, 5, Variant::Escape);
 ```
 
-A [susceptibility modifier](modifiers.md#time-windows-and-time-varying-factors)
+A [susceptibility modifier](modifiers.md#time-varying-transmission-factors)
 closure can also depend on the variant:
 
 ```rust

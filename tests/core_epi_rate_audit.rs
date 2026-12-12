@@ -708,19 +708,22 @@ fn empirical_pairwise_contact_symmetry_for_asymmetric_itineraries() {
                 (SymmetrySetting::Home, 0.5),
                 (SymmetrySetting::Community, 0.5),
             ]));
-            context.override_itinerary(
+            define_modifier!(CustomSchedule);
+            context.set_itinerary_modifier(
                 alice,
-                Itinerary::new([
+                CustomSchedule,
+                ItineraryModifier::new().replace(Itinerary::new([
                     (SymmetrySetting::Home, 0.8),
                     (SymmetrySetting::Community, 0.2),
-                ]),
+                ])),
             );
-            context.override_itinerary(
+            context.set_itinerary_modifier(
                 bob,
-                Itinerary::new([
+                CustomSchedule,
+                ItineraryModifier::new().replace(Itinerary::new([
                     (SymmetrySetting::Home, 0.2),
                     (SymmetrySetting::Community, 0.8),
-                ]),
+                ])),
             );
 
             let (source, target) = if seed_bob { (bob, alice) } else { (alice, bob) };

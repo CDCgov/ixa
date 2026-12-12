@@ -11,7 +11,10 @@
 //! rest is [`SettingsExt`]. The `core_epi` topic in the book covers the two
 //! ways a [`TransmissionManager`](super::TransmissionManager) can use them.
 
-use std::cell::Cell;
+use std::any::TypeId;
+use std::cell::{Cell, RefCell};
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -19,6 +22,12 @@ use std::rc::Rc;
 
 use smallvec::SmallVec;
 
+use crate::core_epi::itinerary_modifier::{
+    apply_itinerary_modifiers, ClearItineraryModifier, ClearItineraryModifierTarget,
+    ClearItineraryPolicy, ClearItineraryPolicyTarget, ItineraryModifier, ItineraryModifierEntry,
+    ItineraryModifierHandle, ItineraryPolicyHandle, ItineraryPolicyRef, PersonItineraryModifierRef,
+};
+use crate::core_epi::modifier_kinds::ModifierKind;
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::property::Property;
 use crate::entity::{Entity, EntityId};
@@ -319,10 +328,33 @@ impl<S: SettingKind> Itinerary<S> {
         }
         Some(self)
     }
+
+    /// Scale `setting`'s proportion by `factor` (finite and non-negative) and
+    /// renormalize. Returns `None` if all proportions become `0.0`.
+    ///
+    /// # Panics
+    ///
+    /// If `factor` is negative or not finite.
+    #[must_use]
+    pub fn scale(mut self, setting: S, factor: f64) -> Option<Self> {
+        assert!(
+            factor.is_finite() && factor >= 0.0,
+            "scale factor for {setting:?} must be finite and non-negative, got {factor}"
+        );
+        self.ratios[setting.index()] *= factor;
+        let total: f64 = self.ratios.iter().sum();
+        if total <= 0.0 {
+            return None;
+        }
+        for ratio in &mut self.ratios {
+            *ratio /= total;
+        }
+        Some(self)
+    }
 }
 
 type IndividualFn<S> = Box<dyn Fn(&Context, EntityId<<S as SettingKind>::Entity>) -> Itinerary<S>>;
-type UnsubscribeFn = Box<dyn FnOnce(&mut Context)>;
+pub(super) type UnsubscribeFn = Box<dyn FnOnce(&mut Context)>;
 type PropertySubscribeFn = Box<dyn FnOnce(&mut Context) -> UnsubscribeFn>;
 
 /// Where people's itineraries come from: one for everyone, one per value of a
@@ -361,18 +393,21 @@ impl<S: SettingKind> ItineraryAssignment<S> {
             let hook_id = context
                 .get_property_value_store_mut::<S::Entity, P>()
                 .add_change_hook(Rc::new(move |ctx, person, previous, current| {
-                    let population = ctx.get_entity_count::<S::Entity>();
-                    let store = S::store_mut(ctx);
-                    if !store.any_participation_cached.get()
-                        || store.itineraries.contains_key(person)
-                    {
+                    let now = ctx.get_current_time();
+                    let store = S::store(ctx);
+                    store.sync_time_transitions(ctx);
+                    if !store.any_participation_cached.get() {
                         return;
                     }
+                    let population = ctx.get_entity_count::<S::Entity>();
                     let old_itinerary = f_hook(previous);
                     let new_itinerary = f_hook(current);
-                    let before = store.active_shares_with_itinerary(person, old_itinerary);
-                    let after = store.active_shares_with_itinerary(person, new_itinerary);
+                    let before =
+                        store.active_shares_with_base(ctx, person, now, Some(old_itinerary), None);
+                    let after =
+                        store.active_shares_with_base(ctx, person, now, Some(new_itinerary), None);
                     store.apply_share_deltas(population, &before, &after);
+                    store.cache_time.set(now);
                 }));
             Box::new(move |ctx: &mut Context| {
                 ctx.get_property_value_store_mut::<S::Entity, P>()
@@ -480,10 +515,8 @@ fn assert_valid_alpha(name: &str, alpha: f64) {
     );
 }
 
-/// Position of a member currently inactive only because of an itinerary override.
-const OVERRIDE_INACTIVE: u32 = u32::MAX - 1;
 /// Position of a member explicitly deactivated via `set_setting_member_active`.
-const MODEL_INACTIVE: u32 = u32::MAX;
+const INACTIVE: u32 = u32::MAX;
 /// Group of a person who never had one of that kind.
 const NO_GROUP: u32 = u32::MAX;
 
@@ -496,17 +529,12 @@ struct Member {
 impl Member {
     const NONE: Self = Self {
         group: NO_GROUP,
-        position: OVERRIDE_INACTIVE,
+        position: INACTIVE,
     };
 
     #[inline]
     fn is_active(self) -> bool {
-        self.position < OVERRIDE_INACTIVE
-    }
-
-    #[inline]
-    fn is_model_inactive(self) -> bool {
-        self.position == MODEL_INACTIVE
+        self.position < INACTIVE
     }
 }
 
@@ -515,6 +543,34 @@ struct ExtraMember {
     kind: u8,
     weight: f64,
     member: Member,
+}
+
+#[derive(Clone, Copy)]
+struct PersonTransition {
+    time: f64,
+    person: u32,
+}
+
+impl PartialEq for PersonTransition {
+    fn eq(&self, other: &Self) -> bool {
+        self.time.to_bits() == other.time.to_bits() && self.person == other.person
+    }
+}
+
+impl Eq for PersonTransition {}
+
+impl PartialOrd for PersonTransition {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PersonTransition {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.time
+            .total_cmp(&other.time)
+            .then_with(|| self.person.cmp(&other.person))
+    }
 }
 
 /// Cached effective participation summary for one group under generalized
@@ -533,6 +589,8 @@ struct Participation {
     population: usize,
     /// True if all active participants share the exact same participation weight.
     uniform: bool,
+    /// Number of incremental deltas applied since last full computation.
+    deltas: u32,
 }
 
 impl Participation {
@@ -543,6 +601,7 @@ impl Participation {
         participants: 0,
         population: 0,
         uniform: true,
+        deltas: 0,
     };
 }
 
@@ -622,11 +681,25 @@ pub struct SettingsStore<S: SettingKind> {
     /// Whether any group has cached a `Participation` summary; `false` skips
     /// incremental share snapshotting during bulk population setup.
     any_participation_cached: Cell<bool>,
+    /// Simulation time at which cached `Participation` summaries are valid.
+    cache_time: Cell<f64>,
     assignment: Option<ItineraryAssignment<S>>,
     /// Unsubscribes the previous `by_property` synchronous hook when replaced.
     unsubscribe_assignment: Option<UnsubscribeFn>,
-    /// Per-person overrides of the assignment.
-    itineraries: EntityMap<S::Entity, Itinerary<S>>,
+    /// Composable per-person itinerary modifiers.
+    person_modifiers: EntityMap<S::Entity, SmallVec<[ItineraryModifierEntry<S>; 1]>>,
+    /// Composable population itinerary policies.
+    policies: Vec<ItineraryModifierEntry<S>>,
+    /// Monotone generation counter for itinerary modifier and policy installs.
+    modifier_set_count: u32,
+    /// Monotone ID generator for `when_property` clauses.
+    next_clause_id: u64,
+    /// Earliest future clock-time boundary across installed itinerary policies.
+    next_policy_transition: Cell<f64>,
+    /// Earliest future clock-time boundary across per-person itinerary modifiers.
+    next_person_transition: Cell<f64>,
+    /// Lazy min-heap of per-person clock-time window boundaries (schedules no plans).
+    person_transitions: RefCell<BinaryHeap<Reverse<PersonTransition>>>,
 }
 
 impl<S: SettingKind> Default for SettingsStore<S> {
@@ -647,18 +720,113 @@ impl<S: SettingKind> SettingsStore<S> {
             groups: Vec::new(),
             closed_groups: 0,
             any_participation_cached: Cell::new(false),
+            cache_time: Cell::new(f64::NEG_INFINITY),
             assignment: None,
             unsubscribe_assignment: None,
-            itineraries: EntityMap::new(),
+            person_modifiers: EntityMap::new(),
+            policies: Vec::new(),
+            modifier_set_count: 0,
+            next_clause_id: 0,
+            next_policy_transition: Cell::new(f64::INFINITY),
+            next_person_transition: Cell::new(f64::INFINITY),
+            person_transitions: RefCell::new(BinaryHeap::new()),
         }
     }
 
-    fn invalidate_all_participation(&mut self) {
+    fn invalidate_all_participation(&self) {
         if self.any_participation_cached.get() {
-            for group in &mut self.groups {
+            for group in &self.groups {
                 group.participation.set(None);
             }
             self.any_participation_cached.set(false);
+        }
+    }
+
+    fn refresh_policy_transition(&self, now: f64) {
+        let next = self
+            .policies
+            .iter()
+            .filter_map(|entry| entry.next_transition_after(now))
+            .reduce(f64::min)
+            .unwrap_or(f64::INFINITY);
+        self.next_policy_transition.set(next);
+    }
+
+    fn schedule_person_transitions(
+        &self,
+        person: EntityId<S::Entity>,
+        times: [Option<f64>; 2],
+        now: f64,
+    ) {
+        let mut heap = self.person_transitions.borrow_mut();
+        let person_idx = u32::try_from(person.0).expect("too many people");
+        for time in times.into_iter().flatten() {
+            if time > now {
+                heap.push(Reverse(PersonTransition {
+                    time,
+                    person: person_idx,
+                }));
+            }
+        }
+        let next = heap
+            .peek()
+            .map_or(f64::INFINITY, |Reverse(event)| event.time);
+        self.next_person_transition.set(next);
+    }
+
+    #[inline]
+    fn sync_time_transitions(&self, context: &Context) {
+        let now = context.get_current_time();
+        if now < self.next_policy_transition.get() && now < self.next_person_transition.get() {
+            return;
+        }
+        self.sync_time_transitions_slow(context, now);
+    }
+
+    fn sync_time_transitions_slow(&self, context: &Context, now: f64) {
+        if now >= self.next_policy_transition.get() {
+            self.refresh_policy_transition(now);
+            self.invalidate_all_participation();
+            let mut heap = self.person_transitions.borrow_mut();
+            while heap.peek().is_some_and(|Reverse(event)| event.time <= now) {
+                heap.pop();
+            }
+            let next = heap
+                .peek()
+                .map_or(f64::INFINITY, |Reverse(event)| event.time);
+            self.next_person_transition.set(next);
+            return;
+        }
+        if now >= self.next_person_transition.get() {
+            let mut transitioned: SmallVec<[u32; 8]> = SmallVec::new();
+            {
+                let mut heap = self.person_transitions.borrow_mut();
+                while let Some(&Reverse(event)) = heap.peek() {
+                    if event.time > now {
+                        break;
+                    }
+                    heap.pop();
+                    if !transitioned.contains(&event.person) {
+                        transitioned.push(event.person);
+                    }
+                }
+                let next = heap
+                    .peek()
+                    .map_or(f64::INFINITY, |Reverse(event)| event.time);
+                self.next_person_transition.set(next);
+            }
+            if !self.any_participation_cached.get() {
+                return;
+            }
+            let prev_time = self.cache_time.get();
+            let population = context.get_entity_count::<S::Entity>();
+            for person_idx in transitioned {
+                let person = EntityId::new(person_idx as usize);
+                let before = self.active_shares_at(context, person, prev_time, None);
+                let after = self.active_shares_at(context, person, now, None);
+                self.apply_share_deltas(population, &before, &after);
+            }
+            self.cache_time.set(now);
         }
     }
 
@@ -941,15 +1109,41 @@ impl<S: SettingKind> SettingsStore<S> {
         result
     }
 
+    fn active_shares_at(
+        &self,
+        context: &Context,
+        person: EntityId<S::Entity>,
+        time: f64,
+        clause_override: Option<(u64, bool)>,
+    ) -> SmallVec<[(u32, f64); 4]> {
+        let Some(itinerary) = self.itinerary_at(context, person, time, clause_override) else {
+            return SmallVec::new();
+        };
+        self.active_shares_with_itinerary(person, itinerary)
+    }
+
+    fn active_shares_with_base(
+        &self,
+        context: &Context,
+        person: EntityId<S::Entity>,
+        time: f64,
+        base: Option<Itinerary<S>>,
+        clause_override: Option<(u64, bool)>,
+    ) -> SmallVec<[(u32, f64); 4]> {
+        let Some(itinerary) =
+            self.apply_modifiers_to_base(context, person, time, base, clause_override)
+        else {
+            return SmallVec::new();
+        };
+        self.active_shares_with_itinerary(person, itinerary)
+    }
+
     fn active_shares(
         &self,
         context: &Context,
         person: EntityId<S::Entity>,
     ) -> SmallVec<[(u32, f64); 4]> {
-        let Some(itinerary) = self.itinerary(context, person) else {
-            return SmallVec::new();
-        };
-        self.active_shares_with_itinerary(person, itinerary)
+        self.active_shares_at(context, person, context.get_current_time(), None)
     }
 
     /// `person`'s effective normalized time share `pi_{person, group}` in
@@ -1010,6 +1204,7 @@ impl<S: SettingKind> SettingsStore<S> {
     /// Cached participation summary for `group_idx`, computing lazily once on
     /// first read and keeping it fresh under incremental O(1) deltas.
     fn group_participation(&self, context: &Context, setting: S, group_idx: u32) -> Participation {
+        self.sync_time_transitions(context);
         let record = self.group(group_idx);
         if !record.active {
             return Participation::EMPTY;
@@ -1020,7 +1215,8 @@ impl<S: SettingKind> SettingsStore<S> {
                 return cached;
             }
         }
-        if self.assignment.is_none() && self.itineraries.is_empty() {
+        if self.assignment.is_none() && self.policies.is_empty() && self.person_modifiers.is_empty()
+        {
             return Participation::EMPTY;
         }
         let mut total = 0.0;
@@ -1062,34 +1258,43 @@ impl<S: SettingKind> SettingsStore<S> {
             participants,
             population,
             uniform: participants <= 1 || (max_share - min_share) <= 1e-12,
+            deltas: 0,
         };
         record.participation.set(Some(summary));
-        self.any_participation_cached.set(true);
+        if !self.any_participation_cached.get() {
+            self.any_participation_cached.set(true);
+            self.cache_time.set(context.get_current_time());
+        }
         summary
     }
 
-    fn apply_share_delta(
-        &mut self,
-        group_idx: u32,
-        population: usize,
-        old_share: f64,
-        new_share: f64,
-    ) {
+    fn apply_share_delta(&self, group_idx: u32, population: usize, old_share: f64, new_share: f64) {
         if (new_share - old_share).abs() == 0.0 {
             return;
         }
-        let setting = S::from_index(usize::from(self.group(group_idx).kind));
-        let is_population = self.is_population_group(setting, group_idx);
-        let alpha = self.alpha(setting);
-        let record = self.group_mut(group_idx);
+        let record = self.group(group_idx);
         let Some(mut participation) = record.participation.get() else {
             return;
         };
+        let setting = S::from_index(usize::from(record.kind));
+        let is_population = self.is_population_group(setting, group_idx);
+        let alpha = self.alpha(setting);
         if !is_population && record.members.len() <= 16 {
             record.participation.set(None);
             return;
         }
         if is_population && participation.population != population {
+            record.participation.set(None);
+            return;
+        }
+        let active_size = if is_population {
+            self.population_group_size(setting, population)
+        } else {
+            record.members.len()
+        };
+        participation.deltas = participation.deltas.saturating_add(1);
+        let refresh_threshold = u32::try_from(active_size).unwrap_or(u32::MAX).max(64);
+        if participation.deltas >= refresh_threshold {
             record.participation.set(None);
             return;
         }
@@ -1121,12 +1326,7 @@ impl<S: SettingKind> SettingsStore<S> {
         record.participation.set(Some(participation));
     }
 
-    fn apply_share_deltas(
-        &mut self,
-        population: usize,
-        before: &[(u32, f64)],
-        after: &[(u32, f64)],
-    ) {
+    fn apply_share_deltas(&self, population: usize, before: &[(u32, f64)], after: &[(u32, f64)]) {
         for &(group_idx, old_share) in before {
             let new_share = after
                 .iter()
@@ -1165,17 +1365,53 @@ impl<S: SettingKind> SettingsStore<S> {
         }
     }
 
-    fn itinerary(&self, context: &Context, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
-        self.itineraries
-            .get(person)
-            .copied()
-            .or_else(|| Some(self.assignment.as_ref()?.resolve(context, person)))
+    #[inline]
+    fn apply_modifiers_to_base(
+        &self,
+        context: &Context,
+        person: EntityId<S::Entity>,
+        time: f64,
+        base: Option<Itinerary<S>>,
+        clause_override: Option<(u64, bool)>,
+    ) -> Option<Itinerary<S>> {
+        let personal = if self.person_modifiers.is_empty() {
+            &[][..]
+        } else {
+            self.person_modifiers
+                .get(person)
+                .map_or(&[][..], SmallVec::as_slice)
+        };
+        if self.policies.is_empty() && personal.is_empty() {
+            return base;
+        }
+        apply_itinerary_modifiers(
+            context,
+            person,
+            time,
+            base,
+            &self.policies,
+            personal,
+            clause_override,
+        )
     }
 
-    fn override_allows(&self, person: EntityId<S::Entity>, setting: S) -> bool {
-        self.itineraries
-            .get(person)
-            .is_none_or(|itinerary| itinerary.ratio(setting) > 0.0)
+    fn itinerary_at(
+        &self,
+        context: &Context,
+        person: EntityId<S::Entity>,
+        time: f64,
+        clause_override: Option<(u64, bool)>,
+    ) -> Option<Itinerary<S>> {
+        let base = self
+            .assignment
+            .as_ref()
+            .map(|assignment| assignment.resolve(context, person));
+        self.apply_modifiers_to_base(context, person, time, base, clause_override)
+    }
+
+    #[inline]
+    fn itinerary(&self, context: &Context, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
+        self.itinerary_at(context, person, context.get_current_time(), None)
     }
 
     fn find_member_mut(
@@ -1217,22 +1453,30 @@ impl<S: SettingKind> SettingsStore<S> {
         member.position = position;
     }
 
+    fn activate_in_group(&mut self, person: EntityId<S::Entity>, setting: S, group_idx: u32) {
+        let Some(&member) = self.find_member_mut(person, setting, group_idx).as_deref() else {
+            return;
+        };
+        if member.is_active() {
+            return;
+        }
+        let target = self.group_mut(group_idx);
+        let position = u32::try_from(target.members.len()).expect("setting group too large");
+        target
+            .members
+            .push(u32::try_from(person.0).expect("too many people"));
+        self.update_member_position(person, setting, group_idx, position);
+    }
+
     /// Remove `person` from `group_idx`'s active `members` list without
-    /// forgetting their membership record, recording `inactive_state`
-    /// (`OVERRIDE_INACTIVE` or `MODEL_INACTIVE`).
-    fn deactivate_in_group(
-        &mut self,
-        person: EntityId<S::Entity>,
-        setting: S,
-        group_idx: u32,
-        inactive_state: u32,
-    ) {
+    /// forgetting their membership record.
+    fn deactivate_in_group(&mut self, person: EntityId<S::Entity>, setting: S, group_idx: u32) {
         let Some(member) = self.find_member_mut(person, setting, group_idx) else {
             return;
         };
         let pos = member.position;
-        member.position = inactive_state;
-        if pos >= OVERRIDE_INACTIVE {
+        member.position = INACTIVE;
+        if pos == INACTIVE {
             return;
         }
         let group = self.group_mut(group_idx);
@@ -1240,54 +1484,6 @@ impl<S: SettingKind> SettingsStore<S> {
         let moved = group.members.get(pos as usize).copied();
         if let Some(moved) = moved {
             self.update_member_position(EntityId::new(moved as usize), setting, group_idx, pos);
-        }
-    }
-
-    /// Reconcile `person`'s active presence in `group_idx` with their explicit
-    /// deactivation state and any active itinerary override.
-    fn sync_member_active(&mut self, person: EntityId<S::Entity>, setting: S, group_idx: u32) {
-        let allows = self.override_allows(person, setting);
-        let Some(&member) = self.find_member_mut(person, setting, group_idx).as_deref() else {
-            return;
-        };
-        if member.is_model_inactive() {
-            return;
-        }
-        let is_active = member.is_active();
-        if is_active == allows {
-            return;
-        }
-        if allows {
-            let target = self.group_mut(group_idx);
-            let position = u32::try_from(target.members.len()).expect("setting group too large");
-            target
-                .members
-                .push(u32::try_from(person.0).expect("too many people"));
-            self.update_member_position(person, setting, group_idx, position);
-        } else {
-            self.deactivate_in_group(person, setting, group_idx, OVERRIDE_INACTIVE);
-        }
-    }
-
-    /// Sync active state for every list group `person` belongs to.
-    fn sync_all_memberships(&mut self, person: EntityId<S::Entity>) {
-        let kind_count = self.kinds.len();
-        for kind_idx in 0..kind_count {
-            let setting = S::from_index(kind_idx);
-            let primary = self.member(person, setting);
-            if primary.group != NO_GROUP {
-                self.sync_member_active(person, setting, primary.group);
-            }
-        }
-        if !self.extra_memberships.is_empty() {
-            let extras: SmallVec<[(u8, u32); 4]> = self
-                .extra_memberships
-                .get(person)
-                .map(|list| list.iter().map(|e| (e.kind, e.member.group)).collect())
-                .unwrap_or_default();
-            for (kind_idx, group_idx) in extras {
-                self.sync_member_active(person, S::from_index(kind_idx as usize), group_idx);
-            }
         }
     }
 
@@ -1300,7 +1496,7 @@ impl<S: SettingKind> SettingsStore<S> {
     ) -> bool {
         let primary = self.member(person, setting);
         if primary.group == group_idx {
-            self.deactivate_in_group(person, setting, group_idx, OVERRIDE_INACTIVE);
+            self.deactivate_in_group(person, setting, group_idx);
             self.group_mut(group_idx).assigned -= 1;
             let kind_idx = setting.index() as u8;
             // Promote an extra membership of the same kind into the primary slot if one exists.
@@ -1334,7 +1530,7 @@ impl<S: SettingKind> SettingsStore<S> {
                 .get(person)
                 .is_some_and(|extras| extras.iter().any(|e| e.member.group == group_idx));
             if found {
-                self.deactivate_in_group(person, setting, group_idx, OVERRIDE_INACTIVE);
+                self.deactivate_in_group(person, setting, group_idx);
                 self.group_mut(group_idx).assigned -= 1;
                 if let Some(extras) = self.extra_memberships.get_mut(person) {
                     if let Some(pos) = extras.iter().position(|e| e.member.group == group_idx) {
@@ -1566,6 +1762,25 @@ fn draw_setting<S: SettingKind>(weights: &[f64; MAX_SETTINGS], unit_draw: f64) -
     last
 }
 
+pub(super) fn on_itinerary_property_clause_changed<S: SettingKind>(
+    context: &mut Context,
+    person: EntityId<S::Entity>,
+    clause_id: u64,
+    was_matching: bool,
+) {
+    let now = context.get_current_time();
+    let store = S::store(context);
+    store.sync_time_transitions(context);
+    if !store.any_participation_cached.get() {
+        return;
+    }
+    let population = context.get_entity_count::<S::Entity>();
+    let before = store.active_shares_at(context, person, now, Some((clause_id, was_matching)));
+    let after = store.active_shares_at(context, person, now, None);
+    store.apply_share_deltas(population, &before, &after);
+    store.cache_time.set(now);
+}
+
 /// Run a mutation on `person`'s setting state and apply O(1) incremental
 /// participation deltas across all affected groups when caches are active.
 fn with_person_share_deltas<S: SettingKind, C: SettingsExt, R>(
@@ -1573,9 +1788,11 @@ fn with_person_share_deltas<S: SettingKind, C: SettingsExt, R>(
     person: EntityId<S::Entity>,
     mutate: impl FnOnce(&mut SettingsStore<S>) -> R,
 ) -> R {
+    S::store(context).sync_time_transitions(context.as_ref());
     let track_deltas = S::store(context).any_participation_cached.get();
+    let now = context.get_current_time();
     let before = if track_deltas {
-        S::store(context).active_shares(context.as_ref(), person)
+        S::store(context).active_shares_at(context.as_ref(), person, now, None)
     } else {
         SmallVec::new()
     };
@@ -1586,8 +1803,10 @@ fn with_person_share_deltas<S: SettingKind, C: SettingsExt, R>(
     };
     let result = mutate(S::store_mut(context));
     if track_deltas {
-        let after = S::store(context).active_shares(context.as_ref(), person);
-        S::store_mut(context).apply_share_deltas(population, &before, &after);
+        let store = S::store(context);
+        let after = store.active_shares_at(context.as_ref(), person, now, None);
+        store.apply_share_deltas(population, &before, &after);
+        store.cache_time.set(now);
     }
     result
 }
@@ -1704,6 +1923,7 @@ pub trait SettingsExt:
     /// (`O(members)`), and toggling a population group invalidates cached
     /// participation summaries.
     fn set_setting_group_active<S: SettingKind>(&mut self, group: SettingGroupId<S>, active: bool) {
+        S::store(self).sync_time_transitions(self.as_ref());
         let group_idx = group.index;
         let (was_active, is_pop, cached) = {
             let store = S::store(self);
@@ -1733,6 +1953,7 @@ pub trait SettingsExt:
             }
             return;
         }
+        let now = self.get_current_time();
         let population = self.get_entity_count::<S::Entity>();
         let members: Vec<EntityId<S::Entity>> = S::store(self)
             .group(group_idx)
@@ -1742,7 +1963,7 @@ pub trait SettingsExt:
             .collect();
         let befores: Vec<SmallVec<[(u32, f64); 4]>> = members
             .iter()
-            .map(|&person| S::store(self).active_shares(self.as_ref(), person))
+            .map(|&person| S::store(self).active_shares_at(self.as_ref(), person, now, None))
             .collect();
         {
             let store = S::store_mut(self);
@@ -1755,10 +1976,12 @@ pub trait SettingsExt:
                 store.closed_groups += 1;
             }
         }
+        let store = S::store(self);
         for (person, before) in members.into_iter().zip(befores) {
-            let after = S::store(self).active_shares(self.as_ref(), person);
-            S::store_mut(self).apply_share_deltas(population, &before, &after);
+            let after = store.active_shares_at(self.as_ref(), person, now, None);
+            store.apply_share_deltas(population, &before, &after);
         }
+        store.cache_time.set(now);
     }
 
     /// Whether `group` is currently open.
@@ -1769,6 +1992,11 @@ pub trait SettingsExt:
     /// Borrow the data stored on `group`.
     fn setting_group_data<S: SettingKind>(&self, group: SettingGroupId<S>) -> &S::Data {
         &S::store(self).group(group.index).data
+    }
+
+    /// Mutably borrow the data stored on `group`.
+    fn setting_group_data_mut<S: SettingKind>(&mut self, group: SettingGroupId<S>) -> &mut S::Data {
+        &mut S::store_mut(self).group_mut(group.index).data
     }
 
     /// Every group of `setting`, in creation order.
@@ -1865,7 +2093,6 @@ pub trait SettingsExt:
                 let primary = store.member(person, setting);
                 if primary.group == group_idx {
                     store.set_primary_weight(person, setting, weight);
-                    store.sync_member_active(person, setting, group_idx);
                 } else {
                     let mut updated_extra = false;
                     if !store.extra_memberships.is_empty() {
@@ -1879,12 +2106,10 @@ pub trait SettingsExt:
                             }
                         }
                     }
-                    if updated_extra {
-                        store.sync_member_active(person, setting, group_idx);
-                    } else {
+                    if !updated_extra {
                         let new_member = Member {
                             group: group_idx,
-                            position: OVERRIDE_INACTIVE,
+                            position: INACTIVE,
                         };
                         if primary.group == NO_GROUP {
                             store.kinds[setting.index()].in_list_groups += 1;
@@ -1901,7 +2126,7 @@ pub trait SettingsExt:
                                 });
                         }
                         store.group_mut(group_idx).record_assigned();
-                        store.sync_member_active(person, setting, group_idx);
+                        store.activate_in_group(person, setting, group_idx);
                     }
                 }
             }
@@ -1930,9 +2155,6 @@ pub trait SettingsExt:
     }
 
     /// Mark `person` active (`true`) or inactive (`false`) in `group`.
-    /// Kept separate from itinerary overrides: deactivating during an override
-    /// keeps them inactive after the override is cleared, and activating
-    /// during an excluding override takes effect when the override clears.
     ///
     /// # Panics
     ///
@@ -1952,14 +2174,9 @@ pub trait SettingsExt:
                 "cannot deactivate {person:?} in the population group of setting {setting:?}"
             );
             if active {
-                if let Some(member) = store.find_member_mut(person, setting, group_idx) {
-                    if member.position == MODEL_INACTIVE {
-                        member.position = OVERRIDE_INACTIVE;
-                        store.sync_member_active(person, setting, group_idx);
-                    }
-                }
+                store.activate_in_group(person, setting, group_idx);
             } else {
-                store.deactivate_in_group(person, setting, group_idx, MODEL_INACTIVE);
+                store.deactivate_in_group(person, setting, group_idx);
             }
         });
     }
@@ -2064,8 +2281,30 @@ pub trait SettingsExt:
         }
     }
 
-    /// Where itineraries come from for everyone without one of their own: an
-    /// [`Itinerary`] for all, an [`ItineraryAssignment`], or a closure
+    /// Effective present size `P_g = sum_{m in g} pi_{m, g}` of `group` now
+    /// (0.0 if closed or no active members have positive share).
+    fn setting_group_effective_size<S: SettingKind>(&self, group: SettingGroupId<S>) -> f64 {
+        let group_idx = group.index;
+        let store = S::store(self);
+        let setting = S::from_index(usize::from(store.group(group_idx).kind));
+        store
+            .group_participation(self.as_ref(), setting, group_idx)
+            .total
+    }
+
+    /// Number of active members of `group` currently having positive itinerary
+    /// share there (0 if closed).
+    fn setting_group_participants<S: SettingKind>(&self, group: SettingGroupId<S>) -> usize {
+        let group_idx = group.index;
+        let store = S::store(self);
+        let setting = S::from_index(usize::from(store.group(group_idx).kind));
+        store
+            .group_participation(self.as_ref(), setting, group_idx)
+            .participants
+    }
+
+    /// Where base itineraries come from before itinerary modifiers and policies:
+    /// an [`Itinerary`] for all, an [`ItineraryAssignment`], or a closure
     /// `Fn(&Context, EntityId) -> Itinerary` per person.
     fn set_itinerary_assignment<S: SettingKind>(
         &mut self,
@@ -2088,33 +2327,274 @@ pub trait SettingsExt:
         }
     }
 
-    /// `person`'s own itinerary, overriding the assignment. It also marks them
-    /// inactive in every list group whose kind it gives no share, until the
-    /// override is cleared or replaced. A population group is unaffected.
-    fn override_itinerary<S: SettingKind>(
+    /// Set a per-person itinerary modifier of `kind` on `person`, replacing any
+    /// earlier per-person itinerary modifier of `kind` on them. An empty
+    /// (ungrouped) or already-ended `effect` removes it.
+    fn set_itinerary_modifier<S: SettingKind>(
         &mut self,
         person: EntityId<S::Entity>,
-        itinerary: Itinerary<S>,
-    ) {
+        kind: impl ModifierKind,
+        effect: ItineraryModifier<S>,
+    ) -> ItineraryModifierHandle {
+        let key = kind.key();
+        let now = self.get_current_time();
+        let (generation, mut next_clause_id) = {
+            let store = S::store_mut(self);
+            let generation = store.modifier_set_count;
+            store.modifier_set_count = store.modifier_set_count.wrapping_add(1);
+            (generation, store.next_clause_id)
+        };
+        let entry = ItineraryModifierEntry::from_modifier(
+            self.as_mut(),
+            key,
+            generation,
+            now,
+            Some(person),
+            &mut next_clause_id,
+            effect,
+        );
+        let inserted = entry.is_some();
+        let transition_times = entry
+            .as_ref()
+            .map_or([None, None], ItineraryModifierEntry::transition_times);
+        let mut unsubscribes = Vec::new();
         with_person_share_deltas::<S, _, _>(self, person, |store| {
-            store.itineraries.insert(person, itinerary);
-            store.sync_all_memberships(person);
-        });
-    }
-
-    /// Remove `person`'s own itinerary, so the assignment applies again, and
-    /// reactivate them in any groups the override had made inactive (unless
-    /// explicitly deactivated with
-    /// [`set_setting_member_active`](Self::set_setting_member_active)).
-    fn clear_itinerary_override<S: SettingKind>(&mut self, person: EntityId<S::Entity>) {
-        with_person_share_deltas::<S, _, _>(self, person, |store| {
-            if store.itineraries.remove(person).is_some() {
-                store.sync_all_memberships(person);
+            store.next_clause_id = next_clause_id;
+            if let Some(new_entry) = entry {
+                let list = store
+                    .person_modifiers
+                    .get_or_insert_with(person, SmallVec::new);
+                if let Some(pos) = list.iter().position(|existing| existing.key == key) {
+                    let old = std::mem::replace(&mut list[pos], new_entry);
+                    old.drain_unsubscribes(&mut unsubscribes);
+                } else {
+                    list.push(new_entry);
+                }
+                store.schedule_person_transitions(person, transition_times, now);
+            } else if let Some(list) = store.person_modifiers.get_mut(person) {
+                if let Some(pos) = list.iter().position(|existing| existing.key == key) {
+                    let old = list.swap_remove(pos);
+                    old.drain_unsubscribes(&mut unsubscribes);
+                }
+                if list.is_empty() {
+                    let _ = store.person_modifiers.remove(person);
+                }
             }
         });
+        for unsubscribe in unsubscribes {
+            unsubscribe(self.as_mut());
+        }
+        if inserted {
+            ItineraryModifierHandle::new::<S>(person.0, key, generation)
+        } else {
+            ItineraryModifierHandle::EMPTY
+        }
     }
 
-    /// `person`'s itinerary: their own, else the assignment's, else `None`.
+    /// Remove the per-person itinerary modifier of `kind` on `person`, if any.
+    fn remove_itinerary_modifier<S: SettingKind>(
+        &mut self,
+        person: EntityId<S::Entity>,
+        kind: impl ModifierKind,
+    ) {
+        let key = kind.key();
+        let mut unsubscribes = Vec::new();
+        with_person_share_deltas::<S, _, _>(self, person, |store| {
+            if let Some(list) = store.person_modifiers.get_mut(person) {
+                if let Some(pos) = list.iter().position(|existing| existing.key == key) {
+                    let old = list.swap_remove(pos);
+                    old.drain_unsubscribes(&mut unsubscribes);
+                }
+                if list.is_empty() {
+                    let _ = store.person_modifiers.remove(person);
+                }
+            }
+        });
+        for unsubscribe in unsubscribes {
+            unsubscribe(self.as_mut());
+        }
+    }
+
+    /// Clear per-person itinerary modifiers: pass an [`ItineraryModifierHandle`]
+    /// to clear only that installation, or a [`ModifierKind`] to clear that
+    /// kind on every person.
+    fn clear_itinerary_modifier<S: SettingKind>(&mut self, target: impl ClearItineraryModifier) {
+        let mut unsubscribes = Vec::new();
+        match target.clear_itinerary_modifier_target() {
+            ClearItineraryModifierTarget::Handle(ItineraryModifierHandle(None)) => {}
+            ClearItineraryModifierTarget::Handle(ItineraryModifierHandle(Some(
+                PersonItineraryModifierRef {
+                    setting,
+                    person,
+                    key,
+                    generation,
+                },
+            ))) => {
+                assert_eq!(
+                    setting,
+                    TypeId::of::<S>(),
+                    "itinerary modifier handle belongs to a different setting type"
+                );
+                let person_id = EntityId::new(person);
+                with_person_share_deltas::<S, _, _>(self, person_id, |store| {
+                    if let Some(list) = store.person_modifiers.get_mut(person_id) {
+                        if let Some(pos) = list.iter().position(|existing| {
+                            existing.key == key && existing.generation == generation
+                        }) {
+                            let old = list.swap_remove(pos);
+                            old.drain_unsubscribes(&mut unsubscribes);
+                        }
+                        if list.is_empty() {
+                            let _ = store.person_modifiers.remove(person_id);
+                        }
+                    }
+                });
+            }
+            ClearItineraryModifierTarget::Kind(key) => {
+                let people: Vec<EntityId<S::Entity>> = S::store(self)
+                    .person_modifiers
+                    .iter()
+                    .filter(|(_, list)| list.iter().any(|entry| entry.key == key))
+                    .map(|(person, _)| person)
+                    .collect();
+                for person in people {
+                    with_person_share_deltas::<S, _, _>(self, person, |store| {
+                        if let Some(list) = store.person_modifiers.get_mut(person) {
+                            if let Some(pos) = list.iter().position(|existing| existing.key == key)
+                            {
+                                let old = list.swap_remove(pos);
+                                old.drain_unsubscribes(&mut unsubscribes);
+                            }
+                            if list.is_empty() {
+                                let _ = store.person_modifiers.remove(person);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        for unsubscribe in unsubscribes {
+            unsubscribe(self.as_mut());
+        }
+    }
+
+    /// Set a population itinerary policy of `kind`, replacing any earlier
+    /// itinerary policy of `kind`. An empty (ungrouped) or already-ended
+    /// `effect` removes it.
+    fn set_itinerary_policy<S: SettingKind>(
+        &mut self,
+        kind: impl ModifierKind,
+        effect: ItineraryModifier<S>,
+    ) -> ItineraryPolicyHandle {
+        let key = kind.key();
+        let now = self.get_current_time();
+        let (generation, mut next_clause_id) = {
+            let store = S::store_mut(self);
+            let generation = store.modifier_set_count;
+            store.modifier_set_count = store.modifier_set_count.wrapping_add(1);
+            (generation, store.next_clause_id)
+        };
+        let entry = ItineraryModifierEntry::from_modifier(
+            self.as_mut(),
+            key,
+            generation,
+            now,
+            None,
+            &mut next_clause_id,
+            effect,
+        );
+        let inserted = entry.is_some();
+        let mut unsubscribes = Vec::new();
+        {
+            let store = S::store_mut(self);
+            store.next_clause_id = next_clause_id;
+            let position = store
+                .policies
+                .iter()
+                .position(|existing| existing.key == key);
+            match (position, entry) {
+                (Some(pos), Some(new_entry)) => {
+                    let old = std::mem::replace(&mut store.policies[pos], new_entry);
+                    old.drain_unsubscribes(&mut unsubscribes);
+                }
+                (None, Some(new_entry)) => store.policies.push(new_entry),
+                (Some(pos), None) => {
+                    let old = store.policies.swap_remove(pos);
+                    old.drain_unsubscribes(&mut unsubscribes);
+                }
+                (None, None) => {}
+            }
+            store.refresh_policy_transition(now);
+            store.invalidate_all_participation();
+        }
+        for unsubscribe in unsubscribes {
+            unsubscribe(self.as_mut());
+        }
+        if inserted {
+            ItineraryPolicyHandle::new::<S>(key, generation)
+        } else {
+            ItineraryPolicyHandle::EMPTY
+        }
+    }
+
+    /// Clear an itinerary policy: pass an [`ItineraryPolicyHandle`] to clear
+    /// only that installation, or a [`ModifierKind`] to clear the policy of
+    /// that kind.
+    fn clear_itinerary_policy<S: SettingKind>(&mut self, target: impl ClearItineraryPolicy) {
+        let now = self.get_current_time();
+        let mut unsubscribes = Vec::new();
+        {
+            let store = S::store_mut(self);
+            let removed = match target.clear_itinerary_policy_target() {
+                ClearItineraryPolicyTarget::Handle(ItineraryPolicyHandle(None)) => false,
+                ClearItineraryPolicyTarget::Handle(ItineraryPolicyHandle(Some(
+                    ItineraryPolicyRef {
+                        setting,
+                        key,
+                        generation,
+                    },
+                ))) => {
+                    assert_eq!(
+                        setting,
+                        TypeId::of::<S>(),
+                        "itinerary policy handle belongs to a different setting type"
+                    );
+                    if let Some(pos) = store.policies.iter().position(|existing| {
+                        existing.key == key && existing.generation == generation
+                    }) {
+                        let old = store.policies.swap_remove(pos);
+                        old.drain_unsubscribes(&mut unsubscribes);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ClearItineraryPolicyTarget::Kind(key) => {
+                    if let Some(pos) = store
+                        .policies
+                        .iter()
+                        .position(|existing| existing.key == key)
+                    {
+                        let old = store.policies.swap_remove(pos);
+                        old.drain_unsubscribes(&mut unsubscribes);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if removed {
+                store.refresh_policy_transition(now);
+                store.invalidate_all_participation();
+            }
+        }
+        for unsubscribe in unsubscribes {
+            unsubscribe(self.as_mut());
+        }
+    }
+
+    /// `person`'s effective itinerary now (base assignment after all active
+    /// itinerary policies and per-person itinerary modifiers), or `None`.
     fn itinerary<S: SettingKind>(&self, person: EntityId<S::Entity>) -> Option<Itinerary<S>> {
         S::store(self).itinerary(self.as_ref(), person)
     }
@@ -2337,10 +2817,24 @@ impl SettingsExt for Context {}
 #[cfg(test)]
 mod tests {
     use super::{
-        draw_setting, sample_setting_by_rate, Itinerary, ItineraryAssignment, SettingGroupId,
-        SettingKind, SettingsExt, MAX_SETTINGS,
+        draw_setting, sample_setting_by_rate, Itinerary, ItineraryAssignment, ItineraryModifier,
+        SettingGroupId, SettingKind, SettingsExt, MAX_SETTINGS,
     };
+    use crate::core_epi::Combine;
     use crate::prelude::*;
+    use crate::{define_modifier, define_modifier_group};
+
+    define_modifier!(HomeIsolation);
+    define_modifier!(Quarantine);
+    define_modifier!(Hospitalized);
+    define_modifier!(Weekend);
+    define_modifier!(StateWfh);
+    define_modifier!(CountyWfh);
+    define_modifier!(WfhExemption);
+    define_modifier!(ChildStayHome);
+    define_modifier!(CustomItinerary);
+    define_modifier_group!(WfhGroup);
+    define_modifier_group!(MinGroup, Combine::Min);
 
     define_entity!(Person);
 
@@ -2674,7 +3168,7 @@ mod tests {
     }
 
     #[test]
-    fn personal_itinerary_overrides_the_assignment() {
+    fn personal_itinerary_modifier_overrides_the_assignment() {
         let (mut context, people) = context_with(3);
         let home = home_for_all(&mut context, &people);
         let community = context.create_population_setting_group(COMMUNITY, ());
@@ -2683,7 +3177,11 @@ mod tests {
         assert_eq!(context.max_setting_multiplier::<Setting>(people[0]), 2.0);
 
         context.set_itinerary_assignment(Itinerary::new([(COMMUNITY, 1.0)]));
-        context.override_itinerary(people[1], Itinerary::new([(HOME, 1.0)]));
+        context.set_itinerary_modifier(
+            people[1],
+            CustomItinerary,
+            ItineraryModifier::new().replace(Itinerary::new([(HOME, 1.0)])),
+        );
         assert_eq!(
             context.sample_setting(people[0]),
             Some((COMMUNITY, community))
@@ -2695,7 +3193,7 @@ mod tests {
     }
 
     #[test]
-    fn an_itinerary_override_takes_the_person_out_of_the_groups_it_drops() {
+    fn itinerary_modifier_zeroes_excluded_shares_without_mutating_membership() {
         let (mut context, people) = context_with_work_alpha(3, 1.0);
         let home = home_for_all(&mut context, &people);
         let work = context.create_setting_group(WORK, ());
@@ -2704,10 +3202,18 @@ mod tests {
         }
         context.set_itinerary_assignment(Itinerary::new([(HOME, 0.5), (WORK, 0.5)]));
 
-        context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
-        assert_eq!(context.setting_group(people[0], WORK), None);
+        let handle = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        // Membership stays intact, while effective presence and sampling exclude people[0] at work.
+        assert_eq!(context.setting_group(people[0], WORK), Some(work));
         assert_eq!(context.setting_group(people[0], HOME), Some(home));
-        assert_eq!(context.setting_group_size(work), 2);
+        assert_eq!(context.setting_group_size(work), 3);
+        assert_eq!(context.setting_group_participants(work), 2);
+        assert_eq!(context.setting_member_share(people[0], work), 0.0);
+        assert_eq!(context.setting_member_multiplier(people[0], work), 0.0);
         for _ in 0..20 {
             assert_eq!(
                 context.sample_setting_contact(people[1], work),
@@ -2715,84 +3221,23 @@ mod tests {
             );
         }
 
-        // A second override puts back what the first removed.
-        context.override_itinerary(people[0], Itinerary::new([(WORK, 1.0)]));
-        assert_eq!(context.setting_group(people[0], WORK), Some(work));
-        assert_eq!(context.setting_group(people[0], HOME), None);
+        // Replacing the same kind updates it; stale handle leaves the replacement untouched.
+        context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([WORK]),
+        );
+        context.clear_itinerary_modifier::<Setting>(handle);
+        assert_eq!(context.setting_member_share(people[0], work), 1.0);
+        assert_eq!(context.setting_member_share(people[0], home), 0.0);
 
-        context.clear_itinerary_override::<Setting>(people[0]);
-        assert_eq!(context.setting_group(people[0], HOME), Some(home));
-        assert_eq!(context.setting_group_size(work), 3);
+        context.remove_itinerary_modifier::<Setting>(people[0], HomeIsolation);
+        assert_eq!(context.setting_group_participants(work), 3);
+        assert!((context.setting_member_share(people[0], home) - 0.5).abs() < 1e-12);
     }
 
     #[test]
-    fn clearing_an_override_leaves_the_models_own_removals() {
-        let (mut context, people) = context_with_work_alpha(2, 1.0);
-        home_for_all(&mut context, &people);
-        let work = context.create_setting_group(WORK, ());
-        for &p in &people {
-            context.add_setting_member(work, p);
-        }
-        context.set_setting_member_active(work, people[0], false);
-        context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
-        context.clear_itinerary_override::<Setting>(people[0]);
-        assert_eq!(context.setting_group(people[0], WORK), None);
-    }
-
-    // Three people at home and at work, `people[0]` isolating at home.
-    fn isolating_at_home(closed_first: bool) -> (Context, Vec<PersonId>, SettingGroupId<Setting>) {
-        let (mut context, people) = context_with_work_alpha(3, 1.0);
-        home_for_all(&mut context, &people);
-        let work = context.create_setting_group(WORK, ());
-        for &p in &people {
-            context.add_setting_member(work, p);
-        }
-        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.5), (WORK, 0.5)]));
-        if closed_first {
-            for &p in &people {
-                context.set_setting_member_active(work, p, false);
-            }
-        }
-        context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
-        (context, people, work)
-    }
-
-    #[test]
-    fn a_removal_during_an_override_outlasts_it() {
-        let (mut context, people, work) = isolating_at_home(false);
-        for &p in &people {
-            context.set_setting_member_active(work, p, false);
-        }
-        context.clear_itinerary_override::<Setting>(people[0]);
-        assert_eq!(context.setting_group(people[0], WORK), None);
-
-        context.set_setting_member_active(work, people[0], true);
-        assert_eq!(context.setting_group_size(work), 1);
-    }
-
-    #[test]
-    fn a_restore_during_an_override_waits_for_it_to_clear() {
-        let (mut context, people, work) = isolating_at_home(true);
-        for &p in &people {
-            context.set_setting_member_active(work, p, true);
-        }
-        assert_eq!(context.setting_group(people[0], WORK), None);
-        assert_eq!(context.setting_group_size(work), 2);
-
-        context.clear_itinerary_override::<Setting>(people[0]);
-        assert_eq!(context.setting_group_size(work), 3);
-    }
-
-    #[test]
-    fn a_restore_during_an_override_that_keeps_the_kind_applies_at_once() {
-        let (mut context, people, work) = isolating_at_home(true);
-        context.override_itinerary(people[0], Itinerary::new([(WORK, 1.0)]));
-        context.set_setting_member_active(work, people[0], true);
-        assert_eq!(context.setting_group_size(work), 1);
-    }
-
-    #[test]
-    fn bound_holds_across_an_itinerary_override_and_its_removal() {
+    fn bound_holds_across_itinerary_modifiers_and_removal() {
         // Alone at home (multiplier 0), with two others at work (multiplier 2).
         let (mut context, people) = context_with_work_alpha(3, 1.0);
         home_for_all(&mut context, &people[..1]);
@@ -2804,11 +3249,15 @@ mod tests {
 
         // Isolated at home: a bound from the current itinerary alone would be
         // 0, ending the transmission loop before isolation does.
-        context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
+        let handle = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
         let bound = context.max_setting_multiplier::<Setting>(people[0]);
         assert_eq!(bound, 2.0);
 
-        context.clear_itinerary_override::<Setting>(people[0]);
+        context.clear_itinerary_modifier::<Setting>(handle);
         for _ in 0..50 {
             let (_setting, group) = context.sample_setting::<Setting>(people[0]).unwrap();
             assert!(context.setting_member_multiplier(people[0], group) <= bound);
@@ -3111,7 +3560,7 @@ mod tests {
     }
 
     #[test]
-    fn adding_member_during_excluding_override_defers_activation_and_updates_max_size() {
+    fn reassigning_member_during_excluding_itinerary_updates_max_size() {
         let (mut context, people) = context_with_work_alpha(4, 1.0);
         let home = home_for_all(&mut context, &people[..2]);
         let work_a = context.create_setting_group(WORK, ());
@@ -3123,53 +3572,25 @@ mod tests {
         assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 1.0);
 
         // Isolate p0 at home (WORK share is 0).
-        context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
+        let iso = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().replace(Itinerary::new([(HOME, 1.0)])),
+        );
         assert_eq!(context.setting_group(people[0], HOME), Some(home));
-        assert_eq!(context.setting_group(people[0], WORK), None);
+        assert_eq!(context.setting_member_share(people[0], work_a), 0.0);
 
-        // Reassign p0 from work_a to work_b while isolating: stays inactive in
-        // work_b, and work_b's max_size already accounts for p0's eventual return.
+        // Reassign p0 from work_a to work_b while isolating: work_b's max_size accounts for p0.
         context.remove_setting_member(work_a, people[0]);
         context.add_setting_member(work_b, people[0]);
-        assert_eq!(context.setting_group(people[0], WORK), None);
-        assert_eq!(
-            context.setting_group_members(work_b),
-            vec![people[1], people[2]]
-        );
+        assert_eq!(context.setting_group_participants(work_b), 2);
         assert_eq!(context.setting_member_multiplier(people[1], work_b), 1.0);
         assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 2.0);
 
-        // Clearing the override activates p0 in work_b (not work_a) without
-        // pushing work_b past its recorded max_size.
-        context.clear_itinerary_override::<Setting>(people[0]);
-        assert_eq!(context.setting_group(people[0], WORK), Some(work_b));
-        assert_eq!(
-            context.setting_group_members(work_b),
-            vec![people[1], people[2], people[0]]
-        );
+        // Clearing isolation restores p0's participation in work_b within the existing max_size.
+        context.clear_itinerary_modifier::<Setting>(iso);
+        assert_eq!(context.setting_group_participants(work_b), 3);
         assert_eq!(context.setting_member_multiplier(people[1], work_b), 2.0);
-        assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 2.0);
-    }
-
-    #[test]
-    fn replacing_override_does_not_inflate_max_size_for_still_excluded_kind() {
-        let (mut context, people) = context_with_work_alpha(4, 1.0);
-        home_for_all(&mut context, &people[..2]);
-        context.create_population_setting_group(COMMUNITY, ());
-        let work = context.create_setting_group(WORK, ());
-        for &p in &people[..3] {
-            context.add_setting_member(work, p);
-        }
-        assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 2.0);
-
-        // Exclude p0 from work, then replace with another override that still excludes work.
-        context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
-        context.override_itinerary(people[0], Itinerary::new([(COMMUNITY, 1.0)]));
-        assert_eq!(context.setting_group(people[0], WORK), None);
-        assert_eq!(
-            context.setting_group_members(work),
-            vec![people[2], people[1]]
-        );
         assert_eq!(context.max_setting_multiplier::<Setting>(people[1]), 2.0);
     }
 
@@ -3369,16 +3790,19 @@ mod tests {
         assert!((r_b as f64 / draws as f64 - 0.75 / 1.8).abs() < 0.02);
         assert!((r_c as f64 / draws as f64 - 0.80 / 1.8).abs() < 0.02);
 
-        // Itinerary override hides both workplaces and restores both when cleared.
-        context.override_itinerary(teacher, Itinerary::new([(HOME, 1.0)]));
-        assert!(context.setting_groups_of(teacher, WORK).is_empty());
-        assert_eq!(context.setting_group_size(work_b), 3);
-        assert_eq!(context.setting_group_size(work_c), 4);
-        context.clear_itinerary_override::<Setting>(teacher);
-        assert_eq!(
-            context.setting_groups_of(teacher, WORK),
-            vec![work_b, work_c]
+        // Itinerary modifier zeroes participation in both workplaces and restores both when cleared.
+        let iso = context.set_itinerary_modifier(
+            teacher,
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
         );
+        assert_eq!(context.setting_group_participants(work_b), 3);
+        assert_eq!(context.setting_group_participants(work_c), 4);
+        assert_eq!(context.setting_member_share(teacher, work_b), 0.0);
+        assert_eq!(context.setting_member_share(teacher, work_c), 0.0);
+        context.clear_itinerary_modifier::<Setting>(iso);
+        assert_eq!(context.setting_group_participants(work_b), 4);
+        assert_eq!(context.setting_group_participants(work_c), 5);
 
         // Removing the primary group promotes the extra group into the primary slot.
         // Now teacher has 0.5 home (rate 0.25) and 0.5 work_c (P = 4.5, M = 4.0, rate 2.0).
@@ -3492,15 +3916,19 @@ mod tests {
         assert!((group_effective_size(&context, work) - (initial_work - 0.4)).abs() < 1e-12);
         assert!((group_effective_size(&context, community) - (initial_comm - 0.1)).abs() < 1e-12);
 
-        // Immediately overriding itinerary right after set_property must apply the exact delta
-        // from Child's shares, not corrupt totals with a stale deferred event.
-        context.override_itinerary(people[0], Itinerary::new([(HOME, 1.0)]));
+        // Immediately setting an itinerary modifier right after set_property must apply the exact
+        // delta from Child's shares, not corrupt totals with a stale deferred event.
+        let iso = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
         assert!((group_effective_size(&context, home) - 1.2).abs() < 1e-12);
         assert!((group_effective_size(&context, work) - (initial_work - 0.5)).abs() < 1e-12);
         assert!((group_effective_size(&context, community) - (initial_comm - 0.3)).abs() < 1e-12);
 
-        // Clearing the override restores Child's shares cleanly.
-        context.clear_itinerary_override::<Setting>(people[0]);
+        // Clearing the modifier restores Child's shares cleanly.
+        context.clear_itinerary_modifier::<Setting>(iso);
         assert!((group_effective_size(&context, home) - 0.9).abs() < 1e-12);
         assert!((group_effective_size(&context, work) - (initial_work - 0.4)).abs() < 1e-12);
         assert!((group_effective_size(&context, community) - (initial_comm - 0.1)).abs() < 1e-12);
@@ -3530,13 +3958,23 @@ mod tests {
             (COMMUNITY, 0.3),
         ]));
         // Give people[1] a 4x larger share than people[2] in home, work, and community.
-        context.override_itinerary(
+        context.set_itinerary_modifier(
             people[1],
-            Itinerary::new([(HOME, 0.8), (WORK, 0.1), (COMMUNITY, 0.1)]),
+            CustomItinerary,
+            ItineraryModifier::new().replace(Itinerary::new([
+                (HOME, 0.8),
+                (WORK, 0.1),
+                (COMMUNITY, 0.1),
+            ])),
         );
-        context.override_itinerary(
+        context.set_itinerary_modifier(
             people[2],
-            Itinerary::new([(HOME, 0.2), (WORK, 0.7), (COMMUNITY, 0.1)]),
+            CustomItinerary,
+            ItineraryModifier::new().replace(Itinerary::new([
+                (HOME, 0.2),
+                (WORK, 0.7),
+                (COMMUNITY, 0.1),
+            ])),
         );
 
         let draws = 20_000;
@@ -3582,7 +4020,11 @@ mod tests {
 
         // 3. Population group (rejection path) + add_entity invalidation after caching.
         let newcomer = context.add_entity(Person).unwrap();
-        context.override_itinerary(newcomer, Itinerary::new([(COMMUNITY, 1.0)]));
+        context.set_itinerary_modifier(
+            newcomer,
+            CustomItinerary,
+            ItineraryModifier::new().replace(Itinerary::new([(COMMUNITY, 1.0)])),
+        );
         let comm_other_total = group_effective_size(&context, community)
             - context.setting_member_share(people[0], community);
         let expected_newcomer = 1.0 / comm_other_total;
@@ -3612,10 +4054,19 @@ mod tests {
         // Only people[0] (0.99999) and people[1] (1e-5) participate in work and community;
         // everyone else is 100% at home. Rejection would take millions of tries without fallback.
         context.set_itinerary_assignment(Itinerary::new([(HOME, 1.0)]));
-        context.override_itinerary(people[0], Itinerary::new([(WORK, 0.5), (COMMUNITY, 0.5)]));
-        context.override_itinerary(
+        context.set_itinerary_modifier(
+            people[0],
+            CustomItinerary,
+            ItineraryModifier::new().replace(Itinerary::new([(WORK, 0.5), (COMMUNITY, 0.5)])),
+        );
+        context.set_itinerary_modifier(
             people[1],
-            Itinerary::new([(HOME, 1.0 - 2e-5), (WORK, 1e-5), (COMMUNITY, 1e-5)]),
+            CustomItinerary,
+            ItineraryModifier::new().replace(Itinerary::new([
+                (HOME, 1.0 - 2e-5),
+                (WORK, 1e-5),
+                (COMMUNITY, 1e-5),
+            ])),
         );
 
         for _ in 0..5 {
@@ -3782,13 +4233,74 @@ mod tests {
                     let active = rng.random_bool(0.6);
                     context.set_setting_group_active(group, active);
                 }
-                50..=64 => {
+                50..=59 => {
                     let it = random_itinerary(&mut rng);
-                    context.override_itinerary(person, it);
+                    match rng.random_range(0..4) {
+                        0 => {
+                            context.set_itinerary_modifier(
+                                person,
+                                CustomItinerary,
+                                ItineraryModifier::new().replace(it),
+                            );
+                        }
+                        1 => {
+                            let kept = kinds[rng.random_range(0..kinds.len())];
+                            context.set_itinerary_modifier(
+                                person,
+                                HomeIsolation,
+                                ItineraryModifier::new().restrict([kept]).priority(10),
+                            );
+                        }
+                        2 => {
+                            let from = kinds[rng.random_range(0..kinds.len())];
+                            let to = kinds[rng.random_range(0..kinds.len())];
+                            context.set_itinerary_modifier(
+                                person,
+                                Quarantine,
+                                ItineraryModifier::new()
+                                    .redirect(from, [(to, 0.5)])
+                                    .priority(5),
+                            );
+                        }
+                        _ => {
+                            context.set_itinerary_modifier(
+                                person,
+                                Hospitalized,
+                                ItineraryModifier::<Setting>::new().clear().priority(20),
+                            );
+                        }
+                    }
                 }
-                65..=74 => {
-                    context.clear_itinerary_override::<Setting>(person);
-                }
+                60..=66 => match rng.random_range(0..4) {
+                    0 => context.remove_itinerary_modifier::<Setting>(person, CustomItinerary),
+                    1 => context.remove_itinerary_modifier::<Setting>(person, HomeIsolation),
+                    2 => context.remove_itinerary_modifier::<Setting>(person, Quarantine),
+                    _ => context.remove_itinerary_modifier::<Setting>(person, Hospitalized),
+                },
+                67..=74 => match rng.random_range(0..4) {
+                    0 => {
+                        context.set_itinerary_policy(
+                            Weekend,
+                            ItineraryModifier::new()
+                                .redirect(WORK, [(HOME, 0.5), (COMMUNITY, 0.5)]),
+                        );
+                    }
+                    1 => {
+                        context.clear_itinerary_policy::<Setting>(Weekend);
+                    }
+                    2 => {
+                        context.set_itinerary_policy(
+                            ChildStayHome,
+                            ItineraryModifier::new()
+                                .exclude([WORK])
+                                .when_property(|is_child: IsChild| is_child.0)
+                                .priority(2),
+                        );
+                    }
+                    _ => {
+                        context.clear_itinerary_policy::<Setting>(ChildStayHome);
+                    }
+                },
                 75..=89 => {
                     let next_age = if rng.random_bool(0.5) {
                         AgeGroup::Child
@@ -4039,5 +4551,315 @@ mod tests {
 
         // Restricting to no matching entries returns None.
         assert_eq!(base.restrict(|_| false), None);
+    }
+
+    #[test]
+    fn composable_itinerary_modifiers_stack_by_priority_and_preserve_independent_lifetimes() {
+        let (mut context, people) = context_with_work_alpha(4, 1.0);
+        let hospital = context.add_setting_kind::<Setting>("Hospital", 0.0);
+        let home = home_for_all(&mut context, &people);
+        let work = context.create_setting_group(WORK, ());
+        let ward = context.create_setting_group(hospital, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+            context.add_setting_member(ward, p);
+        }
+        context.create_population_setting_group(COMMUNITY, ());
+        context.set_itinerary_assignment(Itinerary::new([
+            (HOME, 0.3),
+            (WORK, 0.5),
+            (COMMUNITY, 0.2),
+        ]));
+
+        // Policy (priority 0): weekend shifts Work 50/50 to Home and Community.
+        context.set_itinerary_policy(
+            Weekend,
+            ItineraryModifier::new().redirect(WORK, [(HOME, 0.5), (COMMUNITY, 0.5)]),
+        );
+        let p0 = people[0];
+        let after_weekend = context.itinerary::<Setting>(p0).unwrap();
+        assert!((after_weekend.ratio(HOME) - 0.55).abs() < 1e-12);
+        assert_eq!(after_weekend.ratio(WORK), 0.0);
+        assert!((after_weekend.ratio(COMMUNITY) - 0.45).abs() < 1e-12);
+
+        // Per-person isolation (priority 10) + quarantine (priority 10) stack independently.
+        let iso = context.set_itinerary_modifier(
+            p0,
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]).priority(10),
+        );
+        let quar = context.set_itinerary_modifier(
+            p0,
+            Quarantine,
+            ItineraryModifier::new().restrict([HOME]).priority(10),
+        );
+        assert_eq!(context.itinerary::<Setting>(p0).unwrap().ratio(HOME), 1.0);
+
+        // Hospitalization (priority 20) overrides isolation and quarantine.
+        let hosp = context.set_itinerary_modifier(
+            p0,
+            Hospitalized,
+            ItineraryModifier::new()
+                .replace(Itinerary::new([(hospital, 1.0)]))
+                .priority(20),
+        );
+        assert_eq!(
+            context.itinerary::<Setting>(p0).unwrap().ratio(hospital),
+            1.0
+        );
+        assert_eq!(context.setting_member_share(p0, ward), 1.0);
+        assert_eq!(context.setting_member_share(p0, home), 0.0);
+
+        // Discharge restores HomeIsolation + Quarantine underneath.
+        context.clear_itinerary_modifier::<Setting>(hosp);
+        assert_eq!(context.itinerary::<Setting>(p0).unwrap().ratio(HOME), 1.0);
+
+        // Clearing isolation leaves quarantine active.
+        context.clear_itinerary_modifier::<Setting>(iso);
+        assert_eq!(context.itinerary::<Setting>(p0).unwrap().ratio(HOME), 1.0);
+
+        // Clearing quarantine restores the Weekend policy underneath.
+        context.clear_itinerary_modifier::<Setting>(quar);
+        let restored = context.itinerary::<Setting>(p0).unwrap();
+        assert!((restored.ratio(HOME) - 0.55).abs() < 1e-12);
+        assert!((restored.ratio(COMMUNITY) - 0.45).abs() < 1e-12);
+
+        // Complete isolation (`clear`) zeroes all shares and returns None.
+        let full_iso = context.set_itinerary_modifier(
+            p0,
+            HomeIsolation,
+            ItineraryModifier::<Setting>::new().clear().priority(30),
+        );
+        assert_eq!(context.itinerary::<Setting>(p0), None);
+        assert_eq!(context.setting_member_share(p0, home), 0.0);
+        context.clear_itinerary_modifier::<Setting>(full_iso);
+
+        // Clearing the Weekend policy restores the base itinerary.
+        context.clear_itinerary_policy::<Setting>(Weekend);
+        let base = context.itinerary::<Setting>(p0).unwrap();
+        assert!((base.ratio(WORK) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn itinerary_modifier_group_resolves_highest_priority_and_supports_exemptions() {
+        let (mut context, people) = context_with_work_alpha(3, 1.0);
+        home_for_all(&mut context, &people);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.2), (WORK, 0.8)]));
+
+        let county_resident = people[0];
+        let exempted = people[1];
+        let state_only = people[2];
+
+        // State WFH: 50% of Work -> Home (priority 1).
+        context.set_itinerary_policy(
+            StateWfh,
+            ItineraryModifier::new()
+                .redirect(WORK, [(HOME, 0.5)])
+                .group(WfhGroup)
+                .priority(1),
+        );
+        // County WFH: 80% of Work -> Home (priority 2) for county_resident and exempted.
+        context.set_itinerary_policy(
+            CountyWfh,
+            ItineraryModifier::new()
+                .redirect(WORK, [(HOME, 0.8)])
+                .group(WfhGroup)
+                .priority(2)
+                .when(move |_, p| p == county_resident || p == exempted),
+        );
+        // Exemption: priority 3 no-op in WfhGroup cancels lower-priority WFH rules for `exempted`.
+        context.set_itinerary_modifier(
+            exempted,
+            WfhExemption,
+            ItineraryModifier::<Setting>::new()
+                .group(WfhGroup)
+                .priority(3),
+        );
+
+        // State-only: 50% of 0.8 = 0.4 left at Work.
+        assert!(
+            (context
+                .itinerary::<Setting>(state_only)
+                .unwrap()
+                .ratio(WORK)
+                - 0.4)
+                .abs()
+                < 1e-12
+        );
+        // County resident: 20% of 0.8 = 0.16 left at Work (not stacked to 0.08!).
+        assert!(
+            (context
+                .itinerary::<Setting>(county_resident)
+                .unwrap()
+                .ratio(WORK)
+                - 0.16)
+                .abs()
+                < 1e-12
+        );
+        // Exempted worker: full 0.8 at Work.
+        assert!((context.itinerary::<Setting>(exempted).unwrap().ratio(WORK) - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    #[should_panic(expected = "Combine::HighestPriority")]
+    fn itinerary_modifier_group_rejects_non_priority_combine_rules() {
+        let _ = ItineraryModifier::<Setting>::new().group(MinGroup);
+    }
+
+    #[test]
+    fn clock_time_itinerary_modifiers_sync_participation_lazily_without_scheduling_plans() {
+        let (mut context, people) = context_with_work_alpha(20, 1.0);
+        let home = home_for_all(&mut context, &people[..2]);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        let community = context.create_population_setting_group(COMMUNITY, ());
+        context.set_itinerary_assignment(Itinerary::new([
+            (HOME, 0.2),
+            (WORK, 0.5),
+            (COMMUNITY, 0.3),
+        ]));
+
+        // Windowed per-person isolation (5.0..10.0) and windowed policy (15.0..20.0).
+        context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new()
+                .restrict([HOME])
+                .clock_time(5.0..10.0),
+        );
+        context.set_itinerary_policy(
+            Weekend,
+            ItineraryModifier::new()
+                .redirect(WORK, [(HOME, 1.0)])
+                .clock_time(15.0..20.0),
+        );
+
+        // Without any plans, execute() finishes immediately at t = 0.0 (windows do not keep sim alive).
+        context.execute();
+        assert_eq!(context.get_current_time(), 0.0);
+
+        // Prime caches at t = 0.0 (neither window active).
+        let base_home = context.setting_group_effective_size(home);
+        let base_work = context.setting_group_effective_size(work);
+        let base_comm = context.setting_group_effective_size(community);
+        assert!((base_home - 0.4).abs() < 1e-12);
+        assert_eq!(context.setting_group_participants(work), 20);
+
+        let p0 = people[0];
+        context.add_plan(6.0, move |ctx| {
+            // Per-person isolation window is active: p0 is 100% at Home, 0% at Work/Community.
+            assert_eq!(ctx.setting_member_share(p0, home), 1.0);
+            assert_eq!(ctx.setting_member_share(p0, work), 0.0);
+            assert!((ctx.setting_group_effective_size(home) - 1.2).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(work) - (base_work - 0.5)).abs() < 1e-12);
+            assert!(
+                (ctx.setting_group_effective_size(community) - (base_comm - 0.3)).abs() < 1e-12
+            );
+            assert_eq!(ctx.setting_group_participants(work), 19);
+        });
+        context.add_plan(11.0, move |ctx| {
+            // Per-person isolation window ended: all caches return to base.
+            assert!((ctx.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(work) - base_work).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(community) - base_comm).abs() < 1e-12);
+            assert_eq!(ctx.setting_group_participants(work), 20);
+        });
+        context.add_plan(16.0, move |ctx| {
+            // Policy window active: everyone's Work share moved to Home (so p0, p1 have 0.7 Home;
+            // p2..p20 have no Home group so their 0.3 Community renormalizes to 1.0).
+            assert_eq!(ctx.setting_group_participants(work), 0);
+            assert_eq!(ctx.setting_group_effective_size(work), 0.0);
+            assert!((ctx.setting_group_effective_size(home) - 1.4).abs() < 1e-12);
+        });
+        context.add_plan(21.0, move |ctx| {
+            // Policy window ended: all caches return to base.
+            assert!((ctx.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(work) - base_work).abs() < 1e-12);
+            assert!((ctx.setting_group_effective_size(community) - base_comm).abs() < 1e-12);
+            assert_eq!(ctx.setting_group_participants(work), 20);
+        });
+        context.execute();
+    }
+
+    #[test]
+    fn when_property_itinerary_policy_syncs_caches_and_unsubscribes_on_clear() {
+        let (mut context, people) = context_with_work_alpha(20, 1.0);
+        let home = home_for_all(&mut context, &people[..2]);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.4), (WORK, 0.6)]));
+
+        let policy_handle = context.set_itinerary_policy(
+            ChildStayHome,
+            ItineraryModifier::new()
+                .exclude([WORK])
+                .when_property(|is_child: IsChild| is_child.0),
+        );
+
+        // Prime caches while everyone is Adult.
+        let base_home = context.setting_group_effective_size(home);
+        let base_work = context.setting_group_effective_size(work);
+        assert!((base_home - 0.8).abs() < 1e-12);
+        assert_eq!(context.setting_group_participants(work), 20);
+
+        // Flipping AgeGroup -> Child updates derived IsChild and syncs both caches immediately.
+        context.set_property(people[0], AgeGroup::Child);
+        assert!((context.setting_group_effective_size(home) - 1.4).abs() < 1e-12);
+        assert!((context.setting_group_effective_size(work) - (base_work - 0.6)).abs() < 1e-12);
+        assert_eq!(context.setting_group_participants(work), 19);
+
+        // Clearing policy restores shares and unsubscribes the hook cleanly.
+        context.clear_itinerary_policy::<Setting>(policy_handle);
+        assert!((context.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+        assert!((context.setting_group_effective_size(work) - base_work).abs() < 1e-12);
+        context.set_property(people[0], AgeGroup::Adult);
+        assert!((context.setting_group_effective_size(home) - base_home).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scale_transform_and_setting_group_data_mut_work() {
+        define_settings!(DataSetting for Person { Home, Work }, data = usize);
+        let mut context = Context::new();
+        context.set_setting_alpha(DataSetting::Home, 1.0);
+        context.set_setting_alpha(DataSetting::Work, 1.0);
+        let home = context.create_setting_group(DataSetting::Home, 0);
+        *context.setting_group_data_mut(home) += 5;
+        assert_eq!(*context.setting_group_data(home), 5);
+
+        let person = context.add_entity(Person).unwrap();
+        context.set_itinerary_assignment(Itinerary::new([
+            (DataSetting::Home, 0.5),
+            (DataSetting::Work, 0.5),
+        ]));
+        context.set_itinerary_modifier(
+            person,
+            CustomItinerary,
+            ItineraryModifier::new().scale(DataSetting::Work, 3.0),
+        );
+        let scaled = context.itinerary::<DataSetting>(person).unwrap();
+        assert!((scaled.ratio(DataSetting::Home) - 0.25).abs() < 1e-12);
+        assert!((scaled.ratio(DataSetting::Work) - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    #[should_panic(expected = "different setting type")]
+    fn itinerary_modifier_handle_cannot_clear_another_setting_type() {
+        define_settings!(OtherSetting for Person { Room });
+        let (mut context, people) = context_with(1);
+        context.set_setting_alpha(OtherSetting::Room, 1.0);
+        let handle = context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        context.clear_itinerary_modifier::<OtherSetting>(handle);
     }
 }

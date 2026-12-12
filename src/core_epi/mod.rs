@@ -18,6 +18,7 @@
 //! macros included.
 
 pub mod infection_manager;
+pub mod itinerary_modifier;
 pub mod modifier_kinds;
 pub mod prelude;
 pub mod rate;
@@ -29,6 +30,10 @@ pub mod transmission_modifier;
 pub use infection_manager::{
     InfectionManager, InfectiousnessAssignedEvent, PastInfection, RateAssignment,
     TransmissibilityExt,
+};
+pub use itinerary_modifier::{
+    ClearItineraryModifier, ClearItineraryPolicy, ItineraryModifier, ItineraryModifierHandle,
+    ItineraryPolicyHandle,
 };
 pub use modifier_kinds::{
     ActiveModifiers, ClearModifier, ClearPolicy, Combine, ModifierGroup, ModifierHandle,

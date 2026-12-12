@@ -6,8 +6,8 @@ modifiers, and contact settings.
 
 The module is gated behind the `core_epi` Cargo feature, which is enabled by
 default. `use ixa::core_epi::prelude::*;` brings in everything this section
-uses: the traits, the types and the `define_modifier!` and `define_settings!`
-macros.
+uses: the traits, the types, and the `define_modifier!`,
+`define_modifier_group!`, and `define_settings!` macros.
 
 ## Basic usage
 

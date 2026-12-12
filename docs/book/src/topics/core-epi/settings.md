@@ -102,9 +102,10 @@ let home = households.get_or_create_ref(&mut context, "HH001", |ctx| {
 });
 context.add_setting_member(home, person);
 
-// Read group data, size, member share, or member multiplier:
+// Read or update group data, size, effective size, member share, or multiplier:
 let zone = context.setting_group_data(lincoln_high).zone;
 let size = context.setting_group_size(home);
+let effective_size = context.setting_group_effective_size(home);
 let share = context.setting_member_share(person, home);
 let multiplier = context.setting_member_multiplier(person, home);
 
@@ -217,40 +218,32 @@ let weekend = weekday.redirect(Setting::School, [
 To restrict an itinerary to a subset of setting kinds (for example, the kinds a
 person is assigned to before applying a redirect), use `Itinerary::restrict`.
 
-`set_itinerary_assignment` accepts a single itinerary for everyone, an
-`ItineraryAssignment::by_property` mapping from a property value (which
-synchronously keeps group effective sizes in sync whenever that property
-changes), or an `ItineraryAssignment::individual` closure taking
+`set_itinerary_assignment` sets the base itinerary for everyone: a single
+`Itinerary` for all, an `ItineraryAssignment::by_property` mapping from a
+property value (which synchronously keeps group effective sizes in sync whenever
+that property changes), or an `ItineraryAssignment::individual` closure taking
 `(&Context, EntityId)` (useful for calibrating itineraries by role and region
 together; if the closure reads external state that changes mid-simulation, call
 `set_itinerary_assignment` again after changing it).
-`override_itinerary` replaces the itinerary for one person, and
-`clear_itinerary_override` undoes it:
 
-```rust
-// Isolate at home, then return to the usual itinerary.
-context.override_itinerary(person, Itinerary::new([(Setting::Household, 1.0)]));
-context.clear_itinerary_override::<Setting>(person);
-```
+### Modifying itineraries
 
-An override also marks the person inactive in any list group whose kind has zero
-share in the override (except population groups, where members cannot be
-deactivated), so they cannot be drawn as a contact there and do not count toward
-its size. Clearing the override reactivates them. Explicit deactivations are
-tracked separately: calling `set_setting_member_active(group, person, false)`
-during an override keeps the person inactive after the override is cleared, and
-calling `set_setting_member_active(group, person, true)` for an excluded kind
-takes effect once the override is cleared.
+To layer temporary schedule changes on top of the base itinerary (home
+isolation, quarantine, hospitalization, weekends, regional work-from-home
+mandates, or symptom-triggered stay-at-home), use `ItineraryModifier` with
+`set_itinerary_modifier` and `set_itinerary_policy`. See
+[Itinerary modifiers](modifiers.md#itinerary-modifiers-itinerarymodifier) for the
+full reference, priority stacking rules, `clock_time` windows, `when_property`
+predicates, and overlapping-region groups.
 
-Unlike overrides, `set_itinerary_assignment` does not change active membership
-lists. Omitting a kind in an itinerary assignment still gives that person share
-`0.0` in those groups (so they contribute `0.0` to `P_g` and are never sampled
-as a contact there), while `setting_group_size` and `setting_group_members`
-continue to list them unless you also call `set_setting_group_active` or
-`set_setting_member_active`.
+Itinerary assignments, modifiers, and policies never mutate active membership
+lists (`setting_group_size` and `setting_group_members`). Zeroing a person's
+share in a setting gives them share `0.0` there so they contribute `0.0` to
+effective size `P_g` (`setting_group_effective_size`), drop out of
+`setting_group_participants`, and are never sampled as a contact there.
 
-Because overrides change group sizes, models that use them should use the
-"Changing itineraries or groups" approach below.
+Because itinerary modifiers change group participation totals, models that use
+them should use the "Changing itineraries or groups" approach below.
 
 ## Using settings in the loop
 
@@ -286,9 +279,10 @@ impl TransmissionManager<Flu> for Context {
 }
 ```
 
-**Changing itineraries or groups.** When members are deactivated and reactivated
-or itineraries are overridden, forecast at `max_setting_multiplier` and delegate
-`evaluate_forecast` to `evaluate_setting_forecast::<Setting>`:
+**Changing itineraries or groups.** When members are deactivated and reactivated,
+groups open and close, or itinerary modifiers are active, forecast at
+`max_setting_multiplier` and delegate `evaluate_forecast` to
+`evaluate_setting_forecast::<Setting>`:
 
 ```rust
 impl TransmissionManager<Flu> for Context {

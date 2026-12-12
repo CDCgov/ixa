@@ -235,11 +235,12 @@ pub trait ModifierGroup: Copy + 'static {
     }
 }
 
-/// Declare a modifier group with a [`Combine`] rule.
+/// Declare a modifier group with a [`Combine`] rule (defaulting to
+/// [`Combine::HighestPriority`] when omitted).
 ///
 /// Modifiers and policies tagged with `.group(GroupName)` resolve collisions
 /// inside that group according to its rule, while separate groups still
-/// multiply together.
+/// compose independently.
 ///
 /// ```
 /// use ixa::core_epi::prelude::*;
@@ -249,10 +250,22 @@ pub trait ModifierGroup: Copy + 'static {
 ///     pub Masking,
 ///     Combine::HighestPriority
 /// );
+/// ixa::define_modifier_group!(
+///     /// Shorthand for `Combine::HighestPriority`.
+///     pub WorkFromHome
+/// );
 /// let _ = Masking.combine();
+/// let _ = WorkFromHome.combine();
 /// ```
 #[macro_export]
 macro_rules! define_modifier_group {
+    ($(#[$attribute:meta])* $vis:vis $name:ident) => {
+        $crate::define_modifier_group!(
+            $(#[$attribute])*
+            $vis $name,
+            $crate::core_epi::Combine::HighestPriority
+        );
+    };
     ($(#[$attribute:meta])* $vis:vis $name:ident, $combine:expr) => {
         $(#[$attribute])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
