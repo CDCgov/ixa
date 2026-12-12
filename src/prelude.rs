@@ -2,13 +2,13 @@ pub use crate::args::IxaArgs;
 pub use crate::calendar::ContextCalendarExt;
 pub use crate::context::{Context, EventListenerId};
 pub use crate::data_structures::entity_map::EntityMap;
+pub use crate::data_structures::id_registry::IdRegistry;
 pub use crate::entity::events::{
     EntityCreatedEvent, PropertyChangeEvent, PropertyInitializedEvent,
 };
 pub use crate::entity::property::{IndexableProperty, Property};
 pub use crate::entity::{
     ContextEntitiesExt, ContextHierarchyExt, Entity, EntityId, Hierarchy, HierarchyLevel,
-    IdRegistry,
 };
 pub use crate::error::IxaError;
 pub use crate::global_properties::ContextGlobalPropertiesExt;

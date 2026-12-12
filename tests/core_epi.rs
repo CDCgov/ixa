@@ -3377,3 +3377,63 @@ fn transmission_modifier_when_property_tracks_stored_derived_and_chained_predica
             < 1e-12
     );
 }
+
+#[test]
+fn clear_all_modifiers_wipes_only_target_kind_across_people() {
+    struct BulkClearModel;
+
+    impl InfectionManager<BulkClearModel> for Context {
+        type Entity = Person;
+        type Details = ();
+        type Place = ();
+
+        fn draw_infectiousness_rate_fn(&mut self, _: PersonId, _: &()) -> RateAssignment {
+            ConstantRateFn::new(1.0, 5.0).into()
+        }
+    }
+
+    define_modifier!(Mask);
+    define_modifier!(Vaccine);
+
+    let mut context = Context::new();
+    let alice = context.add_entity(Person).unwrap();
+    let bob = context.add_entity(Person).unwrap();
+
+    InfectionManager::<BulkClearModel>::set_modifier(
+        &mut context,
+        alice,
+        Mask,
+        TransmissionModifier::new().infectiousness(0.5),
+    );
+    InfectionManager::<BulkClearModel>::set_modifier(
+        &mut context,
+        alice,
+        Vaccine,
+        TransmissionModifier::new().susceptibility(0.25),
+    );
+    InfectionManager::<BulkClearModel>::set_modifier(
+        &mut context,
+        bob,
+        Mask,
+        TransmissionModifier::new().infectiousness(0.4),
+    );
+
+    InfectionManager::<BulkClearModel>::clear_all_modifiers(&mut context, Mask);
+
+    assert!(
+        (TransmissibilityExt::<BulkClearModel>::infectiousness_multiplier(&context, alice) - 1.0)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (TransmissibilityExt::<BulkClearModel>::infectiousness_multiplier(&context, bob) - 1.0)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (TransmissibilityExt::<BulkClearModel>::susceptibility_multiplier(&context, alice, &())
+            - 0.25)
+            .abs()
+            < 1e-12
+    );
+}

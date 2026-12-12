@@ -23,9 +23,9 @@ use std::rc::Rc;
 use smallvec::SmallVec;
 
 use crate::core_epi::itinerary_modifier::{
-    apply_itinerary_modifiers, ClearItineraryModifier, ClearItineraryModifierTarget,
-    ClearItineraryPolicy, ClearItineraryPolicyTarget, ItineraryModifier, ItineraryModifierEntry,
-    ItineraryModifierHandle, ItineraryPolicyHandle, ItineraryPolicyRef, PersonItineraryModifierRef,
+    apply_itinerary_modifiers, ClearItineraryPolicy, ClearItineraryPolicyTarget, ItineraryModifier,
+    ItineraryModifierEntry, ItineraryModifierHandle, ItineraryPolicyHandle, ItineraryPolicyRef,
+    PersonItineraryModifierRef,
 };
 use crate::core_epi::modifier_kinds::ModifierKind;
 use crate::data_structures::entity_map::EntityMap;
@@ -941,17 +941,6 @@ impl<S: SettingKind> SettingsStore<S> {
                 .resize((person.0 + 1) * stride, Member::NONE);
         }
         &mut self.memberships[index]
-    }
-
-    /// First assigned group `person` is in for `setting` (active or inactive,
-    /// open or closed), if any.
-    fn first_assigned_group_of(&self, person: EntityId<S::Entity>, setting: S) -> Option<u32> {
-        let primary = self.member(person, setting);
-        if primary.group != NO_GROUP {
-            Some(primary.group)
-        } else {
-            self.kinds[setting.index()].population_group
-        }
     }
 
     /// Every assigned group `person` is in for `setting` (active or inactive,
@@ -2231,18 +2220,6 @@ pub trait SettingsExt:
             .collect()
     }
 
-    /// `person`'s first assigned group of `setting`, even if `person` is
-    /// currently inactive in it or the group is closed.
-    fn assigned_setting_group<S: SettingKind>(
-        &self,
-        person: EntityId<S::Entity>,
-        setting: S,
-    ) -> Option<SettingGroupId<S>> {
-        S::store(self)
-            .first_assigned_group_of(person, setting)
-            .map(SettingGroupId::new)
-    }
-
     /// Every group of `setting` assigned to `person`, including inactive
     /// memberships and closed groups.
     fn assigned_setting_groups<S: SettingKind>(
@@ -2415,63 +2392,67 @@ pub trait SettingsExt:
         }
     }
 
-    /// Clear per-person itinerary modifiers: pass an [`ItineraryModifierHandle`]
-    /// to clear only that installation, or a [`ModifierKind`] to clear that
-    /// kind on every person.
-    fn clear_itinerary_modifier<S: SettingKind>(&mut self, target: impl ClearItineraryModifier) {
+    /// Clear the specific per-person itinerary modifier installation
+    /// identified by `handle` without affecting newer replacements of the same
+    /// kind.
+    fn clear_itinerary_modifier<S: SettingKind>(&mut self, handle: ItineraryModifierHandle) {
+        let ItineraryModifierHandle(Some(PersonItineraryModifierRef {
+            setting,
+            person,
+            key,
+            generation,
+        })) = handle
+        else {
+            return;
+        };
+        assert_eq!(
+            setting,
+            TypeId::of::<S>(),
+            "itinerary modifier handle belongs to a different setting type"
+        );
+        let person_id = EntityId::new(person);
         let mut unsubscribes = Vec::new();
-        match target.clear_itinerary_modifier_target() {
-            ClearItineraryModifierTarget::Handle(ItineraryModifierHandle(None)) => {}
-            ClearItineraryModifierTarget::Handle(ItineraryModifierHandle(Some(
-                PersonItineraryModifierRef {
-                    setting,
-                    person,
-                    key,
-                    generation,
-                },
-            ))) => {
-                assert_eq!(
-                    setting,
-                    TypeId::of::<S>(),
-                    "itinerary modifier handle belongs to a different setting type"
-                );
-                let person_id = EntityId::new(person);
-                with_person_share_deltas::<S, _, _>(self, person_id, |store| {
-                    if let Some(list) = store.person_modifiers.get_mut(person_id) {
-                        if let Some(pos) = list.iter().position(|existing| {
-                            existing.key == key && existing.generation == generation
-                        }) {
-                            let old = list.swap_remove(pos);
-                            old.drain_unsubscribes(&mut unsubscribes);
-                        }
-                        if list.is_empty() {
-                            let _ = store.person_modifiers.remove(person_id);
-                        }
-                    }
-                });
-            }
-            ClearItineraryModifierTarget::Kind(key) => {
-                let people: Vec<EntityId<S::Entity>> = S::store(self)
-                    .person_modifiers
+        with_person_share_deltas::<S, _, _>(self, person_id, |store| {
+            if let Some(list) = store.person_modifiers.get_mut(person_id) {
+                if let Some(pos) = list
                     .iter()
-                    .filter(|(_, list)| list.iter().any(|entry| entry.key == key))
-                    .map(|(person, _)| person)
-                    .collect();
-                for person in people {
-                    with_person_share_deltas::<S, _, _>(self, person, |store| {
-                        if let Some(list) = store.person_modifiers.get_mut(person) {
-                            if let Some(pos) = list.iter().position(|existing| existing.key == key)
-                            {
-                                let old = list.swap_remove(pos);
-                                old.drain_unsubscribes(&mut unsubscribes);
-                            }
-                            if list.is_empty() {
-                                let _ = store.person_modifiers.remove(person);
-                            }
-                        }
-                    });
+                    .position(|existing| existing.key == key && existing.generation == generation)
+                {
+                    let old = list.swap_remove(pos);
+                    old.drain_unsubscribes(&mut unsubscribes);
+                }
+                if list.is_empty() {
+                    let _ = store.person_modifiers.remove(person_id);
                 }
             }
+        });
+        for unsubscribe in unsubscribes {
+            unsubscribe(self.as_mut());
+        }
+    }
+
+    /// Clear per-person itinerary modifiers of `kind` across every person.
+    fn clear_all_itinerary_modifiers<S: SettingKind>(&mut self, kind: impl ModifierKind) {
+        let key = kind.key();
+        let mut unsubscribes = Vec::new();
+        let people: Vec<EntityId<S::Entity>> = S::store(self)
+            .person_modifiers
+            .iter()
+            .filter(|(_, list)| list.iter().any(|entry| entry.key == key))
+            .map(|(person, _)| person)
+            .collect();
+        for person in people {
+            with_person_share_deltas::<S, _, _>(self, person, |store| {
+                if let Some(list) = store.person_modifiers.get_mut(person) {
+                    if let Some(pos) = list.iter().position(|existing| existing.key == key) {
+                        let old = list.swap_remove(pos);
+                        old.drain_unsubscribes(&mut unsubscribes);
+                    }
+                    if list.is_empty() {
+                        let _ = store.person_modifiers.remove(person);
+                    }
+                }
+            });
         }
         for unsubscribe in unsubscribes {
             unsubscribe(self.as_mut());
@@ -4483,14 +4464,14 @@ mod tests {
         context.add_setting_member_weighted(work_a, person, 2.0);
         context.add_setting_member_weighted(work_b, person, 1.0);
 
-        assert_eq!(context.assigned_setting_group(person, HOME), Some(home_a));
+        assert_eq!(context.assigned_setting_groups(person, HOME), vec![home_a]);
         assert_eq!(
             context.assigned_setting_groups(person, WORK),
             vec![work_a, work_b]
         );
         assert_eq!(
-            context.assigned_setting_group(person, COMMUNITY),
-            Some(pop_community)
+            context.assigned_setting_groups(person, COMMUNITY),
+            vec![pop_community]
         );
         assert!(context.is_setting_member_active(home_a, person));
         assert!(context.is_setting_member_active(work_a, person));
@@ -4506,20 +4487,19 @@ mod tests {
             context.assigned_setting_groups(person, WORK),
             vec![work_a, work_b]
         );
-        assert_eq!(context.assigned_setting_group(person, WORK), Some(work_a));
 
         // Closing a group marks members inactive while preserving assignment.
         context.set_setting_group_active(home_a, false);
         assert!(!context.is_setting_member_active(home_a, person));
         assert_eq!(context.setting_group(person, HOME), None);
-        assert_eq!(context.assigned_setting_group(person, HOME), Some(home_a));
+        assert_eq!(context.assigned_setting_groups(person, HOME), vec![home_a]);
 
         context.set_setting_group_active(pop_community, false);
         assert!(!context.is_setting_member_active(pop_community, person));
         assert_eq!(context.setting_group(person, COMMUNITY), None);
         assert_eq!(
-            context.assigned_setting_group(person, COMMUNITY),
-            Some(pop_community)
+            context.assigned_setting_groups(person, COMMUNITY),
+            vec![pop_community]
         );
 
         // Reopening and reactivating restores activity.
@@ -4861,5 +4841,42 @@ mod tests {
             ItineraryModifier::new().restrict([HOME]),
         );
         context.clear_itinerary_modifier::<OtherSetting>(handle);
+    }
+
+    #[test]
+    fn clear_all_itinerary_modifiers_wipes_only_target_kind_across_people() {
+        let (mut context, people) = context_with(2);
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.5), (WORK, 0.5)]));
+        let work = context.create_setting_group(WORK, ());
+        let home = context.create_setting_group(HOME, ());
+        for &person in &people {
+            context.add_setting_member(home, person);
+            context.add_setting_member(work, person);
+        }
+
+        context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        context.set_itinerary_modifier(
+            people[1],
+            HomeIsolation,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+        context.set_itinerary_modifier(
+            people[1],
+            Quarantine,
+            ItineraryModifier::new().restrict([HOME]),
+        );
+
+        assert!((context.setting_group_effective_size(work) - 0.0).abs() < 1e-12);
+
+        context.clear_all_itinerary_modifiers::<Setting>(HomeIsolation);
+
+        // people[0] returns to Work; people[1] still has Quarantine keeping them at Home.
+        assert!((context.setting_member_share(people[0], work) - 0.5).abs() < 1e-12);
+        assert!((context.setting_member_share(people[1], work) - 0.0).abs() < 1e-12);
+        assert!((context.setting_group_effective_size(work) - 0.5).abs() < 1e-12);
     }
 }

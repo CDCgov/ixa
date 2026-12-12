@@ -154,7 +154,6 @@ or `set_setting_member_active(group, person, false / true)` to temporarily
 deactivate or reactivate a single person in one group. Check membership status
 with `is_setting_member_active(group, person)`, or query assigned groups
 (including inactive memberships and closed groups) with
-`assigned_setting_group(person, setting)` and
 `assigned_setting_groups(person, setting)`.
 
 To close or reopen an entire group without modifying its member list,

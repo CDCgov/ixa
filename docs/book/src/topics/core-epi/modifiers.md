@@ -27,7 +27,8 @@ Each family has two scopes:
 | Builder | `TransmissionModifier::new()` | `ItineraryModifier::new()` |
 | Per-person install | `set_modifier(person, kind, effect)` | `set_itinerary_modifier(person, kind, effect)` |
 | Per-person remove | `remove_modifier(person, kind)` | `remove_itinerary_modifier::<S>(person, kind)` |
-| Clear handle or kind | `clear_modifier(handle_or_kind)` | `clear_itinerary_modifier::<S>(handle_or_kind)` |
+| Clear handle | `clear_modifier(handle)` | `clear_itinerary_modifier::<S>(handle)` |
+| Clear kind for all | `clear_all_modifiers(kind)` | `clear_all_itinerary_modifiers::<S>(kind)` |
 | Policy install | `set_policy(kind, effect)` | `set_itinerary_policy(kind, effect)` |
 | Policy clear | `clear_policy(handle_or_kind)` | `clear_itinerary_policy::<S>(handle_or_kind)` |
 | Handle types | `ModifierHandle`, `PolicyHandle` | `ItineraryModifierHandle`, `ItineraryPolicyHandle` |
@@ -81,9 +82,10 @@ to its pathogen model or setting type):
 - Pass a **kind** to `remove_modifier(person, kind)` /
   `remove_itinerary_modifier::<S>(person, kind)` to remove that kind from one
   person.
-- Pass a **kind** to `clear_modifier(kind)` / `clear_itinerary_modifier::<S>(kind)`
-  to clear that kind across every person, or to `clear_policy(kind)` /
-  `clear_itinerary_policy::<S>(kind)` to clear that policy unconditionally.
+- Pass a **kind** to `clear_all_modifiers(kind)` /
+  `clear_all_itinerary_modifiers::<S>(kind)` to clear that per-person kind
+  across every person, or to `clear_policy(kind)` /
+  `clear_itinerary_policy::<S>(kind)` to clear a policy unconditionally.
 - Passing an empty ungrouped modifier (`TransmissionModifier::new()` or
   `ItineraryModifier::new()`) to `set_*` also removes that entry.
 
@@ -166,7 +168,7 @@ context.set_modifier(
 // or clear the kind across everyone.
 context.clear_modifier(handle);
 context.remove_modifier(person, Vaccine);
-context.clear_modifier(Mask);
+context.clear_all_modifiers(Mask);
 ```
 
 ### Time-varying transmission factors

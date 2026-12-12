@@ -5,9 +5,9 @@ use std::ops::{Bound, RangeBounds};
 use smallvec::SmallVec;
 
 use crate::core_epi::modifier_kinds::{
-    ActiveEntryKey, ActiveModifiers, ClearModifier, ClearModifierTarget, ClearPolicy,
-    ClearPolicyTarget, Combine, ModifierGroupKey, ModifierGroupSpec, ModifierHandle, ModifierKey,
-    ModifierKind, PersonModifierRef, PolicyHandle, PolicyRef,
+    ActiveEntryKey, ActiveModifiers, ClearPolicy, ClearPolicyTarget, Combine, ModifierGroupKey,
+    ModifierGroupSpec, ModifierHandle, ModifierKey, ModifierKind, PersonModifierRef, PolicyHandle,
+    PolicyRef,
 };
 use crate::core_epi::rate::{AnyInfectionRate, InvertibleRate, TransformedInvertibleRateFn};
 use crate::core_epi::transmission_modifier::{Condition, Factor, TransmissionModifier};
@@ -1013,51 +1013,53 @@ where
         sync_person_bound::<M, _>(self, person);
     }
 
-    /// Clear per-person modifiers: pass a [`ModifierHandle`] to clear only that
-    /// installation, or a [`ModifierKind`] to clear that kind on every person.
-    fn clear_modifier(&mut self, target: impl ClearModifier) {
-        match target.clear_modifier_target() {
-            ClearModifierTarget::Handle(ModifierHandle(None)) => {}
-            ClearModifierTarget::Handle(ModifierHandle(Some(PersonModifierRef {
-                model,
-                person,
-                key,
-                generation,
-            }))) => {
-                assert_eq!(
-                    model,
-                    TypeId::of::<M>(),
-                    "modifier handle belongs to a different model"
-                );
-                let person_id = EntityId::new(person);
-                let state = state_mut::<M, _>(self);
-                if let Some(personal) = state.person_modifiers.get_mut(person_id) {
-                    if personal.remove_generation(key, generation) && personal.entries.is_empty() {
-                        let _ = state.person_modifiers.remove(person_id);
-                    }
-                }
-                sync_person_bound::<M, _>(self, person_id);
+    /// Clear the specific per-person modifier installation identified by
+    /// `handle` without affecting newer replacements of the same kind.
+    fn clear_modifier(&mut self, handle: ModifierHandle) {
+        let ModifierHandle(Some(PersonModifierRef {
+            model,
+            person,
+            key,
+            generation,
+        })) = handle
+        else {
+            return;
+        };
+        assert_eq!(
+            model,
+            TypeId::of::<M>(),
+            "modifier handle belongs to a different model"
+        );
+        let person_id = EntityId::new(person);
+        let state = state_mut::<M, _>(self);
+        if let Some(personal) = state.person_modifiers.get_mut(person_id) {
+            if personal.remove_generation(key, generation) && personal.entries.is_empty() {
+                let _ = state.person_modifiers.remove(person_id);
             }
-            ClearModifierTarget::Kind(key) => {
-                let state = state_mut::<M, _>(self);
-                let people: Vec<EntityId<Self::Entity>> = state
-                    .person_modifiers
-                    .iter()
-                    .filter(|(_, personal)| personal.entries.iter().any(|entry| entry.key == key))
-                    .map(|(person, _)| person)
-                    .collect();
-                for &person in &people {
-                    if let Some(personal) = state.person_modifiers.get_mut(person) {
-                        personal.remove_key(key);
-                        if personal.entries.is_empty() {
-                            let _ = state.person_modifiers.remove(person);
-                        }
-                    }
-                }
-                for person in people {
-                    sync_person_bound::<M, _>(self, person);
+        }
+        sync_person_bound::<M, _>(self, person_id);
+    }
+
+    /// Clear per-person modifiers of `kind` across every person.
+    fn clear_all_modifiers<K: ModifierKind>(&mut self, kind: K) {
+        let key = kind.key();
+        let state = state_mut::<M, _>(self);
+        let people: Vec<EntityId<Self::Entity>> = state
+            .person_modifiers
+            .iter()
+            .filter(|(_, personal)| personal.entries.iter().any(|entry| entry.key == key))
+            .map(|(person, _)| person)
+            .collect();
+        for &person in &people {
+            if let Some(personal) = state.person_modifiers.get_mut(person) {
+                personal.remove_key(key);
+                if personal.entries.is_empty() {
+                    let _ = state.person_modifiers.remove(person);
                 }
             }
+        }
+        for person in people {
+            sync_person_bound::<M, _>(self, person);
         }
     }
 

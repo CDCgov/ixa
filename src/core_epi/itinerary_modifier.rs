@@ -47,36 +47,6 @@ impl ItineraryModifierHandle {
     }
 }
 
-/// What [`SettingsExt::clear_itinerary_modifier`](crate::core_epi::SettingsExt::clear_itinerary_modifier)
-/// clears: either all per-person entries of a kind or one [`ItineraryModifierHandle`].
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub enum ClearItineraryModifierTarget {
-    Kind(ModifierKey),
-    Handle(ItineraryModifierHandle),
-}
-
-/// What can be passed to
-/// [`SettingsExt::clear_itinerary_modifier`](crate::core_epi::SettingsExt::clear_itinerary_modifier):
-/// a [`ModifierKind`] (clearing that kind on every person) or an
-/// [`ItineraryModifierHandle`] (clearing only that installation).
-pub trait ClearItineraryModifier: Copy + 'static {
-    #[doc(hidden)]
-    fn clear_itinerary_modifier_target(self) -> ClearItineraryModifierTarget;
-}
-
-impl ClearItineraryModifier for ItineraryModifierHandle {
-    fn clear_itinerary_modifier_target(self) -> ClearItineraryModifierTarget {
-        ClearItineraryModifierTarget::Handle(self)
-    }
-}
-
-impl<K: ModifierKind> ClearItineraryModifier for K {
-    fn clear_itinerary_modifier_target(self) -> ClearItineraryModifierTarget {
-        ClearItineraryModifierTarget::Kind(self.key())
-    }
-}
-
 /// Handle returned by
 /// [`SettingsExt::set_itinerary_policy`](crate::core_epi::SettingsExt::set_itinerary_policy)
 /// identifying that specific policy installation. Pass it to

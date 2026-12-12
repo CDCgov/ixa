@@ -32,12 +32,11 @@ pub use infection_manager::{
     TransmissibilityExt,
 };
 pub use itinerary_modifier::{
-    ClearItineraryModifier, ClearItineraryPolicy, ItineraryModifier, ItineraryModifierHandle,
-    ItineraryPolicyHandle,
+    ClearItineraryPolicy, ItineraryModifier, ItineraryModifierHandle, ItineraryPolicyHandle,
 };
 pub use modifier_kinds::{
-    ActiveModifiers, ClearModifier, ClearPolicy, Combine, ModifierGroup, ModifierHandle,
-    ModifierId, ModifierKind, ModifiersExt, PolicyHandle,
+    ActiveModifiers, ClearPolicy, Combine, ModifierGroup, ModifierHandle, ModifierId, ModifierKind,
+    ModifiersExt, PolicyHandle,
 };
 pub use rate::{
     AnyInfectionRate, ConstantRateFn, EmpiricalRateFn, InvertibleRate, TransformedInvertibleRateFn,

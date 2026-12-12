@@ -33,12 +33,12 @@
 //! ```
 
 pub use super::{
-    ActiveModifiers, AnyInfectionRate, ClearItineraryModifier, ClearItineraryPolicy, ClearModifier,
-    ClearPolicy, Combine, ConstantRateFn, ContactAttempt, EmpiricalRateFn, InfectionManager,
-    InfectiousnessAssignedEvent, InvertibleRate, Itinerary, ItineraryAssignment, ItineraryModifier,
-    ItineraryModifierHandle, ItineraryPolicyHandle, ModifierGroup, ModifierHandle, ModifierId,
-    ModifierKind, ModifierValue, ModifiersExt, PastInfection, PolicyHandle, RateAssignment,
-    SettingGroupId, SettingKind, SettingsExt, StepFn, TransformedInvertibleRateFn,
-    TransmissibilityExt, TransmissionManager, TransmissionModifier, MAX_SETTINGS,
+    ActiveModifiers, AnyInfectionRate, ClearItineraryPolicy, ClearPolicy, Combine, ConstantRateFn,
+    ContactAttempt, EmpiricalRateFn, InfectionManager, InfectiousnessAssignedEvent, InvertibleRate,
+    Itinerary, ItineraryAssignment, ItineraryModifier, ItineraryModifierHandle,
+    ItineraryPolicyHandle, ModifierGroup, ModifierHandle, ModifierId, ModifierKind, ModifierValue,
+    ModifiersExt, PastInfection, PolicyHandle, RateAssignment, SettingGroupId, SettingKind,
+    SettingsExt, StepFn, TransformedInvertibleRateFn, TransmissibilityExt, TransmissionManager,
+    TransmissionModifier, MAX_SETTINGS,
 };
 pub use crate::{define_modifier, define_modifier_group, define_settings};

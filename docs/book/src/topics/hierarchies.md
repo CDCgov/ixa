@@ -262,12 +262,14 @@ when kept in a `Context` data plugin.
 | `define_hierarchy!(pub H { L1, L2, ... } [, data = T])` | Declares a leveled hierarchy `H`, level enum `HLevel`, and ID type `HId` |
 | `hierarchy!(&mut ctx, H { ... })` | Builds a tree or DAG inline and binds each node's `HId` to a local variable |
 | `add_node(level, parents, data)` | Creates a node at `level` with no parent (`None`), one parent (`Some(p)`), or multiple parents (`[p1, p2]`) |
+| `add_parent(child, parent)` | Links an existing `parent` above an existing `child` (idempotent; panics on cycles) |
 | `node_level(node)` | Returns the level of `node` |
 | `node_data(node)` / `node_data_mut(node)` | Reads or updates the data stored on `node` |
 | `parent_of(node)` | Returns the first direct parent of `node`, or `None` if it is a top-level node |
 | `parents_of(node)` | Returns all direct parents of `node` |
 | `ancestors(node)` | Walks `node` and all of its parents, grandparents, and so on |
 | `ancestor_at_level(node, level)` | Returns the first node in `ancestors(node)` at `level`, if any |
+| `ancestors_at_level(node, level)` | Iterates over every node in `ancestors(node)` at `level` (for multi-parent DAGs) |
 | `nodes_at_level(level)` | Returns every node created at `level`, in creation order |
 | `hierarchy_contains(ancestor, node)` | Returns `true` if `node` is inside `ancestor` (or equal to it) |
 | `children(parent)` | Returns the direct children of `parent` |

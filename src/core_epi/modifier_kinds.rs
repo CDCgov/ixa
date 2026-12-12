@@ -75,36 +75,6 @@ impl ModifierHandle {
     }
 }
 
-/// What [`InfectionManager::clear_modifier`](crate::core_epi::InfectionManager::clear_modifier)
-/// clears: either all per-person entries of a kind or one [`ModifierHandle`].
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub enum ClearModifierTarget {
-    Kind(ModifierKey),
-    Handle(ModifierHandle),
-}
-
-/// What can be passed to
-/// [`InfectionManager::clear_modifier`](crate::core_epi::InfectionManager::clear_modifier):
-/// a modifier kind (clearing that kind on every person) or a [`ModifierHandle`]
-/// (clearing only that installation).
-pub trait ClearModifier: Copy + 'static {
-    #[doc(hidden)]
-    fn clear_modifier_target(self) -> ClearModifierTarget;
-}
-
-impl ClearModifier for ModifierHandle {
-    fn clear_modifier_target(self) -> ClearModifierTarget {
-        ClearModifierTarget::Handle(self)
-    }
-}
-
-impl<K: ModifierKind> ClearModifier for K {
-    fn clear_modifier_target(self) -> ClearModifierTarget {
-        ClearModifierTarget::Kind(self.key())
-    }
-}
-
 /// Handle returned by [`InfectionManager::set_policy`](crate::core_epi::InfectionManager::set_policy)
 /// identifying that specific policy installation. Pass it to
 /// [`InfectionManager::clear_policy`](crate::core_epi::InfectionManager::clear_policy)

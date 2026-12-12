@@ -11,9 +11,7 @@
 //! [`EntityMap`](crate::data_structures::entity_map::EntityMap), and `Person`
 //! properties.
 
-use std::borrow::Borrow;
 use std::collections::VecDeque;
-use std::hash::Hash;
 
 use smallvec::SmallVec;
 
@@ -454,6 +452,30 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         id
     }
 
+    /// Link an existing `parent` above an existing `child`. Idempotent if
+    /// `parent` is already a direct parent of `child`.
+    ///
+    /// # Panics
+    ///
+    /// If either node was not created with [`add_node`](Self::add_node), or if
+    /// adding the link would introduce a cycle.
+    fn add_parent<H: Hierarchy>(&mut self, child: EntityId<H>, parent: EntityId<H>) {
+        let store = H::store_mut(self);
+        assert!(
+            child.0 < store.children.len(),
+            "child node was not created with add_node"
+        );
+        assert!(
+            parent.0 < store.children.len(),
+            "parent node was not created with add_node"
+        );
+        assert!(
+            !store.contains(child, parent),
+            "adding {parent:?} as a parent of {child:?} would create a cycle"
+        );
+        store.add_parent_unchecked(child, parent);
+    }
+
     /// The level of `node` (for unleveled hierarchies, returns the hierarchy
     /// marker itself).
     #[inline]
@@ -472,8 +494,22 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         node: EntityId<H>,
         level: H::Level,
     ) -> Option<EntityId<H>> {
+        self.ancestors_at_level(node, level).next()
+    }
+
+    /// Every node in [`ancestors`](Self::ancestors) of `node` (starting with
+    /// `node` itself) whose level equals `level`, in deduplicated breadth-first
+    /// order. Useful in DAG hierarchies where a node can sit under multiple
+    /// ancestors at the same level (for example, a school district spanning two
+    /// counties).
+    #[inline]
+    fn ancestors_at_level<H: Hierarchy>(
+        &self,
+        node: EntityId<H>,
+        level: H::Level,
+    ) -> impl Iterator<Item = EntityId<H>> + '_ {
         self.ancestors(node)
-            .find(|&id| self.node_level(id) == level)
+            .filter(move |&id| self.node_level(id) == level)
     }
 
     /// Every node in hierarchy `L::Hierarchy` created at `level`, in creation order.
@@ -577,106 +613,6 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
 }
 
 impl ContextHierarchyExt for Context {}
-
-/// Local get-or-create registry mapping external keys (such as FIPS codes,
-/// zone IDs, or household IDs from a CSV line list) to compact typed IDs
-/// (`EntityId<E>`, `SettingGroupId<S>`, etc.). Drop it after population
-/// loading or keep it in a data plugin if lookups are needed later.
-pub struct IdRegistry<K, V> {
-    map: HashMap<K, V>,
-}
-
-impl<K, V> Default for IdRegistry<K, V> {
-    fn default() -> Self {
-        Self {
-            map: HashMap::default(),
-        }
-    }
-}
-
-impl<K: Eq + Hash, V: Copy> IdRegistry<K, V> {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            map: HashMap::with_capacity_and_hasher(capacity, Default::default()),
-        }
-    }
-
-    /// Return the ID for `key`, calling `create` on first use.
-    pub fn get_or_create(
-        &mut self,
-        context: &mut Context,
-        key: K,
-        create: impl FnOnce(&mut Context) -> V,
-    ) -> V {
-        if let Some(&id) = self.map.get(&key) {
-            return id;
-        }
-        let id = create(context);
-        self.map.insert(key, id);
-        id
-    }
-
-    /// Return the ID for borrowed `key`, allocating an owned key only on first
-    /// use (for example, `&str` keys into an `IdRegistry<String, SettingGroupId<Setting>>`).
-    pub fn get_or_create_ref<Q>(
-        &mut self,
-        context: &mut Context,
-        key: &Q,
-        create: impl FnOnce(&mut Context) -> V,
-    ) -> V
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
-    {
-        if let Some(&id) = self.map.get(key) {
-            return id;
-        }
-        let id = create(context);
-        self.map.insert(key.to_owned(), id);
-        id
-    }
-
-    /// Insert or replace the ID for `key`, returning any previous ID. Useful
-    /// when the registry lives inside a `Context` data plugin and the ID is
-    /// created before borrowing the plugin mutably.
-    pub fn insert(&mut self, key: K, id: V) -> Option<V> {
-        self.map.insert(key, id)
-    }
-
-    /// Look up the ID for `key`, if created.
-    pub fn get<Q>(&self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.get(key).copied()
-    }
-
-    /// Whether `key` is present in the registry.
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.contains_key(key)
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1062,5 +998,55 @@ mod tests {
             context.ancestor_at_level(lincoln, nested::ScopedZone::HealthZone),
             Some(central_health)
         );
+    }
+
+    #[test]
+    fn add_parent_links_out_of_order_and_ancestors_at_level_finds_all_matches() {
+        let mut context = Context::new();
+        // Create child before parents, then link afterwards.
+        let school = context.add_node(LeveledUnit::School, None, ());
+        let district = context.add_node(LeveledUnit::District, None, ());
+        let county_a = context.add_node(LeveledUnit::County, None, ());
+        let county_b = context.add_node(LeveledUnit::County, None, ());
+
+        context.add_parent(school, district);
+        context.add_parent(district, county_a);
+        context.add_parent(district, county_b);
+        // Duplicate link is idempotent.
+        context.add_parent(district, county_a);
+
+        assert_eq!(context.parents_of(district), vec![county_a, county_b]);
+        assert!(context.hierarchy_contains(county_a, school));
+        assert!(context.hierarchy_contains(county_b, school));
+        assert_eq!(
+            context
+                .ancestors_at_level(school, LeveledUnit::County)
+                .collect::<Vec<_>>(),
+            vec![county_a, county_b]
+        );
+        assert_eq!(
+            context.ancestor_at_level(school, LeveledUnit::County),
+            Some(county_a)
+        );
+        assert_eq!(context.children(county_a), &[district]);
+        assert_eq!(context.children(county_b), &[district]);
+    }
+
+    #[test]
+    #[should_panic(expected = "would create a cycle")]
+    fn add_parent_rejects_cycles() {
+        let mut context = Context::new();
+        let a = context.add_node(FlatRegion, None, ());
+        let b = context.add_node(FlatRegion, Some(a), ());
+        let c = context.add_node(FlatRegion, Some(b), ());
+        context.add_parent(a, c);
+    }
+
+    #[test]
+    #[should_panic(expected = "would create a cycle")]
+    fn add_parent_rejects_self_parent() {
+        let mut context = Context::new();
+        let a = context.add_node(FlatRegion, None, ());
+        context.add_parent(a, a);
     }
 }
