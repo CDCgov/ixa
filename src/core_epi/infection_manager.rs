@@ -10,7 +10,9 @@ use crate::core_epi::modifier_kinds::{
     PolicyRef,
 };
 use crate::core_epi::rate::{AnyInfectionRate, InvertibleRate, TransformedInvertibleRateFn};
-use crate::core_epi::transmission_modifier::{Condition, Factor, TransmissionModifier};
+use crate::core_epi::transmission_modifier::{
+    effective_from, Condition, Factor, TransmissionModifier,
+};
 use crate::data_structures::entity_map::EntityMap;
 use crate::entity::{Entity, EntityId};
 use crate::{Context, ContextBase, HashMap, IxaEvent};
@@ -93,13 +95,15 @@ struct ModifierEntry<E: Entity, D, C> {
 }
 
 impl<E: Entity, D, C> ModifierEntry<E, D, C> {
-    fn from_modifier(
+    fn from_modifier<Ctx: ContextBase>(
+        context: &Ctx,
         key: ModifierKey,
         generation: u32,
         now: f64,
         effect: TransmissionModifier<E, D, C>,
     ) -> Option<Self> {
-        let already_ended = match effect.active.1 {
+        let active = effect.active.resolve(context);
+        let already_ended = match active.1 {
             Bound::Included(end) => now > end,
             Bound::Excluded(end) => now >= end,
             Bound::Unbounded => false,
@@ -107,13 +111,13 @@ impl<E: Entity, D, C> ModifierEntry<E, D, C> {
         if effect.is_empty() || already_ended {
             return None;
         }
-        let since = effect.effective_from(now);
+        let since = effective_from(active, now);
         Some(Self {
             key,
             generation,
             infectiousness: effect.infectiousness,
             susceptibility: effect.susceptibility,
-            active: effect.active,
+            active,
             since,
             condition: effect.condition,
             group: effect.group,
@@ -976,10 +980,14 @@ where
     ) -> ModifierHandle {
         let key = kind.key();
         let now = self.get_current_time();
+        let generation = {
+            let state = state_mut::<M, _>(self);
+            let generation = state.set_count;
+            state.set_count = state.set_count.wrapping_add(1);
+            generation
+        };
+        let entry = ModifierEntry::from_modifier(self, key, generation, now, effect);
         let state = state_mut::<M, _>(self);
-        let generation = state.set_count;
-        state.set_count = state.set_count.wrapping_add(1);
-        let entry = ModifierEntry::from_modifier(key, generation, now, effect);
         let inserted = entry.is_some();
         if let Some(new_entry) = entry {
             let personal = state
@@ -1072,11 +1080,15 @@ where
     ) -> PolicyHandle {
         let key = kind.key();
         let now = self.get_current_time();
+        let (old_bound, generation) = {
+            let state = state_mut::<M, _>(self);
+            let old_bound = state.policy_bound;
+            let generation = state.set_count;
+            state.set_count = state.set_count.wrapping_add(1);
+            (old_bound, generation)
+        };
+        let entry = ModifierEntry::from_modifier(self, key, generation, now, effect);
         let state = state_mut::<M, _>(self);
-        let old_bound = state.policy_bound;
-        let generation = state.set_count;
-        state.set_count = state.set_count.wrapping_add(1);
-        let entry = ModifierEntry::from_modifier(key, generation, now, effect);
         let inserted = entry.is_some();
         let position = state
             .policies

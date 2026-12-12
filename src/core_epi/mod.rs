@@ -48,4 +48,4 @@ pub use settings::{
 };
 pub use step_fn::StepFn;
 pub use transmission_manager::{ContactAttempt, TransmissionManager};
-pub use transmission_modifier::{ModifierValue, TransmissionModifier};
+pub use transmission_modifier::{ClockTimeRange, ModifierValue, TransmissionModifier};

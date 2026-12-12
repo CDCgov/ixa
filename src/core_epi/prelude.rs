@@ -33,9 +33,9 @@
 //! ```
 
 pub use super::{
-    ActiveModifiers, AnyInfectionRate, ClearItineraryPolicy, ClearPolicy, Combine, ConstantRateFn,
-    ContactAttempt, EmpiricalRateFn, InfectionManager, InfectiousnessAssignedEvent, InvertibleRate,
-    Itinerary, ItineraryAssignment, ItineraryModifier, ItineraryModifierHandle,
+    ActiveModifiers, AnyInfectionRate, ClearItineraryPolicy, ClearPolicy, ClockTimeRange, Combine,
+    ConstantRateFn, ContactAttempt, EmpiricalRateFn, InfectionManager, InfectiousnessAssignedEvent,
+    InvertibleRate, Itinerary, ItineraryAssignment, ItineraryModifier, ItineraryModifierHandle,
     ItineraryPolicyHandle, ModifierGroup, ModifierHandle, ModifierId, ModifierKind, ModifierValue,
     ModifiersExt, PastInfection, PolicyHandle, RateAssignment, SettingGroupId, SettingKind,
     SettingsExt, StepFn, TransformedInvertibleRateFn, TransmissibilityExt, TransmissionManager,

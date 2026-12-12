@@ -3,15 +3,18 @@
 //! and [`InfectionManager::set_policy`].
 
 use std::fmt;
-use std::ops::{Bound, RangeBounds};
+use std::ops::{
+    Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive,
+};
 use std::rc::Rc;
 
+use crate::calendar::{self, CalendarContext, Date, Day, FieldOptions, Week};
 use crate::core_epi::infection_manager::InfectionManager;
 use crate::core_epi::modifier_kinds::{ModifierGroup, ModifierGroupSpec};
 use crate::core_epi::step_fn::StepFn;
 use crate::entity::property::Property;
 use crate::entity::{ContextEntitiesExt, Entity, EntityId};
-use crate::Context;
+use crate::{Context, ContextBase};
 
 /// A factor that is a constant or a [`StepFn`] of the time elapsed since the
 /// modifier took effect.
@@ -168,10 +171,18 @@ impl<E: Entity, R> Condition<E, R> {
     }
 }
 
-/// Validates a simulation-time range for `clock_time(...)`.
-pub(super) fn parse_time_range(times: impl RangeBounds<f64>) -> (Bound<f64>, Bound<f64>) {
-    let start = times.start_bound().cloned();
-    let end = times.end_bound().cloned();
+mod sealed {
+    use std::ops::Bound;
+
+    use crate::calendar::Day;
+
+    pub trait Sealed {
+        fn into_day_bounds(self) -> (Bound<Day>, Bound<Day>);
+    }
+}
+
+/// Validates a resolved simulation-time range for `clock_time(...)`.
+fn validate_f64_range(start: Bound<f64>, end: Bound<f64>) -> (Bound<f64>, Bound<f64>) {
     for bound in [start, end] {
         if let Bound::Included(time) | Bound::Excluded(time) = bound {
             assert!(time.is_finite(), "time bound must be finite, got {time}");
@@ -195,16 +206,215 @@ pub(super) fn parse_time_range(times: impl RangeBounds<f64>) -> (Bound<f64>, Bou
     (start, end)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ActiveWindow {
+    start: Bound<Day>,
+    end: Bound<Day>,
+}
+
+impl ActiveWindow {
+    pub(super) const UNBOUNDED: Self = Self {
+        start: Bound::Unbounded,
+        end: Bound::Unbounded,
+    };
+
+    pub(super) fn from_range(range: impl ClockTimeRange) -> Self {
+        let (start, end) = range.into_day_bounds();
+        Self::new(start, end)
+    }
+
+    fn new(start: Bound<Day>, end: Bound<Day>) -> Self {
+        for bound in [start, end] {
+            if let Bound::Included(Day::DaysFromStart(t)) | Bound::Excluded(Day::DaysFromStart(t)) =
+                bound
+            {
+                assert!(t.is_finite(), "time bound must be finite, got {t}");
+            }
+        }
+        match (start, end) {
+            (Bound::Included(Day::DaysFromStart(a)), Bound::Included(Day::DaysFromStart(b))) => {
+                assert!(a <= b, "time range start {a} is after end {b}");
+            }
+            (
+                Bound::Included(Day::DaysFromStart(a)) | Bound::Excluded(Day::DaysFromStart(a)),
+                Bound::Included(Day::DaysFromStart(b)) | Bound::Excluded(Day::DaysFromStart(b)),
+            ) => {
+                assert!(a < b, "time range start {a} must be before end {b}");
+            }
+            (Bound::Included(Day::CalendarDate(a)), Bound::Included(Day::CalendarDate(b))) => {
+                assert!(a <= b, "time range start {a} is after end {b}");
+            }
+            (Bound::Excluded(Day::CalendarDate(a)), Bound::Excluded(Day::CalendarDate(b))) => {
+                assert!(
+                    a.days_until(b) > 1,
+                    "time range start {a} must be before end {b}"
+                );
+            }
+            (
+                Bound::Included(Day::CalendarDate(a)) | Bound::Excluded(Day::CalendarDate(a)),
+                Bound::Included(Day::CalendarDate(b)) | Bound::Excluded(Day::CalendarDate(b)),
+            ) => {
+                assert!(a < b, "time range start {a} must be before end {b}");
+            }
+            (Bound::Included(Day::CalendarWeek(a)), Bound::Included(Day::CalendarWeek(b))) => {
+                assert!(a <= b, "time range start {a} is after end {b}");
+            }
+            (
+                Bound::Included(Day::CalendarWeek(a)) | Bound::Excluded(Day::CalendarWeek(a)),
+                Bound::Included(Day::CalendarWeek(b)) | Bound::Excluded(Day::CalendarWeek(b)),
+            ) => {
+                assert!(a < b, "time range start {a} must be before end {b}");
+            }
+            _ => {}
+        }
+        Self { start, end }
+    }
+
+    pub(super) fn resolve<C: ContextBase>(&self, context: &C) -> (Bound<f64>, Bound<f64>) {
+        let needs_calendar = matches!(
+            self.start,
+            Bound::Included(Day::CalendarDate(_) | Day::CalendarWeek(_))
+                | Bound::Excluded(Day::CalendarDate(_) | Day::CalendarWeek(_))
+        ) || matches!(
+            self.end,
+            Bound::Included(Day::CalendarDate(_) | Day::CalendarWeek(_))
+                | Bound::Excluded(Day::CalendarDate(_) | Day::CalendarWeek(_))
+        );
+        let cx = if needs_calendar {
+            calendar::calendar_context(context)
+        } else {
+            CalendarContext::default()
+        };
+        let start = resolve_start_bound(self.start, cx);
+        let end = resolve_end_bound(self.end, cx);
+        validate_f64_range(start, end)
+    }
+}
+
+fn resolve_start_bound(bound: Bound<Day>, cx: CalendarContext) -> Bound<f64> {
+    match bound {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(Day::DaysFromStart(t)) => Bound::Included(t),
+        Bound::Excluded(Day::DaysFromStart(t)) => Bound::Excluded(t),
+        Bound::Included(day) => {
+            let resolved = day
+                .resolve(cx, FieldOptions::default())
+                .unwrap_or_else(|err| panic!("invalid clock_time start {day}: {err}"));
+            Bound::Included(resolved)
+        }
+        Bound::Excluded(day) => {
+            let options = FieldOptions {
+                inclusive: true,
+                ..FieldOptions::default()
+            };
+            let resolved = day
+                .resolve(cx, options)
+                .unwrap_or_else(|err| panic!("invalid clock_time start {day}: {err}"));
+            Bound::Included(resolved)
+        }
+    }
+}
+
+fn resolve_end_bound(bound: Bound<Day>, cx: CalendarContext) -> Bound<f64> {
+    match bound {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(Day::DaysFromStart(t)) => Bound::Included(t),
+        Bound::Excluded(Day::DaysFromStart(t)) => Bound::Excluded(t),
+        Bound::Excluded(day) => {
+            let resolved = day
+                .resolve(cx, FieldOptions::default())
+                .unwrap_or_else(|err| panic!("invalid clock_time end {day}: {err}"));
+            Bound::Excluded(resolved)
+        }
+        Bound::Included(day) => {
+            let options = FieldOptions {
+                inclusive: true,
+                ..FieldOptions::default()
+            };
+            let resolved = day
+                .resolve(cx, options)
+                .unwrap_or_else(|err| panic!("invalid clock_time end {day}: {err}"));
+            Bound::Excluded(resolved)
+        }
+    }
+}
+
+pub(super) fn effective_from(active: (Bound<f64>, Bound<f64>), now: f64) -> f64 {
+    match active.0 {
+        Bound::Included(start) | Bound::Excluded(start) => start.max(now),
+        Bound::Unbounded => now,
+    }
+}
+
+/// A simulation-time (`f64`) or calendar ([`Date`], [`Week`], [`Day`]) range
+/// accepted by [`TransmissionModifier::clock_time`] and
+/// [`ItineraryModifier::clock_time`](crate::core_epi::ItineraryModifier::clock_time).
+///
+/// - `f64` ranges use simulation days directly (`10.0..60.0`, `10.0..=60.0`,
+///   `10.0..`, `..60.0`, `..`).
+/// - [`Date`] ranges resolve against the context's start date
+///   ([`ContextCalendarExt::set_start_date`](crate::calendar::ContextCalendarExt::set_start_date)):
+///   `start..end` ends at the start of `end`, while `start..=end` covers all
+///   of `end` (matching [`Date::end_of`]).
+/// - [`Week`] ranges resolve against the context's start date and week system
+///   ([`ContextCalendarExt::set_week_system`](crate::calendar::ContextCalendarExt::set_week_system)):
+///   `start..end` ends at the start of `end`, while `start..=end` covers all
+///   7 days of `end`.
+/// - [`Day`] ranges resolve each bound according to its variant.
+pub trait ClockTimeRange: sealed::Sealed {}
+
+impl sealed::Sealed for RangeFull {
+    fn into_day_bounds(self) -> (Bound<Day>, Bound<Day>) {
+        (Bound::Unbounded, Bound::Unbounded)
+    }
+}
+impl ClockTimeRange for RangeFull {}
+
+macro_rules! impl_clock_time_ranges {
+    ($bound:ty => $map:expr) => {
+        impl_clock_time_ranges!(@one Range<$bound>, $map);
+        impl_clock_time_ranges!(@one RangeInclusive<$bound>, $map);
+        impl_clock_time_ranges!(@one RangeFrom<$bound>, $map);
+        impl_clock_time_ranges!(@one RangeTo<$bound>, $map);
+        impl_clock_time_ranges!(@one RangeToInclusive<$bound>, $map);
+        impl_clock_time_ranges!(@one (Bound<$bound>, Bound<$bound>), $map);
+    };
+    (@one $ty:ty, $map:expr) => {
+        impl sealed::Sealed for $ty {
+            fn into_day_bounds(self) -> (Bound<Day>, Bound<Day>) {
+                let map: fn(&_) -> Day = $map;
+                let start = match self.start_bound() {
+                    Bound::Included(v) => Bound::Included(map(v)),
+                    Bound::Excluded(v) => Bound::Excluded(map(v)),
+                    Bound::Unbounded => Bound::Unbounded,
+                };
+                let end = match self.end_bound() {
+                    Bound::Included(v) => Bound::Included(map(v)),
+                    Bound::Excluded(v) => Bound::Excluded(map(v)),
+                    Bound::Unbounded => Bound::Unbounded,
+                };
+                (start, end)
+            }
+        }
+        impl ClockTimeRange for $ty {}
+    };
+}
+
+impl_clock_time_ranges!(f64 => |&t| Day::DaysFromStart(t));
+impl_clock_time_ranges!(Date => |&d| Day::CalendarDate(d));
+impl_clock_time_ranges!(Week => |&w| Day::CalendarWeek(w));
+impl_clock_time_ranges!(Day => |&d| d);
+
 /// What a modifier or policy does to the people it applies to: a factor on
 /// infectiousness, on susceptibility, or both, optionally gated by a
-/// simulation-time window and predicates over the person and place.
+/// simulation-time or calendar window and predicates over the person and place.
 ///
 /// `E`, `D`, and `R` are the model's `Entity`, `Details`, and `Place`,
 /// inferred at the `set_modifier` or `set_policy` call site.
 pub struct TransmissionModifier<E: Entity, D = (), R = ()> {
     pub(super) infectiousness: Option<Factor<E, ()>>,
     pub(super) susceptibility: Option<Factor<E, D>>,
-    pub(super) active: (Bound<f64>, Bound<f64>),
+    pub(super) active: ActiveWindow,
     pub(super) condition: Option<Condition<E, R>>,
     pub(super) group: Option<ModifierGroupSpec>,
     pub(super) priority: i32,
@@ -248,7 +458,7 @@ impl<E: Entity, D, R> TransmissionModifier<E, D, R> {
         Self {
             infectiousness: None,
             susceptibility: None,
-            active: (Bound::Unbounded, Bound::Unbounded),
+            active: ActiveWindow::UNBOUNDED,
             condition: None,
             group: None,
             priority: 0,
@@ -288,20 +498,14 @@ impl<E: Entity, D, R> TransmissionModifier<E, D, R> {
         self
     }
 
-    /// Limit the modifier to simulation times in `times`, e.g.
-    /// `.clock_time(10.0..60.0)`. Takes effect at the start of `times`, or now
-    /// if later.
+    /// Limit the modifier to times in `times`, accepting simulation days
+    /// (`.clock_time(10.0..60.0)`) or calendar [`Date`], [`Week`], or [`Day`]
+    /// ranges (`.clock_time(mar_15..=jun_01)`). Takes effect at the start of
+    /// `times`, or now if later.
     #[must_use]
-    pub fn clock_time(mut self, times: impl RangeBounds<f64>) -> Self {
-        self.active = parse_time_range(times);
+    pub fn clock_time(mut self, times: impl ClockTimeRange) -> Self {
+        self.active = ActiveWindow::from_range(times);
         self
-    }
-
-    pub(super) fn effective_from(&self, now: f64) -> f64 {
-        match self.active.0 {
-            Bound::Included(start) | Bound::Excluded(start) => start.max(now),
-            Bound::Unbounded => now,
-        }
     }
 
     pub(super) fn is_empty(&self) -> bool {

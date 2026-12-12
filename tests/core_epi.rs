@@ -3437,3 +3437,70 @@ fn clear_all_modifiers_wipes_only_target_kind_across_people() {
             < 1e-12
     );
 }
+
+#[test]
+fn transmission_modifier_clock_time_accepts_calendar_dates_weeks_and_days() {
+    use ixa::calendar::{Date, Day, Week, WeekSystem};
+
+    define_modifier!(DateMask);
+    define_modifier!(WeekMandate);
+    define_modifier!(MixedDayWindow);
+
+    let (mut context, people) = sir_context(1, 1, 1.0, 100.0);
+    let person = people[0];
+    context.set_start_date(Date::new(2026, 3, 1).unwrap());
+    context.set_week_system(WeekSystem::Iso);
+
+    // Inclusive Date window: Mar 5..=Mar 6 -> [4.0, 6.0).
+    let mar_5 = Date::new(2026, 3, 5).unwrap();
+    let mar_6 = Date::new(2026, 3, 6).unwrap();
+    InfectionManager::<Sir>::set_modifier(
+        &mut context,
+        person,
+        DateMask,
+        TransmissionModifier::new()
+            .susceptibility(0.5)
+            .clock_time(mar_5..=mar_6),
+    );
+
+    // Exclusive Date window via Day mixed with Week: Mar 10..W12 -> [9.0, 15.0).
+    let mar_10 = Day::CalendarDate(Date::new(2026, 3, 10).unwrap());
+    let w12 = Week::new(2026, 12).unwrap();
+    InfectionManager::<Sir>::set_policy(
+        &mut context,
+        MixedDayWindow,
+        TransmissionModifier::new()
+            .susceptibility(0.25)
+            .clock_time(mar_10..Day::CalendarWeek(w12)),
+    );
+
+    // Inclusive Week window: W12..=W12 -> [15.0, 22.0).
+    InfectionManager::<Sir>::set_policy(
+        &mut context,
+        WeekMandate,
+        TransmissionModifier::new()
+            .susceptibility(0.4)
+            .clock_time(w12..=w12),
+    );
+
+    for (time, expected) in [
+        (3.9, 1.0),
+        (4.0, 0.5),
+        (5.9, 0.5),
+        (6.0, 1.0),
+        (9.0, 0.25),
+        (14.9, 0.25),
+        (15.0, 0.4),
+        (21.9, 0.4),
+        (22.0, 1.0),
+    ] {
+        context.add_plan(time, move |ctx| {
+            let actual = TransmissibilityExt::<Sir>::susceptibility_multiplier(ctx, person, &());
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "at time {time}: got {actual}, expected {expected}"
+            );
+        });
+    }
+    context.execute();
+}

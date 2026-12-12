@@ -1065,6 +1065,14 @@ define_data_plugin!(
     CalendarSettings::default()
 );
 
+pub(crate) fn calendar_context<C: ContextBase>(context: &C) -> CalendarContext {
+    let settings = context.get_data(CalendarPlugin);
+    CalendarContext {
+        start: settings.start,
+        weeks: settings.weeks,
+    }
+}
+
 /// The date of day 0 and the week system on a [`Context`], for writing
 /// dates and weeks in reports.
 pub trait ContextCalendarExt: ContextBase {

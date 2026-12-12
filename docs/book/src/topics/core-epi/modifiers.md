@@ -92,8 +92,13 @@ to its pathogen model or setting type):
 ### Time windows (`clock_time`)
 
 `.clock_time(range)` limits any modifier or policy to a simulation-time range
-(`10.0..60.0`, `10.0..`, `..=60.0`). Windows are evaluated lazily: they schedule
-no plans and do not keep the simulation running after everyone recovers.
+(`10.0..60.0`, `10.0..`, `..=60.0`) or a [calendar](../calendar-dates.md)
+`Date`, `Week`, or `Day` range (`mar_15..jun_01`, `mar_15..=jun_01`,
+`w12..=w20`). Inclusive calendar bounds (`start..=end`) cover the entire end
+day or week, matching `Date::end_of` and `#[calendar(inclusive)]`, and resolve
+against `context.set_start_date(...)` (and `context.set_week_system(...)` for
+weeks) when installed. Windows are evaluated lazily: they schedule no plans and
+do not keep the simulation running after everyone recovers.
 
 For windows relative to a person's infection time, check
 `ctx.infection_time(person)` inside `infectiousness_fn` or `.when(...)`.

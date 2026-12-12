@@ -13,7 +13,7 @@ use crate::core_epi::modifier_kinds::{
     Combine, ModifierGroup, ModifierGroupKey, ModifierKey, ModifierKind,
 };
 use crate::core_epi::settings::{Itinerary, SettingKind, UnsubscribeFn};
-use crate::core_epi::transmission_modifier::parse_time_range;
+use crate::core_epi::transmission_modifier::{ActiveWindow, ClockTimeRange};
 use crate::entity::property::Property;
 use crate::entity::property_value_store_core::PropertyChangeHook;
 use crate::entity::{ContextEntitiesExt, Entity, EntityId};
@@ -197,7 +197,7 @@ impl<S: SettingKind> ItineraryOp<S> {
 /// entries in that group run.
 pub struct ItineraryModifier<S: SettingKind> {
     pub(super) steps: SmallVec<[ItineraryOp<S>; 2]>,
-    pub(super) active: (Bound<f64>, Bound<f64>),
+    pub(super) active: ActiveWindow,
     pub(super) condition: Option<PersonPredicate<S::Entity>>,
     property_clauses: SmallVec<[PropertyClauseSpec<S::Entity>; 1]>,
     pub(super) group: Option<ModifierGroupKey>,
@@ -247,7 +247,7 @@ impl<S: SettingKind> ItineraryModifier<S> {
     pub fn new() -> Self {
         Self {
             steps: SmallVec::new(),
-            active: (Bound::Unbounded, Bound::Unbounded),
+            active: ActiveWindow::UNBOUNDED,
             condition: None,
             property_clauses: SmallVec::new(),
             group: None,
@@ -352,12 +352,14 @@ impl<S: SettingKind> ItineraryModifier<S> {
         self
     }
 
-    /// Limit this modifier to simulation times in `times`, e.g.
-    /// `.clock_time(10.0..60.0)`. Does not schedule plans or keep the
+    /// Limit this modifier to times in `times`, accepting simulation days
+    /// (`.clock_time(10.0..60.0)`) or calendar [`Date`](crate::calendar::Date),
+    /// [`Week`](crate::calendar::Week), or [`Day`](crate::calendar::Day) ranges
+    /// (`.clock_time(mar_15..=jun_01)`). Does not schedule plans or keep the
     /// simulation running.
     #[must_use]
-    pub fn clock_time(mut self, times: impl RangeBounds<f64>) -> Self {
-        self.active = parse_time_range(times);
+    pub fn clock_time(mut self, times: impl ClockTimeRange) -> Self {
+        self.active = ActiveWindow::from_range(times);
         self
     }
 
@@ -486,7 +488,8 @@ impl<S: SettingKind> ItineraryModifierEntry<S> {
         target_person: Option<EntityId<S::Entity>>,
         modifier: ItineraryModifier<S>,
     ) -> Option<Self> {
-        let already_ended = match modifier.active.1 {
+        let active = modifier.active.resolve(context);
+        let already_ended = match active.1 {
             Bound::Included(end) => now > end,
             Bound::Excluded(end) => now >= end,
             Bound::Unbounded => false,
@@ -506,7 +509,7 @@ impl<S: SettingKind> ItineraryModifierEntry<S> {
             key,
             generation,
             steps: modifier.steps,
-            active: modifier.active,
+            active,
             condition: modifier.condition,
             property_clauses,
             group: modifier.group,
@@ -1207,5 +1210,87 @@ mod tests {
         );
         context.set_property(trigger, DiseaseState::Severe);
         assert_exact(&context);
+    }
+
+    #[test]
+    fn calendar_date_and_week_clock_time_ranges_sync_itinerary_caches() {
+        use crate::calendar::{Date, Week, WeekSystem};
+
+        let (mut context, people) = context_with_work_alpha(4, 1.0);
+        let start_date = Date::new(2026, 3, 1).unwrap();
+        context.set_start_date(start_date);
+        context.set_week_system(WeekSystem::Iso);
+
+        let home = home_for_all(&mut context, &people);
+        let work = context.create_setting_group(WORK, ());
+        for &p in &people {
+            context.add_setting_member(work, p);
+        }
+        context.set_itinerary_assignment(Itinerary::new([(HOME, 0.5), (WORK, 0.5)]));
+
+        // Inclusive Date range: 2026-03-05..=2026-03-06 covers days [4.0, 6.0).
+        let mar_5 = Date::new(2026, 3, 5).unwrap();
+        let mar_6 = Date::new(2026, 3, 6).unwrap();
+        let p0 = people[0];
+        context.set_itinerary_modifier(
+            p0,
+            HomeIsolation,
+            ItineraryModifier::new()
+                .restrict([HOME])
+                .clock_time(mar_5..=mar_6),
+        );
+
+        // Inclusive Week range: 2026-W12 starts Mon 2026-03-16 (day 15) and spans [15.0, 22.0).
+        let w12 = Week::new(2026, 12).unwrap();
+        context.set_itinerary_policy(
+            Weekend,
+            ItineraryModifier::new()
+                .redirect(WORK, [(HOME, 1.0)])
+                .clock_time(w12..=w12),
+        );
+
+        // Day 3.5 (Mar 4): before isolation.
+        context.add_plan(3.5, move |ctx| {
+            assert_eq!(ctx.setting_group_participants(work), 4);
+            assert!((ctx.setting_member_share(p0, home) - 0.5).abs() < 1e-12);
+        });
+        // Day 5.5 (Mar 6 afternoon): still inside inclusive 2026-03-05..=2026-03-06.
+        context.add_plan(5.5, move |ctx| {
+            assert_eq!(ctx.setting_group_participants(work), 3);
+            assert_eq!(ctx.setting_member_share(p0, home), 1.0);
+        });
+        // Day 6.0 (Mar 7 00:00): isolation ended.
+        context.add_plan(6.0, move |ctx| {
+            assert_eq!(ctx.setting_group_participants(work), 4);
+            assert!((ctx.setting_member_share(p0, home) - 0.5).abs() < 1e-12);
+        });
+        // Day 21.5 (Sun 2026-03-22 afternoon): still inside inclusive 2026-W12.
+        context.add_plan(21.5, move |ctx| {
+            assert_eq!(ctx.setting_group_participants(work), 0);
+            assert_eq!(ctx.setting_member_share(p0, home), 1.0);
+        });
+        // Day 22.0 (Mon 2026-03-23 00:00): W12 ended.
+        context.add_plan(22.0, move |ctx| {
+            assert_eq!(ctx.setting_group_participants(work), 4);
+            assert!((ctx.setting_member_share(p0, work) - 0.5).abs() < 1e-12);
+        });
+        context.execute();
+    }
+
+    #[test]
+    #[should_panic(expected = "no start date")]
+    fn calendar_clock_time_without_start_date_panics() {
+        use crate::calendar::Date;
+
+        let (mut context, people) = context_with(1);
+        let mar_5 = Date::new(2026, 3, 5).unwrap();
+        let mar_6 = Date::new(2026, 3, 6).unwrap();
+        context.set_itinerary_modifier(
+            people[0],
+            HomeIsolation,
+            ItineraryModifier::new()
+                .restrict([HOME])
+                .clock_time(mar_5..mar_6),
+        );
     }
 }
