@@ -80,6 +80,9 @@ pub enum IxaError {
     #[error("invalid simple graph: {message}")]
     InvalidSimpleGraph { message: String },
 
+    #[error("invalid hierarchy: {message}")]
+    InvalidHierarchy { message: String },
+
     #[error("initialization list is missing required properties")]
     MissingRequiredInitializationProperties,
 }
