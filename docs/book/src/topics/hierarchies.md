@@ -5,19 +5,20 @@ counties inside states, or clinics inside health zones. Sometimes boundaries
 overlap, for example when a school district falls inside both a county and a
 health zone.
 
-Ixa lets you define these relationships with `define_hierarchy!` and build them
-inline with `hierarchy!` (or programmatically with `add_node`), so you can
-answer questions like:
+Ixa lets you declare a hierarchy type with `define_hierarchy!` and populate its
+places at runtime with `add_node` and `add_parent`, so you can answer questions
+like:
 
 - Is Lincoln High inside Marion County or the Central Health District?
 - Which county does Lincoln High belong to?
 - What policy applies here if a zone inherits rules from its parent?
 - Which places sit inside a region that needs to close?
 
-## Creating a simple hierarchy
+## Declaring a hierarchy and adding nodes
 
-Declare a hierarchy with `define_hierarchy!`. Each place (or "node") can carry
-whatever information your model needs, such as a name or a policy value:
+Declare the hierarchy schema with `define_hierarchy!`. Each place (or "node")
+can carry whatever information your model needs, such as a name, code, or
+policy value:
 
 ```rust
 use ixa::prelude::*;
@@ -25,38 +26,31 @@ use ixa::prelude::*;
 define_hierarchy!(pub Region, data = String);
 
 let mut context = Context::new();
-hierarchy!(&mut context, Region {
-    indiana("Indiana".into()) {
-        marion("Marion County".into()) {
-            tract_1("Tract 1".into()),
-            tract_2("Tract 2".into()),
-        },
-        hamilton("Hamilton County".into()),
-    },
-});
+let indiana = context.add_node(Region, None, "Indiana".to_string());
+let marion = context.add_node(Region, Some(indiana), "Marion County".to_string());
+let tract_1 = context.add_node(Region, Some(marion), "Tract 1".to_string());
+let hamilton = context.add_node(Region, Some(indiana), "Hamilton County".to_string());
 
 assert!(context.hierarchy_contains(indiana, tract_1));
+assert!(!context.hierarchy_contains(hamilton, tract_1));
 assert_eq!(context.node_data(marion), "Marion County");
 ```
 
 `define_hierarchy!(pub Region, data = String)` creates the `Region` hierarchy
-and a matching ID type `RegionId`. `hierarchy!` expands to `add_node` calls and
-binds `indiana`, `marion`, `tract_1`, `tract_2`, and `hamilton` as local
-`RegionId` variables.
+marker and a matching ID type `RegionId`. `add_node` takes the level (the
+hierarchy marker itself when unleveled), the parent or parents (`None` for a
+root, `Some(parent)` for one parent, or `[parent_a, parent_b]` for multiple
+parents), and the node's data.
 
-If you do not need to store any data on each node, omit `, data = ...` and the
-`(...)` data expressions:
+If you do not need to store any data on each node, omit `, data = ...` and pass
+`()` to `add_node`:
 
 ```rust
 define_hierarchy!(pub Region);
 
 let mut context = Context::new();
-hierarchy!(&mut context, Region {
-    indiana {
-        marion { tract_1, tract_2 },
-        hamilton,
-    },
-});
+let indiana = context.add_node(Region, None, ());
+let marion = context.add_node(Region, Some(indiana), ());
 ```
 
 You can store any Rust type in `data` (text names, numbers, structs, schedules,
@@ -85,8 +79,8 @@ Declare levels directly inside `define_hierarchy!` using `{ Level1, Level2, ... 
 That generates a zero-sized entity struct `Zone` (with `ZoneId`), a `Copy`
 enum `ZoneLevel` (1 byte per node), and level constants `Zone::County`,
 `Zone::School`, and so on, so you do not need to define a separate `ZoneKind`
-enum or store it in your data struct. In `hierarchy!`, tag each node with
-`: Level` and pass multiple parents in brackets `[parent_1, parent_2]`:
+enum or store it in your data struct. Pass the level constant and any number of
+parents to `add_node`:
 
 ```rust
 struct ZoneData {
@@ -112,41 +106,14 @@ define_hierarchy!(pub Zone {
 }, data = ZoneData);
 
 let mut context = Context::new();
-hierarchy!(&mut context, Zone {
-    marion_county: County(ZoneData::named("Marion County")),
-    central_health: HealthZone(ZoneData::with_mask("Central Health District", 0.6)),
-    hamilton_county: County(ZoneData::named("Hamilton County")),
-
-    northside_district: SchoolDistrict(ZoneData::named("Northside District"))
-        [marion_county, central_health] {
-        lincoln_high: School(ZoneData::named("Lincoln High")),
-    },
-    riverview_district: SchoolDistrict(ZoneData::named("Riverview District"))
-        [central_health, hamilton_county] {
-        oakridge_middle: School(ZoneData::named("Oakridge Middle")),
-        maple_elementary: School(ZoneData::named("Maple Elementary")),
-    },
-});
-```
-
-Ixa checks both parent paths automatically, so `lincoln_high` counts as being
-inside `northside_district`, `marion_county`, and `central_health`.
-
-You can also combine nesting with extra parents in brackets: a node inside
-`marion_county { northside_district: SchoolDistrict [central_health] { ... } }`
-gets both `marion_county` (from nesting) and `central_health` (from brackets).
-
-When building nodes dynamically in loops rather than inline, call `add_node`
-directly with the level variant (or the hierarchy marker for unleveled
-hierarchies):
-
-```rust
 let marion_county = context.add_node(Zone::County, None, ZoneData::named("Marion County"));
 let central_health = context.add_node(
     Zone::HealthZone,
     None,
     ZoneData::with_mask("Central Health District", 0.6),
 );
+let hamilton_county = context.add_node(Zone::County, None, ZoneData::named("Hamilton County"));
+
 let northside_district = context.add_node(
     Zone::SchoolDistrict,
     [marion_county, central_health],
@@ -157,7 +124,99 @@ let lincoln_high = context.add_node(
     Some(northside_district),
     ZoneData::named("Lincoln High"),
 );
+
+let riverview_district = context.add_node(
+    Zone::SchoolDistrict,
+    [central_health, hamilton_county],
+    ZoneData::named("Riverview District"),
+);
+let oakridge_middle = context.add_node(
+    Zone::School,
+    Some(riverview_district),
+    ZoneData::named("Oakridge Middle"),
+);
+let maple_elementary = context.add_node(
+    Zone::School,
+    Some(riverview_district),
+    ZoneData::named("Maple Elementary"),
+);
 ```
+
+Ixa checks both parent paths automatically, so `lincoln_high` counts as being
+inside `northside_district`, `marion_county`, and `central_health`.
+
+## Loading regions from a CSV or config file
+
+In practice, regions usually come from a synthetic population table or a config
+file rather than hardcoded calls.
+
+### Line list with nested codes
+
+When reading a population file where each row carries region codes (such as
+state, county, and tract FIPS codes), you want to create each region once the
+first time you see its code and reuse that ID on every row after.
+
+`IdRegistry` handles that lookup during setup. Using `get_or_create_ref` borrows
+the string slice on hits and only allocates an owned `String` key the first time
+a code appears:
+
+```rust
+define_hierarchy!(pub Region { State, County, Tract }, data = String);
+
+let mut states: IdRegistry<String, RegionId> = IdRegistry::new();
+let mut counties: IdRegistry<String, RegionId> = IdRegistry::new();
+let mut tracts: IdRegistry<String, RegionId> = IdRegistry::new();
+
+for row in rows {
+    let state = states.get_or_create_ref(&mut context, &row.state_fips, |ctx| {
+        ctx.add_node(Region::State, None, row.state_fips.clone())
+    });
+    let county = counties.get_or_create_ref(&mut context, &row.county_fips, |ctx| {
+        ctx.add_node(Region::County, Some(state), row.county_fips.clone())
+    });
+    let tract = tracts.get_or_create_ref(&mut context, &row.tract_fips, |ctx| {
+        ctx.add_node(Region::Tract, Some(county), row.tract_fips.clone())
+    });
+    // Store `tract` on a person property or setting group data.
+}
+```
+
+### Separate node and parent tables (arbitrary order)
+
+When a config file lists places and parent relationships separately (or children
+can appear before parents), create every node with `None` parents in a first
+pass, then link them with `add_parent`:
+
+```rust
+let mut by_code: IdRegistry<String, ZoneId> = IdRegistry::new();
+
+for entry in config.zones {
+    let level = match entry.level.as_str() {
+        "county" => Zone::County,
+        "health_zone" => Zone::HealthZone,
+        "school_district" => Zone::SchoolDistrict,
+        "school" => Zone::School,
+        other => panic!("unknown zone level: {other}"),
+    };
+    let id = context.add_node(level, None, ZoneData::named(&entry.name));
+    by_code.insert(entry.code, id);
+}
+
+for link in config.parent_links {
+    let child = by_code.get(&link.child).expect("unknown child code");
+    let parent = by_code.get(&link.parent).expect("unknown parent code");
+    context.add_parent(child, parent); // idempotent; panics on cycles
+}
+```
+
+You can discard the `IdRegistry` once loading finishes, or keep it in a
+`Context` data plugin if policies later need to look up a region ID by its
+external code. `IdRegistry` also works for setting groups (for example, mapping
+a household ID string to a `SettingGroupId`).
+
+If your level taxonomy itself is only known at runtime (rather than fixed in
+`define_hierarchy!`), declare an unleveled hierarchy (`define_hierarchy!(pub Region, data = RegionData)`)
+and store the runtime level tag in `RegionData`.
 
 ## Asking questions about a hierarchy
 
@@ -227,40 +286,12 @@ define_settings!(pub Setting for Person {
 }, data = PlaceData);
 ```
 
-## Loading regions from a CSV or data file
-
-When reading a population file where regions are identified by codes (such as
-FIPS codes or zone names), you usually want to create each region once the first
-time you see its code and reuse that ID for every row after.
-
-`IdRegistry` handles that lookup for you during setup, and you can discard it
-once loading finishes:
-
-```rust
-define_hierarchy!(pub Region { State, County }, data = String);
-
-let mut regions: IdRegistry<(Option<RegionId>, String), RegionId> = IdRegistry::new();
-
-// Creates "18" the first time, then returns the same ID on later rows.
-let state = regions.get_or_create(&mut context, (None, "18".into()), |ctx| {
-    ctx.add_node(Region::State, None, "18".into())
-});
-let marion = regions.get_or_create(&mut context, (Some(state), "18097".into()), |ctx| {
-    ctx.add_node(Region::County, Some(state), "18097".into())
-});
-```
-
-`IdRegistry` works for setting groups too (for example, looking up a household
-ID by string key with `get_or_create_ref`), and supports `insert` / `contains_key`
-when kept in a `Context` data plugin.
-
 ## Quick reference
 
 | Macro or method | What it does |
 | --------------- | ------------ |
 | `define_hierarchy!(pub H [, data = T])` | Declares an unleveled hierarchy `H` and ID type `HId` |
 | `define_hierarchy!(pub H { L1, L2, ... } [, data = T])` | Declares a leveled hierarchy `H`, level enum `HLevel`, and ID type `HId` |
-| `hierarchy!(&mut ctx, H { ... })` | Builds a tree or DAG inline and binds each node's `HId` to a local variable |
 | `add_node(level, parents, data)` | Creates a node at `level` with no parent (`None`), one parent (`Some(p)`), or multiple parents (`[p1, p2]`) |
 | `add_parent(child, parent)` | Links an existing `parent` above an existing `child` (idempotent; panics on cycles) |
 | `node_level(node)` | Returns the level of `node` |

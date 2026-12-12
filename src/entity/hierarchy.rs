@@ -161,72 +161,6 @@ macro_rules! define_hierarchy {
     };
 }
 
-/// Inline builder macro for constructing a tree or DAG of hierarchy nodes and
-/// binding each node's [`EntityId`] to a local variable.
-///
-/// Each comma-separated entry has the shape:
-/// `name [: Level] [(data_expr)] [[extra_parent, ...]] [{ children... }]`
-///
-/// - Omit `: Level` for unleveled hierarchies (`define_hierarchy!(Region)`).
-/// - Omit `(data_expr)` when `data = ()`.
-/// - Nest children inside `{ ... }` to attach the enclosing node as a parent.
-/// - Add `[parent_a, parent_b]` to attach explicit parents (in addition to any
-///   enclosing parent).
-///
-/// ```
-/// use ixa::prelude::*;
-///
-/// define_hierarchy!(pub Zone {
-///     County,
-///     HealthZone,
-///     SchoolDistrict,
-///     School,
-/// }, data = String);
-///
-/// let mut context = Context::new();
-/// hierarchy!(&mut context, Zone {
-///     marion: County("Marion County".into()),
-///     central: HealthZone("Central Health".into()),
-///     northside: SchoolDistrict("Northside District".into()) [marion, central] {
-///         lincoln: School("Lincoln High".into()),
-///     },
-/// });
-///
-/// assert!(context.hierarchy_contains(marion, lincoln));
-/// assert!(context.hierarchy_contains(central, lincoln));
-/// assert_eq!(context.ancestor_at_level(lincoln, Zone::County), Some(marion));
-/// ```
-#[macro_export]
-macro_rules! hierarchy {
-    ($ctx:expr, $($h:ident)::+ { $($body:tt)* }) => {
-        $crate::hierarchy!(@nodes $ctx, [$($h)::+], []; $($body)*);
-    };
-    (@nodes $ctx:expr, $h:tt, $parent:tt;
-        $(
-            $var:ident
-            $(: $level:ident)?
-            $(($data:expr))?
-            $([$($extra:expr),* $(,)?])?
-            $({ $($children:tt)* })?
-        ),* $(,)?
-    ) => {
-        $(
-            let $var = $crate::entity::ContextHierarchyExt::add_node(
-                &mut *$ctx,
-                $crate::hierarchy!(@level $h $($level)?),
-                $crate::hierarchy!(@parents $parent [$($($extra),*)?]),
-                $crate::hierarchy!(@data $($data)?),
-            );
-            $( $crate::hierarchy!(@nodes $ctx, $h, [$var]; $($children)*); )?
-        )*
-    };
-    (@level [$($h:tt)+] $level:ident) => { $($h)+::$level };
-    (@level [$($h:tt)+]) => { $($h)+ };
-    (@parents [$($parent:expr)?] [$($extra:expr),*]) => { [$($parent,)? $($extra),*] };
-    (@data $data:expr) => { $data };
-    (@data) => { () };
-}
-
 const NO_PARENT: u32 = u32::MAX;
 
 /// Backing storage for one [`Hierarchy`], laid out as separate dense arrays so
@@ -865,21 +799,12 @@ mod tests {
     }
 
     define_hierarchy!(FlatRegion);
-    define_hierarchy!(NamedRegion, data = String);
     define_hierarchy!(LeveledUnit {
         County,
         HealthZone,
         District,
         School,
     });
-    mod nested {
-        define_hierarchy!(pub ScopedZone {
-            County,
-            HealthZone,
-            SchoolDistrict,
-            School,
-        }, data = String);
-    }
 
     #[test]
     fn leveled_hierarchy_levels_ancestors_and_zst_unleveled() {
@@ -927,77 +852,6 @@ mod tests {
             LeveledUnitLevel::School => "school",
         };
         assert_eq!(level_label, "district");
-    }
-
-    #[test]
-    fn hierarchy_macro_builds_trees_and_dags_with_and_without_levels_or_data() {
-        let mut context = Context::new();
-
-        // 1. Unleveled, unit data.
-        hierarchy!(&mut context, FlatRegion {
-            us {
-                indiana {
-                    marion,
-                    hamilton,
-                },
-                ohio,
-            },
-        });
-        assert!(context.hierarchy_contains(us, marion));
-        assert!(context.hierarchy_contains(indiana, hamilton));
-        assert!(!context.hierarchy_contains(ohio, marion));
-
-        // 2. Unleveled, with data, passing an `&mut Context` variable.
-        let ctx_ref = &mut context;
-        hierarchy!(ctx_ref, NamedRegion {
-            root("Root".into()) {
-                branch_a("A".into()) {
-                    leaf_1("Leaf 1".into()),
-                },
-                branch_b("B".into()),
-            },
-        });
-        assert_eq!(context.node_data(root), "Root");
-        assert_eq!(context.node_data(leaf_1), "Leaf 1");
-        assert!(context.hierarchy_contains(branch_a, leaf_1));
-        assert!(!context.hierarchy_contains(branch_b, leaf_1));
-
-        // 3. Leveled, unit data, top-level DAG parents.
-        hierarchy!(&mut context, LeveledUnit {
-            c1: County,
-            hz1: HealthZone,
-            d1: District [c1, hz1] {
-                s1: School,
-            },
-        });
-        assert_eq!(context.parents_of(d1), vec![c1, hz1]);
-        assert_eq!(context.ancestor_at_level(s1, LeveledUnit::County), Some(c1));
-        assert_eq!(
-            context.ancestor_at_level(s1, LeveledUnit::HealthZone),
-            Some(hz1)
-        );
-
-        // 4. Module-qualified leveled hierarchy with data + nested extra DAG parent.
-        hierarchy!(&mut context, nested::ScopedZone {
-            central_health: HealthZone("Central Health".into()),
-            marion_county: County("Marion County".into()) {
-                // Combines enclosing parent `marion_county` with extra parent `central_health`.
-                northside: SchoolDistrict("Northside".into()) [central_health] {
-                    lincoln: School("Lincoln High".into()),
-                },
-            },
-        });
-        assert_eq!(context.node_data(lincoln), "Lincoln High");
-        assert_eq!(
-            context.parents_of(northside),
-            vec![marion_county, central_health]
-        );
-        assert!(context.hierarchy_contains(marion_county, lincoln));
-        assert!(context.hierarchy_contains(central_health, lincoln));
-        assert_eq!(
-            context.ancestor_at_level(lincoln, nested::ScopedZone::HealthZone),
-            Some(central_health)
-        );
     }
 
     #[test]
