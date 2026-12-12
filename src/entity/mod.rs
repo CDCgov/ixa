@@ -53,7 +53,7 @@ pub(crate) mod value_change_counter;
 pub use context_extension::ContextEntitiesExt;
 pub use entity::*;
 pub use entity_set::EntitySetIterator;
-pub use hierarchy::{Ancestors, ContextHierarchyExt, Hierarchy, HierarchyLevel};
+pub use hierarchy::{Ancestors, ContextHierarchyExt, Hierarchy, HierarchyLevel, HierarchyNode};
 pub use index::PropertyIndexType;
 pub use query::EntityPropertyTuple;
 pub(crate) use query::QueryInternal;

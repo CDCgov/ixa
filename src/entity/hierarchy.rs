@@ -12,11 +12,14 @@
 //! properties.
 
 use std::collections::VecDeque;
+use std::fmt::{self, Debug};
+use std::hash::Hash;
 
 use smallvec::SmallVec;
 
+use crate::data_structures::id_registry::IdRegistry;
 use crate::entity::{ContextEntitiesExt, Entity, EntityId};
-use crate::{Context, ContextBase, HashMap, HashSet};
+use crate::{Context, ContextBase, HashMap, HashSet, IxaError};
 
 /// A declared entity-backed hierarchy created with
 /// [`define_hierarchy!`](crate::define_hierarchy).
@@ -27,6 +30,16 @@ pub trait Hierarchy: Entity + Copy {
 
     /// Per-node data stored with each node in this hierarchy (no `Copy` bound).
     type Data: 'static;
+
+    #[doc(hidden)]
+    fn default_level() -> Option<Self::Level> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn default_data() -> Option<Self::Data> {
+        None
+    }
 
     #[doc(hidden)]
     fn store<C: ContextBase>(context: &C) -> &HierarchyStore<Self>;
@@ -93,19 +106,32 @@ pub trait HierarchyLevel: Copy + Eq + 'static {
 #[macro_export]
 macro_rules! define_hierarchy {
     ($vis:vis $name:ident) => {
-        $crate::define_hierarchy!($vis $name, data = ());
+        $crate::define_hierarchy!(@unleveled $vis, $name, (), ::core::option::Option::Some(()));
     };
     ($vis:vis $name:ident, data = $data:ty) => {
+        $crate::define_hierarchy!(@unleveled $vis, $name, $data, ::core::option::Option::None);
+    };
+    ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }) => {
+        $crate::define_hierarchy!(
+            @leveled $vis, $name, { $first $(, $rest)* }, (), ::core::option::Option::Some(())
+        );
+    };
+    ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }, data = $data:ty) => {
+        $crate::define_hierarchy!(
+            @leveled $vis, $name, { $first $(, $rest)* }, $data, ::core::option::Option::None
+        );
+    };
+    (@unleveled $vis:vis, $name:ident, $data:ty, $default_data:expr) => {
         #[allow(unused)]
         #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
         $vis struct $name;
 
-        $crate::define_hierarchy!(@impl $vis, $name, $name, $data);
+        $crate::define_hierarchy!(@serde_unit $name);
+        $crate::define_hierarchy!(
+            @impl $vis, $name, $name, $data, ::core::option::Option::Some($name), $default_data
+        );
     };
-    ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }) => {
-        $crate::define_hierarchy!($vis $name { $first $(, $rest)* }, data = ());
-    };
-    ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }, data = $data:ty) => {
+    (@leveled $vis:vis, $name:ident, { $first:ident $(, $rest:ident)* }, $data:ty, $default_data:expr) => {
         #[allow(unused)]
         #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
         $vis struct $name;
@@ -118,16 +144,104 @@ macro_rules! define_hierarchy {
                 $($rest),*
             }
 
+            impl $crate::__private::serde::Serialize for [<$name Level>] {
+                fn serialize<S: $crate::__private::serde::Serializer>(
+                    &self,
+                    serializer: S,
+                ) -> ::core::result::Result<S::Ok, S::Error> {
+                    let name = match self {
+                        Self::$first => stringify!($first),
+                        $(Self::$rest => stringify!($rest),)*
+                    };
+                    serializer.serialize_str(name)
+                }
+            }
+
+            impl<'de> $crate::__private::serde::Deserialize<'de> for [<$name Level>] {
+                fn deserialize<D: $crate::__private::serde::Deserializer<'de>>(
+                    deserializer: D,
+                ) -> ::core::result::Result<Self, D::Error> {
+                    struct LevelVisitor;
+                    impl<'de> $crate::__private::serde::de::Visitor<'de> for LevelVisitor {
+                        type Value = [<$name Level>];
+
+                        fn expecting(
+                            &self,
+                            formatter: &mut ::core::fmt::Formatter<'_>,
+                        ) -> ::core::fmt::Result {
+                            formatter.write_str("a hierarchy level name")
+                        }
+
+                        fn visit_str<E: $crate::__private::serde::de::Error>(
+                            self,
+                            value: &str,
+                        ) -> ::core::result::Result<Self::Value, E> {
+                            const VARIANTS: &[&str] = &[stringify!($first), $(stringify!($rest)),*];
+                            match value {
+                                stringify!($first) => ::core::result::Result::Ok([<$name Level>]::$first),
+                                $(stringify!($rest) => ::core::result::Result::Ok([<$name Level>]::$rest),)*
+                                other => ::core::result::Result::Err(E::unknown_variant(other, VARIANTS)),
+                            }
+                        }
+                    }
+                    deserializer.deserialize_str(LevelVisitor)
+                }
+            }
+
             #[allow(non_upper_case_globals, unused)]
             impl $name {
                 pub const $first: [<$name Level>] = [<$name Level>]::$first;
                 $(pub const $rest: [<$name Level>] = [<$name Level>]::$rest;)*
             }
 
-            $crate::define_hierarchy!(@impl $vis, $name, [<$name Level>], $data);
+            $crate::define_hierarchy!(
+                @impl $vis, $name, [<$name Level>], $data, ::core::option::Option::None, $default_data
+            );
         }
     };
-    (@impl $vis:vis, $name:ident, $level:ty, $data:ty) => {
+    (@serde_unit $name:ident) => {
+        impl $crate::__private::serde::Serialize for $name {
+            fn serialize<S: $crate::__private::serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> ::core::result::Result<S::Ok, S::Error> {
+                serializer.serialize_str(stringify!($name))
+            }
+        }
+
+        impl<'de> $crate::__private::serde::Deserialize<'de> for $name {
+            fn deserialize<D: $crate::__private::serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> ::core::result::Result<Self, D::Error> {
+                struct MarkerVisitor;
+                impl<'de> $crate::__private::serde::de::Visitor<'de> for MarkerVisitor {
+                    type Value = $name;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut ::core::fmt::Formatter<'_>,
+                    ) -> ::core::fmt::Result {
+                        formatter.write_str(stringify!($name))
+                    }
+
+                    fn visit_str<E: $crate::__private::serde::de::Error>(
+                        self,
+                        value: &str,
+                    ) -> ::core::result::Result<Self::Value, E> {
+                        if value == stringify!($name) {
+                            ::core::result::Result::Ok($name)
+                        } else {
+                            ::core::result::Result::Err(
+                                E::unknown_variant(value, &[stringify!($name)]),
+                            )
+                        }
+                    }
+                }
+                deserializer.deserialize_str(MarkerVisitor)
+            }
+        }
+    };
+    (@impl $vis:vis, $name:ident, $level:ty, $data:ty, $default_level:expr, $default_data:expr) => {
         $crate::impl_entity!($vis, $name);
 
         $crate::paste::paste! {
@@ -145,6 +259,14 @@ macro_rules! define_hierarchy {
                 type Level = $level;
                 type Data = $data;
 
+                fn default_level() -> ::core::option::Option<Self::Level> {
+                    $default_level
+                }
+
+                fn default_data() -> ::core::option::Option<Self::Data> {
+                    $default_data
+                }
+
                 fn store<C: $crate::ContextBase>(
                     context: &C,
                 ) -> &$crate::entity::hierarchy::HierarchyStore<Self> {
@@ -159,6 +281,207 @@ macro_rules! define_hierarchy {
             }
         }
     };
+}
+
+/// Serializable node specification for loading a hierarchy from JSON, TOML, or
+/// another `serde` format via [`ContextHierarchyExt::load_hierarchy`].
+///
+/// Supports both nested trees (via `children`) and flat or overlapping DAGs
+/// (via `parents`, in any order). `K` defaults to `String` (suitable for names
+/// or string FIPS codes such as `"18097"`), or can be a typed key such as `u32`.
+///
+/// - `level` may be omitted for unleveled hierarchies and is required for
+///   leveled hierarchies.
+/// - `data` may be omitted when the hierarchy has default `()` data.
+///
+/// ```
+/// use ixa::prelude::*;
+///
+/// define_hierarchy!(pub Region { State, County }, data = String);
+///
+/// let json = r#"[
+///     {
+///         "id": "18",
+///         "level": "State",
+///         "data": "Indiana",
+///         "children": [
+///             { "id": "18097", "level": "County", "data": "Marion County" }
+///         ]
+///     }
+/// ]"#;
+///
+/// let nodes: Vec<HierarchyNode<Region>> = serde_json::from_str(json).unwrap();
+/// let mut context = Context::new();
+/// let regions = context.load_hierarchy(nodes).unwrap();
+///
+/// let indiana = regions.get("18").unwrap();
+/// let marion = regions.get("18097").unwrap();
+/// assert!(context.hierarchy_contains(indiana, marion));
+/// assert_eq!(context.node_data(marion), "Marion County");
+/// ```
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(bound(
+    serialize = "K: serde::Serialize, H::Level: serde::Serialize, H::Data: serde::Serialize",
+    deserialize = "K: serde::Deserialize<'de>, H::Level: serde::Deserialize<'de>, H::Data: serde::Deserialize<'de>",
+))]
+pub struct HierarchyNode<H: Hierarchy, K = String> {
+    pub id: K,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<H::Level>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<K>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<H::Data>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<HierarchyNode<H, K>>,
+}
+
+impl<H: Hierarchy, K> Debug for HierarchyNode<H, K>
+where
+    K: Debug,
+    H::Level: Debug,
+    H::Data: Debug,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HierarchyNode")
+            .field("id", &self.id)
+            .field("level", &self.level)
+            .field("parents", &self.parents)
+            .field("data", &self.data)
+            .field("children", &self.children)
+            .finish()
+    }
+}
+
+impl<H: Hierarchy, K> Clone for HierarchyNode<H, K>
+where
+    K: Clone,
+    H::Data: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            level: self.level,
+            parents: self.parents.clone(),
+            data: self.data.clone(),
+            children: self.children.clone(),
+        }
+    }
+}
+
+impl<H: Hierarchy, K> PartialEq for HierarchyNode<H, K>
+where
+    K: PartialEq,
+    H::Data: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.level == other.level
+            && self.parents == other.parents
+            && self.data == other.data
+            && self.children == other.children
+    }
+}
+
+impl<H: Hierarchy, K> Eq for HierarchyNode<H, K>
+where
+    K: Eq,
+    H::Data: Eq,
+{
+}
+
+struct PendingNode<H: Hierarchy, K> {
+    level: H::Level,
+    data: H::Data,
+    nested_parent: Option<usize>,
+    explicit_parents: Vec<K>,
+}
+
+fn format_key_for_index<K: Debug>(key_to_index: &HashMap<K, usize>, target: usize) -> String {
+    key_to_index
+        .iter()
+        .find(|&(_, &index)| index == target)
+        .map_or_else(|| format!("#{target}"), |(key, _)| format!("{key:?}"))
+}
+
+fn flatten_hierarchy_nodes<H, K>(
+    nodes: impl IntoIterator<Item = HierarchyNode<H, K>>,
+    nested_parent: Option<usize>,
+    key_to_index: &mut HashMap<K, usize>,
+    pending: &mut Vec<PendingNode<H, K>>,
+) -> Result<(), IxaError>
+where
+    H: Hierarchy,
+    K: Eq + Hash + Debug,
+{
+    for node in nodes {
+        if key_to_index.contains_key(&node.id) {
+            return Err(IxaError::InvalidHierarchy {
+                message: format!("duplicate node id {:?}", node.id),
+            });
+        }
+        let Some(level) = node.level.or_else(H::default_level) else {
+            return Err(IxaError::InvalidHierarchy {
+                message: format!("missing level for node {:?}", node.id),
+            });
+        };
+        let Some(data) = node.data.or_else(H::default_data) else {
+            return Err(IxaError::InvalidHierarchy {
+                message: format!("missing data for node {:?}", node.id),
+            });
+        };
+        let index = pending.len();
+        key_to_index.insert(node.id, index);
+        pending.push(PendingNode {
+            level,
+            data,
+            nested_parent,
+            explicit_parents: node.parents,
+        });
+        flatten_hierarchy_nodes(node.children, Some(index), key_to_index, pending)?;
+    }
+    Ok(())
+}
+
+fn check_hierarchy_acyclic<K: Debug>(
+    parents: &[SmallVec<[usize; 2]>],
+    key_to_index: &HashMap<K, usize>,
+) -> Result<(), IxaError> {
+    // 0 = unvisited, 1 = on current DFS path, 2 = finished.
+    let mut state = vec![0u8; parents.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..parents.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        stack.push((start, 0));
+        while let Some((node, next_parent)) = stack.last_mut() {
+            let node = *node;
+            if *next_parent < parents[node].len() {
+                let parent = parents[node][*next_parent];
+                *next_parent += 1;
+                if state[parent] == 1 {
+                    let child_label = format_key_for_index(key_to_index, node);
+                    let parent_label = format_key_for_index(key_to_index, parent);
+                    return Err(IxaError::InvalidHierarchy {
+                        message: format!(
+                            "cycle detected linking node {child_label} to parent {parent_label}"
+                        ),
+                    });
+                }
+                if state[parent] == 0 {
+                    state[parent] = 1;
+                    stack.push((parent, 0));
+                }
+            } else {
+                state[node] = 2;
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 const NO_PARENT: u32 = u32::MAX;
@@ -408,6 +731,72 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
             "adding {parent:?} as a parent of {child:?} would create a cycle"
         );
         store.add_parent_unchecked(child, parent);
+    }
+
+    /// Validate and load a collection of [`HierarchyNode`] definitions (for
+    /// example, deserialized from JSON or TOML), returning an [`IdRegistry`]
+    /// mapping each external key to its created [`EntityId`].
+    ///
+    /// Supports nested `children`, flat or out-of-order `parents`, and
+    /// multi-parent DAGs. All keys, levels, data, parent references, and
+    /// acyclicity are validated before mutating the context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IxaError::InvalidHierarchy`] if any node ID is duplicated, a
+    /// required `level` or `data` field is missing, a parent ID is unknown, or
+    /// the parent links form a cycle.
+    fn load_hierarchy<H, K>(
+        &mut self,
+        nodes: impl IntoIterator<Item = HierarchyNode<H, K>>,
+    ) -> Result<IdRegistry<K, EntityId<H>>, IxaError>
+    where
+        H: Hierarchy,
+        K: Eq + Hash + Debug,
+    {
+        let mut key_to_index = HashMap::default();
+        let mut pending = Vec::new();
+        flatten_hierarchy_nodes(nodes, None, &mut key_to_index, &mut pending)?;
+
+        let mut resolved_parents: Vec<SmallVec<[usize; 2]>> = Vec::with_capacity(pending.len());
+        for (child_index, entry) in pending.iter().enumerate() {
+            let mut parents = SmallVec::new();
+            if let Some(parent_index) = entry.nested_parent {
+                parents.push(parent_index);
+            }
+            for parent_key in &entry.explicit_parents {
+                let Some(&parent_index) = key_to_index.get(parent_key) else {
+                    let child_label = format_key_for_index(&key_to_index, child_index);
+                    return Err(IxaError::InvalidHierarchy {
+                        message: format!(
+                            "node {child_label} references unknown parent {parent_key:?}"
+                        ),
+                    });
+                };
+                if !parents.contains(&parent_index) {
+                    parents.push(parent_index);
+                }
+            }
+            resolved_parents.push(parents);
+        }
+
+        check_hierarchy_acyclic(&resolved_parents, &key_to_index)?;
+
+        let mut ids = Vec::with_capacity(pending.len());
+        for entry in pending {
+            ids.push(self.add_node(entry.level, None, entry.data));
+        }
+        for (child_index, parents) in resolved_parents.into_iter().enumerate() {
+            for parent_index in parents {
+                self.add_parent(ids[child_index], ids[parent_index]);
+            }
+        }
+
+        let mut registry = IdRegistry::with_capacity(key_to_index.len());
+        for (key, index) in key_to_index {
+            registry.insert(key, ids[index]);
+        }
+        Ok(registry)
     }
 
     /// The level of `node` (for unleveled hierarchies, returns the hierarchy
@@ -902,5 +1291,187 @@ mod tests {
         let mut context = Context::new();
         let a = context.add_node(FlatRegion, None, ());
         context.add_parent(a, a);
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct ZoneMeta {
+        name: String,
+        #[serde(default)]
+        mask_factor: Option<f64>,
+    }
+
+    define_hierarchy!(
+        FipsRegion {
+            State,
+            County,
+            Tract
+        },
+        data = String
+    );
+    define_hierarchy!(
+        ConfigZone {
+            County,
+            HealthZone,
+            SchoolDistrict,
+            School,
+        },
+        data = ZoneMeta
+    );
+
+    #[test]
+    fn load_hierarchy_from_json_nested_fips_tree() {
+        let json = r#"[
+            {
+                "id": "01",
+                "level": "State",
+                "data": "Alabama",
+                "children": [
+                    {
+                        "id": "01001",
+                        "level": "County",
+                        "data": "Autauga County",
+                        "children": [
+                            { "id": "01001020100", "level": "Tract", "data": "Tract 201" }
+                        ]
+                    }
+                ]
+            }
+        ]"#;
+
+        let nodes: Vec<HierarchyNode<FipsRegion>> = serde_json::from_str(json).unwrap();
+        let mut context = Context::new();
+        let regions = context.load_hierarchy(nodes).unwrap();
+
+        let state = regions.get("01").unwrap();
+        let county = regions.get("01001").unwrap();
+        let tract = regions.get("01001020100").unwrap();
+        assert_eq!(context.node_level(county), FipsRegion::County);
+        assert_eq!(context.node_data(county), "Autauga County");
+        assert!(context.hierarchy_contains(state, tract));
+        assert_eq!(
+            context.ancestor_at_level(tract, FipsRegion::State),
+            Some(state)
+        );
+    }
+
+    #[test]
+    fn load_hierarchy_from_toml_out_of_order_dag_and_nested_children() {
+        #[derive(serde::Deserialize)]
+        struct Config {
+            zones: Vec<HierarchyNode<ConfigZone>>,
+        }
+
+        // School appears before its parents, and district spans two overlapping parents.
+        let toml_text = r#"
+            [[zones]]
+            id = "lincoln"
+            level = "School"
+            parents = ["northside"]
+            data = { name = "Lincoln High" }
+
+            [[zones]]
+            id = "northside"
+            level = "SchoolDistrict"
+            parents = ["marion", "central_health"]
+            data = { name = "Northside District" }
+
+            [[zones]]
+            id = "marion"
+            level = "County"
+            data = { name = "Marion County" }
+
+            [[zones]]
+            id = "central_health"
+            level = "HealthZone"
+            data = { name = "Central Health District", mask_factor = 0.6 }
+        "#;
+
+        let config: Config = toml::from_str(toml_text).unwrap();
+        let mut context = Context::new();
+        let zones = context.load_hierarchy(config.zones).unwrap();
+
+        let marion = zones.get("marion").unwrap();
+        let central = zones.get("central_health").unwrap();
+        let lincoln = zones.get("lincoln").unwrap();
+        assert!(context.hierarchy_contains(marion, lincoln));
+        assert!(context.hierarchy_contains(central, lincoln));
+        assert_eq!(
+            context.ancestor_at_level(lincoln, ConfigZone::HealthZone),
+            Some(central)
+        );
+        assert_eq!(context.node_data(central).mask_factor, Some(0.6));
+    }
+
+    #[test]
+    fn load_hierarchy_omits_optional_level_and_data_and_supports_typed_keys() {
+        // Unleveled + unit data: omit both `level` and `data`, use u32 keys.
+        let json = r#"[
+            {
+                "id": 18,
+                "children": [
+                    { "id": 18097 },
+                    { "id": 18057 }
+                ]
+            }
+        ]"#;
+
+        let nodes: Vec<HierarchyNode<FlatRegion, u32>> = serde_json::from_str(json).unwrap();
+        let mut context = Context::new();
+        let regions = context.load_hierarchy(nodes).unwrap();
+
+        let indiana = regions.get(&18).unwrap();
+        let marion = regions.get(&18097).unwrap();
+        let hamilton = regions.get(&18057).unwrap();
+        assert!(context.hierarchy_contains(indiana, marion));
+        assert!(context.hierarchy_contains(indiana, hamilton));
+        assert!(!context.hierarchy_contains(marion, hamilton));
+    }
+
+    #[test]
+    fn load_hierarchy_validates_and_leaves_context_unchanged_on_error() {
+        let cases = [
+            // Duplicate ID
+            (
+                r#"[
+                    { "id": "a", "level": "State", "data": "A" },
+                    { "id": "a", "level": "State", "data": "A2" }
+                ]"#,
+                "duplicate node id",
+            ),
+            // Missing level on leveled hierarchy
+            (r#"[{ "id": "a", "data": "A" }]"#, "missing level"),
+            // Missing data on hierarchy with custom data
+            (r#"[{ "id": "a", "level": "State" }]"#, "missing data"),
+            // Unknown parent reference
+            (
+                r#"[{ "id": "a", "level": "County", "parents": ["missing"], "data": "A" }]"#,
+                "unknown parent",
+            ),
+            // Self-cycle
+            (
+                r#"[{ "id": "a", "level": "State", "parents": ["a"], "data": "A" }]"#,
+                "cycle detected",
+            ),
+            // Multi-node cycle
+            (
+                r#"[
+                    { "id": "a", "level": "State", "parents": ["c"], "data": "A" },
+                    { "id": "b", "level": "County", "parents": ["a"], "data": "B" },
+                    { "id": "c", "level": "Tract", "parents": ["b"], "data": "C" }
+                ]"#,
+                "cycle detected",
+            ),
+        ];
+
+        for (json, expected_fragment) in cases {
+            let nodes: Vec<HierarchyNode<FipsRegion>> = serde_json::from_str(json).unwrap();
+            let mut context = Context::new();
+            let err = context.load_hierarchy(nodes).unwrap_err();
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "expected error containing {expected_fragment:?}, got {err}"
+            );
+            assert_eq!(context.query_entity_count(FipsRegion), 0);
+        }
     }
 }

@@ -9,6 +9,7 @@ use crate::HashMap;
 /// zone IDs, or household IDs from a CSV line list) to compact typed IDs
 /// (`EntityId<E>`, `SettingGroupId<S>`, etc.). Drop it after population
 /// loading or keep it in a data plugin if lookups are needed later.
+#[derive(Debug, Clone)]
 pub struct IdRegistry<K, V> {
     map: HashMap<K, V>,
 }
