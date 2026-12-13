@@ -1,4 +1,4 @@
-# ADR-0003: Maintain property indexes eagerly without `RefCell`
+# ADR-0005: Maintain property indexes eagerly without `RefCell`
 
 | Field | Value |
 | --- | --- |
@@ -7,7 +7,6 @@
 | Status | Accepted |
 | GitHub issue | [#769](https://github.com/CDCgov/ixa/issues/769) |
 | Pull request | [#799](https://github.com/CDCgov/ixa/pull/799) |
-| Feature branch | `RobertJacobsonCDC_remove_refcell_for_index` |
 
 ## Summary
 
@@ -17,18 +16,18 @@ Index reads returned ordinary shared references, index writes required mutable
 references, and an enabled index was intended to be current before it could be
 read.
 
-The decision simplified query borrows and index ownership, consolidated index
-updates with entity and property writes, and produced a small, consistent
-performance improvement in local benchmarks. At adoption, it also accepted two
-narrow uses of `unsafe` to reconcile mutable access to a property store with
-immutable context access needed to compute derived values. A later refactor
+The decision simplified query borrows and index ownership, moved index updates
+into the code that writes entities and properties, and produced a small,
+consistent performance improvement in local benchmarks. At adoption, it also
+accepted two narrow uses of `unsafe` to reconcile mutable access to a property
+store with immutable context access needed to compute derived values. A later refactor
 removed those uses without reversing the eager-maintenance decision.
 
 ## Context
 
 Ixa's initial entity indexes were lazy. `PropertyIndex` stored `FullIndex` and
 `ValueCountIndex` values inside `RefCell`, allowing query paths with only
-`&amp;Context` to notice that an index lagged behind the population and mutate it
+`&Context` to notice that an index lagged behind the population and mutate it
 before reading. Each index tracked a population watermark so it could process
 only entities added since its previous use.
 
@@ -39,17 +38,18 @@ only slightly, faster. Performance alone was not considered sufficient reason
 for the change.
 
 Interior mutability also affected the query-result types introduced in
-[ADR-0002](0002-represent-query-results-with-entity-set.md). An indexed source
-had to carry a `Ref&lt;IndexSet&lt;T&gt;&gt;` borrow guard instead of an ordinary
-`&amp;IndexSet&lt;T&gt;`. This complicated reference types throughout `EntitySet` and
+[ADR-0003](0003-represent-query-results-with-entity-set.md). An indexed source
+had to carry a `Ref\<IndexSet\<T>>` borrow guard instead of an ordinary
+`&IndexSet\<T>`. This complicated reference types throughout `EntitySet` and
 `EntitySetIterator` and prevented straightforward cloning of structures that
-contained those sources.
+contained those sources (PR #786).
 
 Lazy catch-up spread index maintenance across query lookup, entity creation,
-property storage, and partial property-change events. Index APIs accepted a
-`Context` solely so a read could perform hidden mutation, and `RefCell`
-enforced borrow compatibility at runtime rather than through normal mutable
-references.
+property storage, and partial property-change events (event objects that
+record a property's previous value before a write and are emitted after it).
+Index APIs accepted a `Context` solely so a read could perform hidden mutation,
+and `RefCell` enforced borrow compatibility at runtime rather than through
+normal mutable references.
 
 ## Decision
 
@@ -57,8 +57,8 @@ Ixa adopted eager maintenance for every enabled property index and removed
 `RefCell` from `PropertyIndex`:
 
 - `FullIndex` and `ValueCountIndex` were stored directly in the enum.
-- Read operations took `&amp;self` and returned plain references or counts.
-- Operations that inserted or removed entity IDs took `&amp;mut self`.
+- Read operations took `&self` and returned plain references or counts.
+- Operations that inserted or removed entity IDs took `&mut self`.
 - Query-time index lookup stopped performing catch-up and no longer accepted a
   context parameter for that purpose.
 
@@ -74,8 +74,8 @@ boundaries:
    emission removed each entity ID from its old index bucket, inserted it into
    the new bucket, and emitted the corresponding property-change event.
 
-The March implementation retained population watermarks as its mechanism for
-catching up indexes during index creation and entity creation. The invariant
+The implementation adopted in PR #799 retained population watermarks as its
+mechanism for catching up indexes during index creation and entity creation. The invariant
 changed from "a query catches up an index before reading it" to "mutation paths
 keep an enabled index current before any query can observe it."
 
@@ -89,14 +89,16 @@ immutable context reference:
 - `ContextEntitiesExt::index_property`, when building an index for an existing
   population.
 
-Derived properties required `P::compute_derived(&amp;Context, entity_id)`, while the
+Derived properties required `P::compute_derived(&Context, entity_id)`, while the
 index being populated was reached through a mutable borrow of the context's
 property store. Rust could express disjoint borrows of fields locally, but the
 abstraction crossed method boundaries that appeared to borrow the whole
 context. The adopted implementation used a raw context pointer to create a
 shared reference during these two calls. The intended aliasing boundary was
 narrow: the shared reference was for property reads and derived computation,
-while the mutable reference was used only for index internals.
+while the mutable reference was used only for index internals. Removing the
+`unsafe` entirely required a more intrusive refactor, which was deferred (see
+Alternatives considered).
 
 ## Rationale
 
@@ -127,20 +129,20 @@ complex ownership model.
   checks or query-time writes.
 - Entity creation and property changes paid index-maintenance costs immediately,
   even if the affected index was never queried afterward.
-- Query and set-expression code used `&amp;IndexSet&lt;T&gt;` rather than
-  `Ref&lt;IndexSet&lt;T&gt;&gt;`, simplifying lifetimes and enabling later clone support.
+- Query and set-expression code used `&IndexSet\<T>` rather than
+  `Ref\<IndexSet\<T>>`, simplifying lifetimes and enabling later clone support.
 - Index consistency depended on every relevant mutation path performing its
   eager update. This made the invariant clearer, but omissions became
   correctness bugs rather than deferred work a query could repair.
-- The March implementation accepted narrowly scoped `unsafe` code and retained
-  watermark-based catch-up, adding a safety and maintenance obligation.
+- The adopted implementation accepted narrowly scoped `unsafe` code and
+  retained watermark-based catch-up, adding a safety and maintenance obligation.
 
 One such omission existed at adoption: `index_property_counts` enabled a
 value-count index without backfilling entities already in the context. PR #1007
 fixed that gap on 2026-07-16 by eagerly populating the value-count index when it
 was enabled.
 
-[ADR-0010](0010-replace-index-watermarks-with-eager-dispatch.md) subsequently
+[ADR-0014](0014-replace-index-watermarks-with-eager-dispatch.md) subsequently
 replaced the watermark and raw-pointer mechanism. Indexes were built while
 detached and installed only after successful population; registered
 type-specific dispatchers updated enabled indexes for new entities. This
@@ -171,13 +173,8 @@ refactor.
 
 - [Issue #769: Evaluate eager vs. lazy indexing strategy](https://github.com/CDCgov/ixa/issues/769)
 - [PR #799: Remove `RefCell` from indexes](https://github.com/CDCgov/ixa/pull/799)
-- [Feature-branch commit `14d525b`](https://github.com/CDCgov/ixa/commit/14d525b277bcce7284fb3553b5c233804c97b0e6)
-- [Adopted commit `45a1090`](https://github.com/CDCgov/ixa/commit/45a10907391173ba67c724367cc3fa9b8f81851e)
+- [PR #786: `EntitySet` and `EntitySetIterator`](https://github.com/CDCgov/ixa/pull/786)
 - [PR #837: Add clone support for `EntitySet`](https://github.com/CDCgov/ixa/pull/837)
 - [PR #1007: Eagerly compute property value-count indexes](https://github.com/CDCgov/ixa/pull/1007)
-- [ADR-0010: Replace index watermarks with eager new-entity dispatch](0010-replace-index-watermarks-with-eager-dispatch.md)
+- [ADR-0014: Replace index watermarks with eager new-entity dispatch](0014-replace-index-watermarks-with-eager-dispatch.md)
 - [PR #1009: Refactor `add_entity` and index maintenance](https://github.com/CDCgov/ixa/pull/1009)
-
-The retained feature-branch commit and the adopted `main` commit contain the
-same index refactor. Their complete trees differ because unrelated global
-property changes reached `main` before PR #799 merged.

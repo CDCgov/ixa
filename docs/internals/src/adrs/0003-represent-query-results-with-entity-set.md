@@ -1,4 +1,4 @@
-# ADR-0002: Represent query results with `EntitySet`
+# ADR-0003: Represent query results with `EntitySet`
 
 | Field | Value |
 | --- | --- |
@@ -7,12 +7,11 @@
 | Status | Accepted |
 | GitHub issue | [#746](https://github.com/CDCgov/ixa/issues/746) |
 | Pull requests | [#745](https://github.com/CDCgov/ixa/pull/745), [#786](https://github.com/CDCgov/ixa/pull/786) |
-| Feature branches | `RobertJacobsonCDC_746_entity_set`; precursor `RobertJacobsonCDC_v2.0.0_rename_query_result_iterator` |
 
 ## Summary
 
-Ixa made `EntitySet&lt;E&gt;` the public representation of reusable entity-query
-results and retained `EntitySetIterator&lt;E&gt;` as the streaming execution form.
+Ixa made `EntitySet\<E>` the public representation of reusable entity-query
+results and retained `EntitySetIterator\<E>` as the streaming execution form.
 An `EntitySet` represented a lazy set expression over entity IDs rather than an
 eagerly materialized collection. It supported membership tests, iteration, and
 composition through union, intersection, and difference while hiding whether
@@ -34,7 +33,7 @@ provide the same callback-shaped API.
 The underlying query sources were already broader than queries themselves.
 Population ranges, index buckets, and property-backed sources all had set-like
 semantics: they could test membership and iterate unique entity IDs. The
-February 9 precursor change moved these types into the `entity_set` module and
+precursor change in PR #745 moved these types into the `entity_set` module and
 renamed `QueryResultIterator` to `EntitySetIterator`, but it did not yet provide
 a public set value or set algebra.
 
@@ -50,7 +49,7 @@ The desired public abstraction needed to:
 
 ## Decision
 
-Ixa introduced `EntitySet&lt;'a, E&gt;` as an opaque public set-expression type. Its
+Ixa introduced `EntitySet\<'a, E>` as an opaque public set-expression type. Its
 internal expression tree could contain source leaves and union, intersection,
 and difference nodes. Construction applied simple algebraic reductions and
 ordered operands using size and cost estimates; evaluation remained lazy.
@@ -59,7 +58,10 @@ ordered operands using size and cost estimates; evaluation remained lazy.
 membership with `contains`, consume the set through `IntoIterator`, compose it
 with other sets, or materialize entity IDs explicitly with `to_owned_vec`.
 `with_query_results` passed an `EntitySet` to its callback instead of exposing
-an `IndexSet`.
+an `IndexSet`. The method was kept because it gave callers an explicit scope
+for the lifetime of the result, during which the context could not be mutated.
+Changing the callback's argument type was technically a breaking change, but
+existing client code could remain largely unchanged in practice.
 
 `EntitySetIterator` remained a distinct public streaming form.
 `query_result_iterator` constructed it directly so common query and sampling
@@ -76,15 +78,21 @@ At adoption, an `EntitySet` could borrow an index set through the context.
 Consequently its lifetime was tied to an immutable context borrow, so the
 context could not be mutated while the set or its iterator remained live.
 Set-algebra operations and iteration consumed the set, and neither
-`EntitySet` nor `EntitySetIterator` was cloneable. Callers that needed owned
-results across later context mutation could collect the entity IDs.
+`EntitySet` nor `EntitySetIterator` was cloneable. An index-backed source held
+a `Ref\<IndexSet\<_>>` borrow guard from a `RefCell`, which could be neither
+copied nor cloned, and once the set was returned the `RefCell` was no longer
+available to produce another reference. Lifting this limit would have required
+either a major rearchitecture or `unsafe`. Callers that needed owned results
+across later context mutation could collect the entity IDs.
 
 ## Rationale
 
 A public set abstraction expressed the semantics of a query result more
 directly than an iterator alone. It allowed callers to combine independently
 constructed results without forcing immediate execution, while keeping
-membership tests and indexed traversal efficient.
+membership tests and indexed traversal efficient. The type was also intended to
+be more general than queries: a shared abstraction for sets of entities that
+other subsystems could reuse instead of defining their own set wrappers.
 
 Keeping representation and execution separate also created an optimization
 boundary. Query construction could form and simplify a set expression, while
@@ -93,12 +101,16 @@ the query syntax or exposing index internals. More sophisticated expression
 compilation, such as decision-diagram-based membership evaluation, remained a
 possible later optimization rather than a requirement of the initial design.
 
-The accompanying benchmarks showed that this abstraction could be introduced
-without a broad performance penalty. Most measured cases stayed close to the
-previous implementation, while some paths improved substantially, especially
-`with_query_results` over multiple individually indexed properties. A few
-counting and sampling cases regressed modestly; the design therefore retained
-the direct iterator construction path and explicit hot-path specializations.
+The accompanying local benchmarks,
+[posted on PR #786](https://github.com/CDCgov/ixa/pull/786#issuecomment-3931344892),
+showed that this abstraction could be introduced without a broad performance
+penalty. Of the 48 benchmarks compared, about half stayed within 2% of the
+previous implementation, and the rest were split evenly between faster and
+slower. The largest gains were about 36× for `with_query_results` over multiple
+individually indexed properties and about 1.8× for whole-population sampling.
+The regressions, mostly in counting, querying, and sampling, were about 3–9%;
+the design therefore retained the direct iterator construction path and
+explicit hot-path specializations.
 
 ## Consequences
 
@@ -115,7 +127,8 @@ the direct iterator construction path and explicit hot-path specializations.
   an owned vector.
 - Consuming operations and the lack of cloning made repeated use less
   convenient at adoption; callers could rerun a cheap query or materialize its
-  results.
+  results. [ADR-0005](0005-maintain-property-indexes-eagerly.md) later removed
+  the `RefCell` behind this limit, which made clone support possible.
 - Lazy expression execution added internal complexity and required specialized
   paths to protect performance-sensitive iteration, counting, and sampling.
 
@@ -153,9 +166,7 @@ option without depending on it.
 ## References
 
 - [ADR-0001: Adopt a typed entity and property architecture](0001-adopt-typed-entity-property-architecture.md)
-- [ADR-0003: Maintain property indexes eagerly without `RefCell`](0003-maintain-property-indexes-eagerly.md)
+- [ADR-0005: Maintain property indexes eagerly without `RefCell`](0005-maintain-property-indexes-eagerly.md)
 - [Issue #746: `EntitySet` and `EntitySetIterator`](https://github.com/CDCgov/ixa/issues/746)
-- [PR #745: Refactor query result types into the `entity_set` module](https://github.com/CDCgov/ixa/pull/745)
-- [Commit `68b0f2c`: precursor module and type rename](https://github.com/CDCgov/ixa/commit/68b0f2cca26902ee38b887b0f860b99157c9d114)
-- [PR #786: Introduce `EntitySet` and rewrite `EntitySetIterator`](https://github.com/CDCgov/ixa/pull/786)
-- [Commit `a120994`: adopted implementation](https://github.com/CDCgov/ixa/commit/a120994ed9acd94765414d9482aa76a6069631e4)
+- [PR #745: Rename `QueryResultIterator` to `EntitySetIterator`](https://github.com/CDCgov/ixa/pull/745)
+- [PR #786: `EntitySet` and `EntitySetIterator`](https://github.com/CDCgov/ixa/pull/786)

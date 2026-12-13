@@ -1,4 +1,4 @@
-# ADR-0005: Key indexes by concrete property values
+# ADR-0009: Key indexes by concrete property values
 
 | Field | Value |
 | --- | --- |
@@ -7,7 +7,6 @@
 | Status | Accepted |
 | GitHub issue | [#909](https://github.com/CDCgov/ixa/issues/909) |
 | Pull request | [#937](https://github.com/CDCgov/ixa/pull/937) |
-| Feature branch | `RobertJacobsonCDC_remove_shared_indexes` |
 
 ## Summary
 
@@ -24,7 +23,7 @@ making canonical values part of the property or index model.
 
 ## Context
 
-`Property&lt;E&gt;` previously had an associated `CanonicalValue` type together with
+`Property\<E>` previously had an associated `CanonicalValue` type together with
 `make_canonical`, `make_uncanonical`, and
 `canonical_from_sorted_query_parts`. Ordinary properties normally used
 themselves as their canonical type. The public API also allowed a property to
@@ -37,8 +36,8 @@ to a name-sorted canonical tuple so an index lookup had one common key
 representation. Supporting procedural macros generated the sorted tuple type
 and the reorder and inverse-reorder functions.
 
-The preceding change on the same feature branch,
-[ADR-0004](0004-give-properties-concrete-index-ownership.md), had already
+The preceding change in the same PR,
+[ADR-0008](0008-give-properties-concrete-index-ownership.md), had already
 stopped equivalent multi-properties from sharing index ownership. Each
 concrete property owned its own index, while a runtime registry selected one
 representative multi-property for an unordered component set. Canonical values
@@ -47,14 +46,16 @@ additional key type and conversion layer within each concrete index.
 
 The general canonical-value feature had no known use in the workspace outside
 documentation, tests, benchmarks, and the multi-property implementation.
-Meanwhile, its name-based multi-property ordering forced
-`define_multi_property!` to reject component type aliases, because a source
-alias name could differ from the underlying property's registered name.
+Meanwhile, its name-based multi-property ordering mishandled component type
+aliases, because a source alias name could differ from the underlying
+property's registered name: queries over an indexed multi-property could
+silently return no results (issue #843). PR #852 had therefore made
+`define_multi_property!` reject aliases.
 
-This decision was the middle of three deliberately sequenced changes on
-`RobertJacobsonCDC_remove_shared_indexes`: remove shared index ownership, remove
+This decision was the middle of three deliberately sequenced changes in
+PR #937: remove shared index ownership, remove
 canonical values, then
-[restrict `Eq + Hash` to indexable properties](0006-restrict-eq-hash-to-indexable-properties.md).
+[restrict `Eq + Hash` to indexable properties](0010-restrict-eq-hash-to-indexable-properties.md).
 The three changes merged together in PR #937, but each addressed a distinct
 architectural constraint.
 
@@ -62,17 +63,17 @@ architectural constraint.
 
 Ixa made the concrete property value the index key:
 
-- `FullIndex&lt;E, P&gt;` stored `HashMap&lt;P, IndexSet&lt;EntityId&lt;E&gt;&gt;&gt;`.
-- `ValueCountIndex&lt;E, P&gt;` stored `HashMap&lt;P, usize&gt;`.
+- `FullIndex\<E, P>` stored `HashMap\<P, IndexSet\<EntityId\<E>>>`.
+- `ValueCountIndex\<E, P>` stored `HashMap\<P, usize>`.
 - Index creation, lookup, insertion, removal, and property-change maintenance
-  accepted `&amp;P` directly.
+  accepted `&P` directly.
 - `Property::CanonicalValue`, `make_canonical`, `make_uncanonical`, and
   `canonical_from_sorted_query_parts` were removed.
 - The corresponding public macro options and the procedural macros that
   generated canonical tuple types and reorder functions were removed.
 
-`Property&lt;E&gt;` instead provided
-`value_from_query_parts(parts: &amp;[&amp;dyn Any]) -&gt; Option&lt;Self&gt;`. For an ordinary
+`Property\<E>` instead provided
+`value_from_query_parts(parts: &[&dyn Any]) -> Option\<Self>`. For an ordinary
 property, this downcast the single query part to `Self`. For a multi-property,
 generated code:
 
@@ -83,9 +84,12 @@ generated code:
 4. constructed the concrete tuple value `P` used by the index.
 
 Tuple-query implementations used the same component `TypeId` ordering as the
-multi-property registry. Equivalent multi-properties retained distinct
-concrete property identities; equivalence was represented only by the registry
-that routed an unordered component set to its representative property.
+multi-property registry. A multi-property's `Property::type_id()` became its
+own `TypeId` instead of the `TypeId` of the shared name-sorted tuple, so
+equivalent multi-properties no longer shared a logical type ID. Registration
+recorded each equivalent type's ID against the representative, and equivalence
+was represented only by the registry that routed an unordered component set to
+its representative property.
 
 Because routing and reconstruction depended on the underlying component types
 rather than their source-level spelling, `define_multi_property!` allowed type
@@ -93,7 +97,7 @@ aliases again.
 
 The global `Property: Eq + Hash` requirement was intentionally retained during
 this step because indexes were now hash maps keyed by `P`. The immediately
-following branch change introduced the narrower `IndexableProperty` bound; that
+following change introduced the narrower `IndexableProperty` bound; that
 was a separate decision.
 
 ## Rationale
@@ -133,15 +137,15 @@ property.
 - Equivalent multi-properties had distinct concrete `Property::type_id()`
   values; the registry, rather than a shared canonical tuple identity,
   represented their query equivalence.
-- Removing canonical values made it possible for the next branch step to place
+- Removing canonical values made it possible for the next step to place
   `Eq + Hash` requirements only on properties that were actually indexed.
 
-The `a1c7d51` branch commit temporarily added a hash of logically equivalent
-query values to support structural comparison of property-backed
-`EntitySet`s. The immediately following `Eq + Hash` cleanup replaced that hash
-with comparison through `value_from_query_parts`. Thus the hash helper was not
-part of the final tree merged by PR #937, while direct index keys and
-TypeId-based reconstruction were.
+Property-backed `EntitySet` sources had been compared by a hash of the
+canonical value, so removing canonical values would have broken that
+comparison. As a stopgap between implementation steps, this change added a hash
+of the query value computed in component `TypeId` order. The following change
+replaced that hash with comparison through `value_from_query_parts`; see
+[ADR-0010](0010-restrict-eq-hash-to-indexable-properties.md).
 
 ## Alternatives considered
 
@@ -172,20 +176,16 @@ registry's existing type-based lookup.
 ### Combine this change with the property trait-bound split
 
 Direct `P` keys exposed exactly where `Eq + Hash` was required and made the
-follow-up possible. Combining both transformations in one branch commit would
+follow-up possible. Combining both transformations in one commit would
 have obscured whether failures came from key representation or trait-bound
 changes. The work was kept as consecutive commits even though both ultimately
 merged in PR #937.
 
 ## References
 
-- [Issue #909](https://github.com/CDCgov/ixa/issues/909)
-- [PR #937: Replace the universal property `Eq + Hash` constraint](https://github.com/CDCgov/ixa/pull/937)
-- [Commit `41bc5d3`: preceding removal of shared index ownership](https://github.com/CDCgov/ixa/commit/41bc5d3baf55ef92cd99c0a416c7f0124d4628c8)
-- [Commit `a1c7d51`: remove `Property::CanonicalValue` and supporting machinery](https://github.com/CDCgov/ixa/commit/a1c7d519807876a74f447cd7c1dcce12e27a0f5e)
-- [Commit `4e914d8`: following property trait-bound split](https://github.com/CDCgov/ixa/commit/4e914d8f32ea8adef979c8581a6a8a4a1fc0a325)
-- [Merged commit `7b59c16`](https://github.com/CDCgov/ixa/commit/7b59c16bbc8ffdbb0e3e63186652ffa3bace6f3d)
-
-The tree at the feature-branch tip `4e914d8` matches the merged tree at
-`7b59c16`. The branch commits provide the clearest traceability for the three
-decisions delivered together by PR #937.
+- [Issue #843: Type aliases break multi-property canonicalization](https://github.com/CDCgov/ixa/issues/843)
+- [PR #852: Reject type aliases in `define_multi_property!`](https://github.com/CDCgov/ixa/pull/852)
+- [Issue #909: Split Property/IndexableProperty](https://github.com/CDCgov/ixa/issues/909)
+- [PR #937: Replace universal `Property: Eq + Hash` constraint with `IndexableProperty`](https://github.com/CDCgov/ixa/pull/937)
+- [ADR-0008: Give each property concrete index ownership](0008-give-properties-concrete-index-ownership.md)
+- [ADR-0010: Restrict `Eq + Hash` to indexable properties](0010-restrict-eq-hash-to-indexable-properties.md)

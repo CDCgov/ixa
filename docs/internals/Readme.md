@@ -1,8 +1,8 @@
 # Ixa Internals
 
 This directory contains the developer-facing Ixa Internals mdBook. It includes
-historical architectural decision records and research artifacts alongside
-maintained developer guides.
+historical architectural decision records, including research records,
+alongside maintained developer guides.
 
 ## Prerequisites
 

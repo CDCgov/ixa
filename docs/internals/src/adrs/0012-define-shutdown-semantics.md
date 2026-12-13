@@ -1,13 +1,12 @@
-# ADR-0008: Define shutdown and shutdown-time plan semantics
+# ADR-0012: Define shutdown and shutdown-time plan semantics
 
 | Field | Value |
 | --- | --- |
 | Decision date | 2026-07-07 (merge of PR #976) |
 | Recorded | 2026-07-29 |
 | Status | Accepted |
-| GitHub issue | [#926](https://github.com/CDCgov/ixa/issues/926) (inferred from the feature-branch name) |
+| GitHub issue | [#926](https://github.com/CDCgov/ixa/issues/926) |
 | Pull request | [#976](https://github.com/CDCgov/ixa/pull/976) |
-| Feature branch | `RobertJacobsonCDC_926_shutdown_semantics` |
 
 ## Summary
 
@@ -21,7 +20,7 @@ The event loop and public single-step operation were defined by the same
 private shutdown state machine. Regular and shutdown-time plans were held by
 one `PlanQueue`, with shared plan identifiers and cancellation, but
 shutdown-time plans had no numeric simulation time and formed a final,
-one-way phase of an execution pass.
+one-way phase of an execution pass (one call to `execute()`).
 
 ## Context
 
@@ -35,8 +34,9 @@ normal shutdown and an immediate abort.
 
 That behavior could leave callbacks queued by the plan that requested shutdown
 and could skip other regular plans scheduled for the same simulation time.
-Ixa also needed a way to register ordered work that would run after the regular
-timeline completed, whether completion was natural or explicitly requested.
+Ixa also needed a way to register ordered work, such as finalizing reports or
+taking an end-of-run snapshot, that would run after the regular timeline
+completed, whether completion was natural or explicitly requested.
 
 Normal shutdown could not simply pop the next regular plan and decide
 afterward whether to run it. A future plan had to remain scheduled so a later
@@ -72,8 +72,8 @@ with them.
 `Context::abort()` provided the former immediate-stop behavior. An abort
 requested while `execute()` was running stopped that event loop before another
 callback or plan was selected. The stopped state was then cleared, so queued
-work could continue in a later execution pass. An abort set before entering
-`execute()` likewise did not poison that later pass; `execute()` cleared the
+work could continue in a later execution pass. Likewise, an abort requested
+before `execute()` was called did not stop that call; `execute()` cleared the
 pre-existing stopped state on entry.
 
 Calling `shutdown()` after shutdown was already in progress did not change the
@@ -133,7 +133,10 @@ Distinguishing normal shutdown from abort allowed cleanup and same-time work to
 complete without removing the ability to stop a faulty or unwanted execution
 pass promptly. Defining normal shutdown in terms of the current simulation time
 avoided advancing the model merely to shut it down and preserved future work
-for an intentional later resume.
+for an intentional later resume. Draining all work at that time also kept
+models from depending on the arbitrary order of simultaneous plans: otherwise,
+whether a plan ran could depend on whether it was selected before or after the
+one that requested shutdown.
 
 A distinguished shutdown-time queue expressed lifecycle work directly.
 Encoding that work as a special numeric time would have exposed a sentinel
@@ -175,11 +178,15 @@ work rather than bypassing lifecycle semantics implemented only in
 - `execute_single_step()` could spend a call performing only a state
   transition, such as entering shutdown-time execution after regular
   exhaustion.
+- Manual stepping after an abort had deliberately conservative semantics:
+  `execute_single_step()` still ran a queued callback, and otherwise cleared
+  the stopped state. Whether manual stepping needed a more explicit API for
+  observing or resetting the stopped state was left undecided.
 - The internal plan module was renamed and specialized, while a compatibility
   module preserved the existing public `PlanId` import path.
 
 The later
-[passive-plan decision](0009-distinguish-passive-plans.md) refined when regular
+[passive-plan decision](0013-distinguish-passive-plans.md) refined when regular
 execution was considered exhausted. It did not remove the distinction among
 normal shutdown, abort, and shutdown-time plans established here.
 
@@ -191,6 +198,13 @@ This would have preserved existing behavior but would still have left no
 normal-shutdown lifecycle in which callbacks, same-time work, and cleanup plans
 could finish. The immediate behavior was retained under the more explicit
 `abort()` name instead.
+
+### Emit an event before shutdown
+
+Issue #926 originally proposed an event emitted before shutdown, so that work
+such as finalizing reports could subscribe to it. Shutdown-time plans covered
+the same uses and also provided `ExecutionPhase` ordering. A model that
+preferred an event could emit its own from a shutdown-time plan.
 
 ### Represent shutdown-time work with a special simulation time
 
@@ -223,13 +237,5 @@ Root-based cleanup and non-destructive root inspection were adopted instead.
 
 ## References
 
-- [Issue #926](https://github.com/CDCgov/ixa/issues/926) (association
-  inferred from the feature-branch name)
+- [Issue #926: Create pre-shutdown event and refine semantics](https://github.com/CDCgov/ixa/issues/926)
 - [PR #976: Shutdown semantics and shutdown-time plans](https://github.com/CDCgov/ixa/pull/976)
-- [Feature-branch commit `9305174`](https://github.com/CDCgov/ixa/commit/93051742ac47963c2bac7116b401a7a4ea3338c1)
-- [Adopted commit `380103a`](https://github.com/CDCgov/ixa/commit/380103a89f4178750e2e1d2d8e79c6418ce5fe7b)
-
-The retained feature-branch commit and the merged commit have identical trees.
-The implementation plan in `Notes/plan-shutdown-semantics.md`, the adopted
-state machine and queue implementation, and their focused unit tests supplied
-the reconstruction evidence for this record.

@@ -1,9 +1,23 @@
-# Research-0004: `sample_entity_whole_population` benchmark bimodality
+# ADR-0006: Research: Bimodal `sample_entity_whole_population` benchmark times
 
-Date: 2026-05-07
+| Field | Value |
+| --- | --- |
+| Date | 2026-05-07 |
+| GitHub issues | [#874](https://github.com/CDCgov/ixa/issues/874) |
+| Pull requests | [#847](https://github.com/CDCgov/ixa/pull/847), [#883](https://github.com/CDCgov/ixa/pull/883) |
 
 > This is a historical benchmark investigation. Its measurements and source
 > descriptions apply to the revisions and environments examined at that time.
+
+## Summary
+
+The `sample_entity_whole_population` benchmark began alternating between about
+11 ns and 35 ns, with all three population sizes moving together. This
+investigation rules out causes in the measured code, its random number
+generation and Criterion, and concludes that the most likely cause is the CPU
+regime of the GitHub Actions runner that ran the job. It proposes sentinel
+benchmarks and other ways to make tiny CPU-bound benchmarks easier to
+interpret.
 
 ## Context
 
@@ -12,9 +26,9 @@ The `sample_entity_whole_population` benchmark family in
 `context.sample_entity(SampleScalingRng, Mosquito)` for population sizes 1,000,
 10,000, and 100,000.
 
-Historically these benchmarks measured around 10-12 ns. Later runs became
-bimodal: all three population sizes tend to be either low, around 11 ns, or high,
-around 35 ns.
+Historically these benchmarks measured around 10-12 ns. Starting at or before
+PR #844, runs became bimodal: all three population sizes tend to be either low,
+around 11 ns, or high, around 35 ns.
 
 The important observation is that the three population-size variants move
 together. This strongly suggests a shared execution mode or shared external
@@ -152,7 +166,7 @@ reported estimate will reflect that regime.
 ### Ixa RNG wrapper overhead as an amplification point
 
 The raw RNG is likely not the only measured work. `Context::sample` also performs
-a `RefCell` borrow, looks up the RNG holder in a `HashMap&lt;TypeId, RngHolder&gt;`,
+a `RefCell` borrow, looks up the RNG holder in a `HashMap\<TypeId, RngHolder>`,
 and downcasts it.
 
 This path should be steady-state and allocation-free, but it may still be a
@@ -178,7 +192,7 @@ outlier from Criterion's perspective.
 ### Latest local sanity check
 
 A local run on 2026-05-07 measured the current benchmark around 4.2 ns on the
-developer machine. Temporarily black-boxing the sampled `Option&lt;EntityId&lt;_&gt;&gt;`
+developer machine. Temporarily black-boxing the sampled `Option\<EntityId\<_>>`
 moved it only modestly, around 4.5 ns in a short run. That makes complete
 dead-code elimination an unlikely explanation for the GitHub 11 ns vs 35 ns
 bimodality.
@@ -277,3 +291,17 @@ rather than replacing prior runs for the same PR number in the current
 One option is to keep the current PR-centered view for dashboards while also
 writing an append-only raw history artifact or branch file. This would make it
 easier to distinguish code changes from rerun variance.
+
+## Outcome
+
+PR #883 added a sentinel to the same Criterion group: `context.sample` drawing
+an integer from `0..100000`, the third candidate above. The benchmark results
+now record each `sample_entity_whole_population` time relative to the
+sentinel, and the dashboard plots that ratio next to the absolute time.
+
+## References
+
+- [Issue #874: Investigate odd variance of whole population sampling](https://github.com/CDCgov/ixa/issues/874)
+- [PR #844: feat: Optimize `set_property` if dependent does not need partial change-event processing](https://github.com/CDCgov/ixa/pull/844)
+- [PR #847: docs: network-hhmodel example: Separate contact from disease progression](https://github.com/CDCgov/ixa/pull/847)
+- [PR #883: feat: Compare `sample_entity_whole_population` relative to "sentinel" CPU-bound benchmark](https://github.com/CDCgov/ixa/pull/883)

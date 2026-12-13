@@ -82,7 +82,21 @@ run = '''
 
 [tasks.'docs:internals']
 description = "Build the internal documentation book"
-run = "mdbook build docs/internals"
+run = '''
+  set -eu
+  if ! mdbook_output=$(mdbook build docs/internals 2>&1); then
+    printf '%s\n' "$mdbook_output" >&2
+    exit 1
+  fi
+  printf '%s\n' "$mdbook_output"
+
+  # Strip ANSI escapes so log-level matching works in both TTYs and CI.
+  esc=$(printf '\033')
+  if printf '%s\n' "$mdbook_output" | sed "s/${esc}\[[0-9;]*m//g" | grep -Eq '(^[[:space:]]*(WARN|ERROR)([[:space:]:]|$)|^\[[^]]+[[:space:]](WARN|ERROR)[[:space:]])'; then
+    echo "error: mdbook reported warnings or errors" >&2
+    exit 1
+  fi
+'''
 
 [tasks.test-all]
 description = "Run all tests"

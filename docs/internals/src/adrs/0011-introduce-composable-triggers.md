@@ -1,13 +1,12 @@
-# ADR-0007: Introduce composable triggers
+# ADR-0011: Introduce composable triggers
 
 | Field | Value |
 | --- | --- |
 | Decision date | 2026-06-26 (merge of PR #962) |
 | Recorded | 2026-07-29 |
 | Status | Accepted |
-| GitHub issue | [#944](https://github.com/CDCgov/ixa/issues/944) (inferred from the feature branch) |
+| GitHub issue | [#944](https://github.com/CDCgov/ixa/issues/944) |
 | Pull request | [#962](https://github.com/CDCgov/ixa/pull/962) |
-| Feature branch | `RobertJacobsonCDC_944_triggers` |
 
 ## Summary
 
@@ -27,7 +26,7 @@ property changes, property-value counts, one-shot times, and periodic times.
 
 Ixa already had the low-level mechanisms needed to detect many model
 conditions. Code could subscribe to typed events such as
-`EntityCreatedEvent&lt;E&gt;` and `PropertyChangeEvent&lt;E, P&gt;`, or schedule plans at a
+`EntityCreatedEvent\<E>` and `PropertyChangeEvent\<E, P>`, or schedule plans at a
 simulation time and execution phase. Event handlers were queued in subscription
 order rather than run inline.
 
@@ -40,8 +39,8 @@ Using those mechanisms directly made each model reimplement several concerns:
 - composition when one logical behavior depended on multiple conditions.
 
 The first prototype represented every condition with one generic
-`TriggerCriteria&lt;P&gt;` enum and every observation with one
-`TriggerEvent&lt;E, P&gt;` enum. `Context::register_trigger` accepted a criterion plus
+`TriggerCriteria\<P>` enum and every observation with one
+`TriggerEvent\<E, P>` enum. `Context::register_trigger` accepted a criterion plus
 an event-construction callback. This proved the monitoring behavior, but it
 carried entity and property type parameters even for time-only or
 entity-count-only cases. Event constructors also had to match an observation
@@ -51,8 +50,9 @@ criteria expanded the central enums and registration match.
 The desired API needed to let different criteria emit the same model event,
 let one criterion feed different event types, and keep criterion-specific type
 dependencies local. It also needed an extension point for composite triggers,
-especially an on/off trigger for hysteresis, without exposing internal marker
-events as part of the model's event stream.
+especially an on/off trigger for hysteresis (activating at one threshold and
+deactivating at a different one, as a thermostat does), without exposing
+internal marker events as part of the model's event stream.
 
 The underlying event system imposed important constraints:
 
@@ -62,7 +62,7 @@ The underlying event system imposed important constraints:
   change;
 - event subscriptions could not be removed; and
 - handlers were single-threaded, so shared trigger state could use
-  `Rc&lt;Cell&lt;_&gt;&gt;` rather than synchronization primitives.
+  `Rc\<Cell\<_>>` rather than synchronization primitives.
 
 ## Decision
 
@@ -80,7 +80,7 @@ The criterion decided when a match occurred by subscribing to lower-level
 events, scheduling plans, and maintaining any required local state. It did not
 decide which user event to emit.
 
-`Trigger&lt;C, Ev, F&gt;` bound one criterion to a function from its observation to a
+`Trigger\<C, Ev, F>` bound one criterion to a function from its observation to a
 concrete `IxaEvent`. The `emit_with`, `emit_value`, and `emit_default` helpers
 on `TriggerCriterion` constructed this complete ordinary trigger. Its
 `TriggerSpec` implementation installed the criterion and emitted the
@@ -88,18 +88,18 @@ constructed event on every accepted match.
 
 `TriggerSpec` was the common interface for complete installable trigger-like
 values. `ContextTriggersExt::register_trigger` accepted any `TriggerSpec`
-rather than only `Trigger&lt;C, Ev, F&gt;`. Client code normally used the built-in
+rather than only `Trigger\<C, Ev, F>`. Client code normally used the built-in
 criteria and adapters rather than implementing these traits itself.
 
 ### Provide typed built-in criteria
 
 The merged subsystem supplied these criterion families:
 
-- `EntityCountTrigger&lt;E&gt;` observed creation of the entity whose ID made the
+- `EntityCountTrigger\<E>` observed creation of the entity whose ID made the
   population reach an exact positive threshold.
-- `PropertyChangeTrigger&lt;E, P&gt;` matched a `from` value, a `to` value, or both.
+- `PropertyChangeTrigger\<E, P>` matched a `from` value, a `to` value, or both.
   It defaulted to repeating and could be made one-shot.
-- `PropertyValueCountTrigger&lt;E, P&gt;` detected arrival at an exact count in the
+- `PropertyValueCountTrigger\<E, P>` detected arrival at an exact count in the
   increasing direction, decreasing direction, or either direction. It
   defaulted to repeating and could be made one-shot.
 - `TimeTrigger` scheduled one match at an absolute simulation time, using
@@ -116,7 +116,9 @@ the simulation time and phase.
 Property-value-count criteria initialized a trigger-local count with
 `query_entity_count`, then subscribed to both entity creation and property
 changes. This covered initial property values on newly created entities as well
-as later transitions. Counts changed one entity at a time, so threshold
+as later transitions. Because property writes could leave a value unchanged,
+the criterion compared previous and current values and adjusted its count only
+on an actual change. Counts changed one entity at a time, so threshold
 semantics were exact arrival rather than a persistent greater-than or
 less-than predicate.
 
@@ -219,7 +221,7 @@ observation enum. Every new criterion expanded central matching logic. Separate
 criterion types with associated observations kept dependencies and extension
 points local.
 
-### Make `register_trigger` accept only `Trigger&lt;C, Ev, F&gt;`
+### Make `register_trigger` accept only `Trigger\<C, Ev, F>`
 
 This would have removed the `TriggerSpec` abstraction and covered ordinary
 one-criterion triggers. It could not represent the adopted toggling trigger
@@ -243,6 +245,15 @@ extra event identities and queue steps and made criteria less directly
 composable. Handler-based installation kept the gating state inside one
 `TriggerSpec`.
 
+### Monitor property changes inside the property value store
+
+Monitoring hooks inside `PropertyValueStoreCore` could have preserved the
+`set_property` fast path. They were rejected, at least for now, as a much more
+invasive and complex implementation. Subscribing to `PropertyChangeEvent` was
+simple and used only primitives available to client code, and the performance
+difference was unclear; the more complex design could be revisited if
+performance justified it.
+
 ### Reuse property indexes for value-count criteria
 
 An index could share counts across consumers and avoid repeated scans when
@@ -260,18 +271,9 @@ changing the public plan API.
 
 ## References
 
-- [Issue #944](https://github.com/CDCgov/ixa/issues/944)
+- [Issue #944: Threshold triggers?](https://github.com/CDCgov/ixa/issues/944)
 - [PR #962: Triggers](https://github.com/CDCgov/ixa/pull/962)
-- [Initial prototype commit `803e666`](https://github.com/CDCgov/ixa/commit/803e666a0a4c7119bd6d0dc6bcd7c793bef1b135)
-- [Criterion/specification split commit `c8c91df`](https://github.com/CDCgov/ixa/commit/c8c91df65bfb290f352e3c52f85c429c6329a2ed)
-- [Toggling trigger commit `97fc3f7`](https://github.com/CDCgov/ixa/commit/97fc3f7dd15b0353e6b3384cc95a7cc3cbfffae7)
-- [Aligned builder commit `932066b`](https://github.com/CDCgov/ixa/commit/932066bb7a13aa60272000d50f1e2ac1c32f3566)
-- [Periodic time criterion commit `bf31a24`](https://github.com/CDCgov/ixa/commit/bf31a24ae765ca77c0a069378dd8670f859c7298)
-- [Retained aggregate feature commit `8331ecc`](https://github.com/CDCgov/ixa/commit/8331eccaf82d181b1dd27296b282c644771162c5)
-- [Merged commit `e7bddf0`](https://github.com/CDCgov/ixa/commit/e7bddf055f422469b9087a8547e5cda8c0144b3f)
+- [PR #988: documentation fix](https://github.com/CDCgov/ixa/pull/988)
 
-The trigger files in `8331ecc` and `e7bddf0` are identical; their complete
-trees differ because their respective bases contain unrelated context changes.
-The later commits `a422158` and `d5644de` correspond to the same documentation
-fix, merged separately as PR #988, and do not change the architectural
-decision.
+PR #988 was a later documentation-only fix and does not change the
+architectural decision.

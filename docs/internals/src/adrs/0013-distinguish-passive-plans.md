@@ -1,14 +1,13 @@
-# ADR-0009: Distinguish passive plans from liveness-sustaining plans
+# ADR-0013: Distinguish passive plans from liveness-sustaining plans
 
 | Field | Value |
 | --- | --- |
 | Decision date | 2026-07-10 (merge of PR #981) |
 | Recorded | 2026-07-29 |
 | Status | Accepted |
-| Related decision | [ADR-0008: Define shutdown and shutdown-time plan semantics](0008-define-shutdown-semantics.md) |
-| GitHub issue | [#916](https://github.com/CDCgov/ixa/issues/916) (inferred from the feature-branch name) |
+| Related decision | [ADR-0012: Define shutdown and shutdown-time plan semantics](0012-define-shutdown-semantics.md) |
+| GitHub issue | [#916](https://github.com/CDCgov/ixa/issues/916) |
 | Pull request | [#981](https://github.com/CDCgov/ixa/pull/981) |
-| Feature branch | `RobertJacobsonCDC_916_passive_plans` |
 
 ## Summary
 
@@ -26,7 +25,7 @@ prevent a simulation from completing.
 
 ## Context
 
-[ADR-0008](0008-define-shutdown-semantics.md) had established a graceful
+[ADR-0012](0012-define-shutdown-semantics.md) had established a graceful
 shutdown lifecycle. When the regular plan queue was exhausted, `Context`
 stopped advancing simulation time, drained regular work at the current time,
 and then ran shutdown-time plans. Future regular work was preserved when
@@ -47,7 +46,7 @@ Consequently, adding reporters could change whether an otherwise finite model
 terminated.
 
 The design needed to preserve the ordering and final-time guarantees introduced
-by ADR-0008. In particular, observational work scheduled before or at the last
+by ADR-0012. In particular, observational work scheduled before or at the last
 simulation-driving time still needed to run in normal order, including across
 execution phases, without allowing later observations to advance the clock.
 Immediate abort and the distinguished shutdown-time queue also had to remain
@@ -57,7 +56,7 @@ unaffected.
 
 ### Make passivity a liveness attribute of regular plans
 
-Every live regular plan was classified internally as passive or non-passive.
+Every enqueued regular plan was classified internally as passive or non-passive.
 The existing `Context::add_plan()` and `Context::add_plan_with_phase()` APIs
 continued to create non-passive plans. Ixa added:
 
@@ -67,7 +66,7 @@ continued to create non-passive plans. Ixa added:
 
 Passivity affected only whether a plan kept the normal timeline alive. It did
 not restrict what the callback could do: passive callbacks still received
-`&amp;mut Context` and could mutate state or schedule non-passive work. Treating
+`&mut Context` and could mutate state or schedule non-passive work. Treating
 passive plans as observational and safe to skip after the final time was an API
 convention and a responsibility of the caller, not an enforced effect system.
 
@@ -77,7 +76,7 @@ did not participate in ordering.
 
 ### Base normal-timeline liveness on non-passive plans
 
-`PlanQueue` tracked the number of live non-passive regular plans. Adding,
+`PlanQueue` tracked the number of scheduled non-passive regular plans. Adding,
 canceling, popping, or clearing plans updated that count while retaining lazy
 removal of canceled heap entries. Passive regular plans and shutdown-time plans
 did not contribute to the count.
@@ -89,7 +88,7 @@ before a later non-passive plan to execute in normal time and phase order.
 
 Once no non-passive regular plan remained, `Context::execute_single_step()`
 entered normal shutdown rather than jumping directly to shutdown-time plans.
-The shutdown lifecycle from ADR-0008 then determined which remaining passive
+The shutdown lifecycle from ADR-0012 then determined which remaining passive
 plans could run:
 
 - passive plans earlier than the final non-passive time had already run in
@@ -100,7 +99,7 @@ plans could run:
   advance simulation time.
 
 A later call to `execute()` could run those retained passive plans if new
-non-passive work made the regular timeline live again. If a context started
+non-passive work made the normal timeline live again. If a context started
 with only passive plans, non-passive exhaustion was immediate; normal shutdown
 still allowed passive plans at the initial current time to run.
 
@@ -136,7 +135,7 @@ earlier passive plans, would have made reporting order depend on classification
 rather than simulation time and execution phase.
 
 Entering the normal shutdown state on non-passive exhaustion reused the
-final-time boundary established by ADR-0008. It allowed passive plans at the
+final-time boundary established by ADR-0012. It allowed passive plans at the
 last simulation time to finish without advancing to later observations and
 without weakening the one-way transition to shutdown-time work.
 
@@ -146,8 +145,8 @@ periodic behavior itself, so treating them as liveness-sustaining would still
 make automatic exhaustion unavailable to models that used them.
 
 The merged design expressed the distinction as passive versus ordinary plans,
-not as two equally named public categories of “active” and “passive” plans.
-The feature branch explicitly removed active-plan terminology for ordinary
+not as two equally named public categories of "active" and "passive" plans.
+The implementation explicitly removed active-plan terminology for ordinary
 plans before merge, keeping the existing scheduling API and vocabulary as the
 default.
 
@@ -162,9 +161,9 @@ default.
 - Multiple passive periodic callbacks no longer kept one another alive.
 - Passive plans preserved ordinary plan ordering and cancellation semantics,
   avoiding a second scheduling domain.
-- The scheduler acquired per-plan passivity metadata and an exact count of live
-  non-passive regular plans. Every add, cancel, pop, and clear path had to
-  preserve that accounting invariant.
+- The scheduler acquired per-plan passivity metadata and an exact count of
+  scheduled non-passive regular plans. Every add, cancel, pop, and clear path
+  had to preserve that accounting invariant.
 - A passive callback was not prevented from mutating model state or creating
   non-passive work. Incorrect classification could therefore cause
   simulation-relevant work to be skipped when execution stopped before its
@@ -179,7 +178,7 @@ default.
 
 ### Continue treating an empty regular queue as exhaustion
 
-This preserved the shutdown model from ADR-0008 but left automatic termination
+This preserved the shutdown model from ADR-0012 but left automatic termination
 unreliable in the presence of self-rescheduling observers. Local checks that
 rescheduled a periodic callback only while some other plan remained did not
 solve the problem because multiple observers could keep one another alive.
@@ -202,33 +201,27 @@ non-passive count controlled event-loop liveness.
 
 ### Enforce that passive plans are observational
 
-Ixa could have restricted passive callbacks to read-only access or prohibited
-them from scheduling non-passive work. That would have required a different
-callback and context capability model. The adopted API retained `&amp;mut Context`
-and treated passivity as a shutdown classification only, accepting the risk of
-caller misclassification.
+Ixa could have given passive callbacks only `&Context`, or prohibited them from
+scheduling non-passive work. Read-only access was more feasible than it might
+seem, because `send_report()` required only `&Context`. However, enforcement
+would have required a different callback and context capability model, and
+withholding mutable access was expected to create too many confusing edge
+cases. The adopted API retained `&mut Context` and treated passivity as a
+shutdown classification only. It relied on guidance in the user documentation
+and accepted the risk of caller misclassification.
 
-### Call ordinary plans “active plans”
+### Call ordinary plans "active plans"
 
 The initial feature implementation used active/passive terminology and an
-active-plan count. Before merge, a follow-up feature-branch commit deliberately
-removed “active plan” language for the default case. The public model therefore
+active-plan count. Before merge, a follow-up commit deliberately
+removed "active plan" language for the default case. The public model therefore
 added passive plans as an exception while existing plans remained ordinary,
 non-passive plans.
 
 ## References
 
-- [ADR-0008: Define shutdown and shutdown-time plan semantics](0008-define-shutdown-semantics.md)
-- [Issue #916](https://github.com/CDCgov/ixa/issues/916) (association inferred
-  from the feature-branch name)
+- [ADR-0012: Define shutdown and shutdown-time plan semantics](0012-define-shutdown-semantics.md)
+- [Issue #916: Distinguish periodic plans from other plans in the scheduler](https://github.com/CDCgov/ixa/issues/916)
 - [PR #981: Passive plans](https://github.com/CDCgov/ixa/pull/981)
-- [Feature implementation commit `67a4ccc`](https://github.com/CDCgov/ixa/commit/67a4ccca5212001a9382264ac5f6a993162d1551)
-- [Feature terminology commit `1df0392`](https://github.com/CDCgov/ixa/commit/1df0392784353f1e0c5ba1d09dff9e529f687cda)
-- [Adopted commit `a85f0fd`](https://github.com/CDCgov/ixa/commit/a85f0fd5d98c9114d74c2289a1ae81ba92d17a3c)
 
-The implementation plan in `Notes/plan-passive-plans.md`, the retained feature
-branch, the merged implementation, and focused `Context` and `PlanQueue` tests
-supplied the reconstruction evidence for this record. The branch was based on
-the adopted shutdown-semantics commit from ADR-0008; PR #981 was merged as a
-squashed commit with the same substantive passive-plan behavior and the
-feature branch's final non-active terminology.
+PR #981 built on the shutdown-semantics change recorded in ADR-0012.

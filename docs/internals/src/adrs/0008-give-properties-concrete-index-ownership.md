@@ -1,4 +1,4 @@
-# ADR-0004: Give each property concrete index ownership
+# ADR-0008: Give each property concrete index ownership
 
 | Field | Value |
 | --- | --- |
@@ -7,13 +7,12 @@
 | Status | Accepted |
 | GitHub issue | [#909](https://github.com/CDCgov/ixa/issues/909) |
 | Pull request | [#937](https://github.com/CDCgov/ixa/pull/937) |
-| Feature branch | `RobertJacobsonCDC_remove_shared_indexes` |
 
 ## Summary
 
 Ixa stopped allowing one property to own or use an index stored by another
 property. Each concrete property `P` became the sole owner of the index in its
-own `PropertyValueStoreCore&lt;E, P&gt;`, addressed by `Property::id()`.
+own `PropertyValueStoreCore\<E, P>`, addressed by `Property::id()`.
 `Property::index_id()` and the macro hooks that could redirect index ownership
 were removed.
 
@@ -40,14 +39,14 @@ code used that ID when enabling, testing, populating, and querying an index.
 
 This conflated two different concepts:
 
-- **Concrete ownership:** which `PropertyValueStoreCore&lt;E, P&gt;` stores and
+- **Concrete ownership:** which `PropertyValueStoreCore\<E, P>` stores and
   maintains an index for the concrete property `P`.
 - **Logical query identity:** which registered multi-property represents an
   unordered component set during query planning.
 
 The aliasing meant that an operation parameterized by `P` could mutate a
 different property's type-erased store. It complicated reasoning about index
-maintenance and made `is_property_indexed::&lt;P&gt;()` report the state of an
+maintenance and made `is_property_indexed::\<P>()` report the state of an
 equivalent property rather than `P` itself. It also blocked a later static
 separation between ordinary properties and properties supporting the
 `Eq + Hash` requirements of indexing.
@@ -71,8 +70,8 @@ property:
   were deleted.
 - Index creation, index-state inspection, initial population, and subsequent
   maintenance operated on `P::id()` and
-  `PropertyValueStoreCore&lt;E, P&gt;`.
-- `is_property_indexed::&lt;E, P&gt;()` answered only whether the concrete property
+  `PropertyValueStoreCore\<E, P>`.
+- `is_property_indexed::\<E, P>()` answered only whether the concrete property
   `P` owned an index.
 
 An ordinary property and every concrete multi-property therefore had distinct,
@@ -91,13 +90,20 @@ property IDs were local to an entity type. It supported two lookup shapes:
 1. `(entity ID, sorted component type IDs) -> representative`, used when a
    query was expressed as separate component properties.
 2. `(entity ID, logical multi-property type ID) -> representative`, used by
-   generic code that had a concrete `P: Property&lt;E&gt;` but no component list.
+   generic code that had a concrete `P: Property\<E>` but no component list.
 
 The second lookup handled singleton queries whose one term was itself a
 multi-property, logical source identity inside `SourceSet`, and the guard
 against indexing a non-representative duplicate. Recording both keys during
 macro-generated registration avoided adding multi-property component metadata
 to the general `Property` trait.
+
+The logical type ID was the multi-property's `Property::type_id()`. In this
+step, multi-property macros made it the `TypeId` of the name-sorted tuple, so
+equivalent multi-properties shared it.
+[ADR-0009](0009-key-indexes-by-concrete-property-values.md) later made it each
+multi-property's own `TypeId`; registration then recorded each equivalent
+type's ID against the representative.
 
 ### Duplicate equivalent multi-properties
 
@@ -109,9 +115,11 @@ Because queries for that component set always routed to the representative, an
 index placed on a duplicate would be inaccessible through normal query
 resolution. Ixa therefore:
 
-- queued a warning when startup registration found a duplicate;
-- emitted queued warnings when the first `Context` was constructed, after
-  logging could be initialized; and
+- queued a warning when registration, which ran in static constructors before
+  `main` and in arbitrary order, found a duplicate;
+- emitted queued warnings when the first `Context` was constructed. Logging
+  might not be initialized before `main`, and client code owns `main`, so Ixa
+  could not process the queue there; and
 - panicked if client code attempted to index the duplicate rather than the
   representative.
 
@@ -120,21 +128,21 @@ recommended client practice.
 
 ### Decision boundary
 
-The ownership refactor was the first of three commits on the feature branch.
+The ownership refactor was the first of three changes delivered by PR #937.
 Its initial implementation deliberately retained `Property::CanonicalValue`
 and the universal `Property: Eq + Hash` requirement so those public API changes
-could be evaluated separately. The following branch commits removed canonical
+could be evaluated separately. The following changes removed canonical
 value machinery and restricted `Eq + Hash` to indexable properties; all three
 changes merged together in PR #937. Those follow-up decisions are recorded
 separately as
-[ADR-0005](0005-key-indexes-by-concrete-property-values.md) and
-[ADR-0006](0006-restrict-eq-hash-to-indexable-properties.md).
+[ADR-0009](0009-key-indexes-by-concrete-property-values.md) and
+[ADR-0010](0010-restrict-eq-hash-to-indexable-properties.md).
 
 ## Rationale
 
 Making `P::id()` the sole owner ID restored the expected relationship between a
 generic property parameter and the storage being accessed. Index construction
-could statically fetch `PropertyValueStoreCore&lt;E, P&gt;`, property-change handling
+could statically fetch `PropertyValueStoreCore\<E, P>`, property-change handling
 could update only that store, and index-state checks acquired concrete rather
 than equivalence-based semantics.
 
@@ -214,13 +222,10 @@ multi-property-specific knowledge and avoided expanding the general trait.
 
 ## References
 
-- [GitHub issue #909](https://github.com/CDCgov/ixa/issues/909)
-- [PR #937](https://github.com/CDCgov/ixa/pull/937)
-- [Feature-branch commit `41bc5d3`: remove shared index ownership](https://github.com/CDCgov/ixa/commit/41bc5d3baf55ef92cd99c0a416c7f0124d4628c8)
-- [Adopted `main` commit `7b59c16`](https://github.com/CDCgov/ixa/commit/7b59c16bbc8ffdbb0e3e63186652ffa3bace6f3d)
-- Feature branch: `RobertJacobsonCDC_remove_shared_indexes`
+- [GitHub issue #909: Split Property/IndexableProperty](https://github.com/CDCgov/ixa/issues/909)
+- [PR #937: Replace universal `Property: Eq + Hash` constraint with `IndexableProperty`](https://github.com/CDCgov/ixa/pull/937)
 
-The feature branch contains three ordered commits for the three decisions that
-were squashed into `7b59c16` on `main`. The branch-tip tree and merged tree
-match exactly, while `41bc5d3` isolates this ADR's ownership change before the
-two follow-up refactors.
+PR #937 delivered this decision and the two follow-up decisions in
+[ADR-0009](0009-key-indexes-by-concrete-property-values.md) and
+[ADR-0010](0010-restrict-eq-hash-to-indexable-properties.md) as one squashed
+merge.

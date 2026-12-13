@@ -1,29 +1,41 @@
-# Research-0003: Conditional plan execution—three possible approaches
+# ADR-0004: Research: Three approaches to conditional plan execution
 
-**Investigation date:** 2026-05-07 (initial repository commit)
+| Field | Value |
+| --- | --- |
+| Date | 2026-03-13 |
+| GitHub issues | [#808](https://github.com/CDCgov/ixa/issues/808), [CDCgov/ixa-epi-covid#32](https://github.com/CDCgov/ixa-epi-covid/issues/32) |
 
-> This is a historical design analysis. It compares possible approaches
-> without recording an adopted architectural decision.
+> This is a design exploration. The code sketches show possible designs, not the implementation.
 
-Here is my analysis of three different strategies for dealing with "canceling" in-flight plans associated with people who die. To understand *why* the pros and cons are what they are, it helps to first explain how plans are stored internally in Ixa today.
+## Summary
+
+A model needed the plans of a person who had died not to run. This analysis
+compares three strategies, judged against how Ixa stored and cancelled plans: a
+per-person index of plans to cancel at death, an optional `RunCondition`
+checked by the scheduler, and a wrapper in client code that checks the
+condition before running the callback. It recommends the wrapper as the
+simplest choice and the easiest to reverse.
+
+Here is my analysis of three different strategies for dealing with "canceling" in-flight plans associated with people who die. To understand *why* the pros and cons are what they are, it helps to first explain how plans are stored internally in Ixa as of this writing.
 
 ## How plans work internally
 
 A scheduled plan is currently split into two parts.
 
 - The plan timing information - the `PlanId`, the execution time, and the execution phase - is stored in a priority queue called `queue`, implemented as a binary heap.
-- The plan payload - at the moment, this is just the callback to run - is stored separately in a hash map called `data_map`, keyed by `PlanId`: `data_map: HashMap&lt;PlanId, Payload&gt;`.
+- The plan payload - at the moment, this is just the callback to run - is stored separately in a hash map called `data_map`, keyed by `PlanId`: `data_map: HashMap\<PlanId, Payload>`.
 
 This design matters because cancellation is already done lazily in a sense: When a plan is cancelled, Ixa removes the payload from `data_map`, but it does *not* remove the corresponding entry from `queue`. Later, when the scheduler looks for the next plan to execute, it may pop entries from `queue` that no longer have a payload in `data_map`, and simply discard them. The rationale for this design decision is:
 
-- The removal operation for the `queue` involves a search (*O(log n)*) followed by a binary heap "fix up", and that operation is actually less efficient than just throwing out already cancelled plans that are popped from the top of the `queue` while fetching the next plan to execute.
-- Said another way, removal from the `queue` is just ammortized over the life of the simulation rather than done eagerly.
+- The removal operation for the `queue` involves a linear search (*O(n)*) followed by a binary heap "fix up", and that operation is actually less efficient than just throwing out already cancelled plans that are popped from the top of the `queue` while fetching the next plan to execute.
+- Said another way, removal from the `queue` is just amortized over the life of the simulation rather than done eagerly.
 - The assumption is that the memory cost of not eagerly removing items from `queue` is negligible, because the number of cancelled plans that are still "in flight" is expected to be small.
 
 ## 1. Bookkeeping in a separate "plan index", then bulk cancellation when a person dies
 
-In this approach, client code keeps an additional index from each `PersonId` to
-an associated `Vec` of `PlanId` values in a hash map. When the person dies, the
+In this approach, client code keeps an additional index from each person to
+the plans associated with that person in a hash map
+`HashMap\<PersonId, Vec\<PlanId>>`. When the person dies, the
 model looks up all of those plans and cancels them. At first this sounds
 appealing because it gives a direct way to say "cancel all future plans for this
 person." But in practice the advantages don't really materialize.
@@ -90,12 +102,12 @@ fn add_plan_for_person(
 ) -> PlanId {
     self.add_plan(
         time,
-        |context| {
+        move |context| {
             // Only execute callback if the person is still alive.
-            let Alive(is_alive) = context.get_property(person_id);
+            let Alive(is_alive) = context.get_property::<Alive>(person_id);
             if is_alive {
-              	callback(context)
-          	}
+                callback(context)
+            }
         }
     )
 }
@@ -114,15 +126,15 @@ fn add_plan_for_person(
     person_id: PersonId,
     time: f64,
     callback: impl FnOnce(&mut Context) + 'static,
-  	run_condition: impl RunCondition
+    run_condition: impl RunCondition
 ) -> PlanId {
     self.add_plan(
         time,
-        |context| {
+        move |context| {
             // Only execute callback if the run condition holds
             if run_condition.should_run(context) {
-              	callback(context)
-          	}
+                callback(context)
+            }
         }
     )
 }
@@ -132,7 +144,7 @@ Compared with the plan-index approach, the wrapper is clearly simpler and likely
 
 Compared with the built-in `RunCondition` approach, the lightweight wrapper contributes less to a future execution-semantics framework, but it remains forward-compatible with one. The scheduler itself does not know that a plan is conditional. From Ixa's point of view, it is just an ordinary callback that sometimes returns immediately without doing anything.
 
-One consequence of this is, in the generalized wrapper design, the condition cannot naturally receive the `PlanId` unless the underlying scheduling API changes, whereas if we had full in-built support in ixa for `RunCondition`, we could include both `context: &amp;Context` and `plan_id: PlanId` parameters to the `RunCondition::should_run` method. Still, for the immediate use case, that difference may not matter much. If all we need is "do nothing if the person is no longer alive," then the wrapper behaves almost the same as a built-in condition check.
+One consequence of this is, in the generalized wrapper design, the condition cannot naturally receive the `PlanId` unless the underlying scheduling API changes, whereas if we had full in-built support in ixa for `RunCondition`, we could include both `context: &Context` and `plan_id: PlanId` parameters to the `RunCondition::should_run` method. Still, for the immediate use case, that difference may not matter much. If all we need is "do nothing if the person is no longer alive," then the wrapper behaves almost the same as a built-in condition check.
 
 ## Overall comparison
 
@@ -147,3 +159,13 @@ My personal choice: lightweight wrappers give us the biggest payout for the lowe
 ## Shared API over all three strategies
 
 Under all three strategies you would have an `add_plan_for_person` helper method as the primary access point to the functionality for client code. In the jargon of software engineering, the `add_plan_for_person` helper provides an "abstraction boundary" that prevents us from having to change every single call site in client code in the event, for example, that we do decide to have first-class support for `RunCondition` execution gates in ixa core's plan execution subsystem. We would only have to change the implementation of `add_plan_for_person`. This reduces [coupling](https://en.wikipedia.org/wiki/Coupling_(computer_programming)) between client code implementation and implementation of ixa core.
+
+## Outcome
+
+This document records an analysis of design options, not a decision. It does
+not describe an implementation.
+
+## References
+
+- [Issue #808: Sketch options for cancelling plans (e.g., by entity)](https://github.com/CDCgov/ixa/issues/808)
+- [CDCgov/ixa-epi-covid#32: Implementing deaths upon a `Dead` symptom status](https://github.com/CDCgov/ixa-epi-covid/issues/32)

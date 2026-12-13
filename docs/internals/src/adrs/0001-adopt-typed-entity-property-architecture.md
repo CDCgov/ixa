@@ -6,14 +6,13 @@
 | Recorded | 2026-07-29 |
 | Status | Accepted |
 | GitHub issues | [#389](https://github.com/CDCgov/ixa/issues/389) |
-| Feature branches | `RobertJacobsonCDC_entities` |
 
 ## Summary
 
 Ixa replaced its person-specific property subsystem with a general entity
 architecture. Entity marker types identify collections of properties, opaque
-`EntityId&lt;E&gt;` values identify rows of a particular entity type, and a property's
-Rust value type implements `Property&lt;E&gt;` directly. A context owns the entity
+`EntityId\<E>` values identify rows of a particular entity type, and a property's
+Rust value type implements `Property\<E>` directly. A context owns the entity
 counts and property storage for all registered entity types.
 
 Property reads were also made non-mutating. Non-derived properties either had a
@@ -46,11 +45,13 @@ person-specific system. In particular:
 - Query execution needed to hold immutable views of stored values and indexes.
 
 The old property initialization model complicated the last requirement. A
-property could be initialized dynamically when first read. Consequently, an
-apparently immutable read could need to create storage or write a value.
-Derived properties inherited the same problem through their dependencies.
-Query implementations that retained immutable context borrows could therefore
-encounter conflicting mutation or runtime borrow failures.
+property could be initialized dynamically when first read. (In fact, even constant
+defaults were written to storage on first read, although that was not strictly
+necessary.) Consequently, an apparently immutable read could need to create
+storage or write a value. Derived properties inherited the same problem through
+their dependencies. Query implementations that retained immutable context
+borrows could therefore encounter conflicting mutation or runtime borrow
+failures.
 
 ## Decision
 
@@ -59,11 +60,11 @@ Ixa adopted the following entity and property model:
 1. An `Entity` implementation is a type-level marker for a collection of
    related properties. `define_entity!` and `impl_entity!` provide the supported
    implementations.
-2. `EntityId&lt;E&gt;` is an opaque, entity-typed row identifier. Its numeric value is
+2. `EntityId\<E>` is an opaque, entity-typed row identifier. Its numeric value is
    constructed only inside Ixa, and macro-generated aliases such as
-   `PersonId = EntityId&lt;Person&gt;` preserve convenient domain names. An ID for one
+   `PersonId = EntityId\<Person>` preserve convenient domain names. An ID for one
    entity type cannot be used where another entity type's ID is required.
-3. The Rust value type is also the property type. Implementing `Property&lt;E&gt;`
+3. The Rust value type is also the property type. Implementing `Property\<E>`
    associates that type with entity `E`; `define_property!`,
    `impl_property!`, and the derived-property macros generate the required
    implementations and registration code. This replaced the separate
@@ -103,19 +104,25 @@ ID or property value in common cases.
 Making the value type itself the property type removed an artificial
 tag/value split. It made signatures such as `get_property` and `set_property`
 express the modeled value directly, while still allowing the same Rust type to
-implement `Property&lt;E&gt;` for more than one entity when needed.
+implement `Property\<E>` for more than one entity when needed.
 
 A dedicated `EntityStore` gave the entity subsystem its own ownership,
 initialization, and access semantics instead of coupling those choices to the
 generic data-plugin registry. Per-context ownership kept population and
-property state local to a simulation context; global registration was limited
-to type metadata and numeric lookup assignments.
+property state local to a simulation context, and keeping entity counts out of
+client-defined marker types meant client code could neither create IDs nor
+change population counts; global registration was limited to type metadata and
+numeric lookup assignments.
 
 Finally, eliminating read-time dynamic initialization gave property access a
 clear invariant: reading did not mutate the context. That invariant was simpler
 than maintaining separate mutable and immutable compute APIs or relying on a
 two-path implementation whose correctness depended on callers running a
-mutation phase before every query.
+mutation phase (a step that performed any pending initialization) before every
+query. Giving up dynamic initialization cost little: models rarely used it,
+since an initial value was almost always a constant, and its first-read
+semantics made the value depend on whatever state happened to exist when it
+was first read.
 
 ## Consequences
 
@@ -181,15 +188,12 @@ about, explicit creation-time initialization was preferred.
 
 ## References
 
-- [ADR-0002: Represent query results with `EntitySet`](0002-represent-query-results-with-entity-set.md)
-- [ADR-0003: Maintain property indexes eagerly without `RefCell`](0003-maintain-property-indexes-eagerly.md)
+- [ADR-0003: Represent query results with `EntitySet`](0003-represent-query-results-with-entity-set.md)
+- [ADR-0005: Maintain property indexes eagerly without `RefCell`](0005-maintain-property-indexes-eagerly.md)
 - [GitHub issue #389: feat: Entities](https://github.com/CDCgov/ixa/issues/389)
 - [`7ef37d5`: `feat: Entities implementation`](https://github.com/CDCgov/ixa/commit/7ef37d57279d0206018470b0ec8be3d585e7f01a)
-- Feature branch: `RobertJacobsonCDC_entities`
 
 The principal adoption commit is a consolidated change on `main` with no pull
 request number in its subject. Its author date is 2025-11-11, but it entered
 the current first-parent history on 2026-02-09; this ADR uses the latter as the
-best-supported adoption date. The retained feature branch records development
-from November 2025 through January 2026 but is not a direct ancestor of the
-consolidated `main` commit.
+best-supported adoption date.
