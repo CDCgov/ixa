@@ -132,26 +132,66 @@ for &layer in Contact::ALL {
 
 context.get_edge(Contact::Household, p1, p2); // Option<&Edge>
 context.get_degree(Contact::Household, p1);
-context.get_edge_count(Contact::Household);      // edges in the layer, each direction counted
-context.degree_distribution(Contact::Household); // counts[d] = people with degree d
+context.get_edge_count(Contact::Household);   // edges in the layer, each direction counted
 ```
 
 Edges come back in insertion order. `remove_edge` swaps the last edge into the
 gap, so order is only stable while no edge is removed.
 
+### Degree distribution and moments
+
+```rust
+let distribution = context.degree_distribution(Contact::Household); // counts[d] for d >= 1
+let mean = context.mean_degree(Contact::Household);                 // first raw moment, E[d]
+let second_moment = context.degree_moment(Contact::Household, 2);   // second raw moment, E[d^2]
+
+// Variance and excess degree follow directly from the raw moments.
+let variance = second_moment - mean * mean;
+let excess_degree = if mean > 0.0 {
+    (second_moment - mean) / mean
+} else {
+    0.0
+};
+```
+
+`degree_distribution`, `mean_degree`, and `degree_moment` cover only entities
+with at least one outgoing edge: entities with no outgoing edges are left out.
+When a layer has no edges, `degree_distribution` returns an empty `Vec`, and
+`mean_degree` and `degree_moment` return `0.0`. For a non-empty layer,
+`counts[0]` is `0` so `counts[d]` still gives the count of entities with degree
+`d`, `degree_moment(layer, 0)` is `1.0`, and `degree_moment(layer, 1)` equals
+`mean_degree(layer)`.
+
+By default these methods compute on demand by scanning the layer, with no extra
+work on edge mutations. If a model queries them frequently, call
+`context.index_degree_counts(layer)` once to maintain per-degree counts
+incrementally as edges change (it catches up from any existing edges and is
+idempotent):
+
+```rust
+context.index_degree_counts(Contact::Household);
+```
+
+With the index enabled, `mean_degree` runs in O(1) time, and
+`degree_distribution` and `degree_moment` run in O(max degree) time for any
+order.
+
 ### A whole layer
 
-`get_layer` returns a view of one layer. It has the layer's edge count, an
-iterator over every edge with its source, and the same per-entity reads as the
-context. The view finds the layer once, so a loop over many people is faster
-through it than through the context.
+`get_layer` returns a view of one layer. It has the layer's edge count, degree
+summaries, an iterator over every edge with its source, and the same per-entity
+reads as the context. The view finds the layer once, so a loop over many people
+is faster through it than through the context.
 
 ```rust
 let partnerships = context.get_layer(Contact::Household);
 
-partnerships.edge_count();    // same as context.get_edge_count(..)
+partnerships.edge_count();          // same as context.get_edge_count(..)
+partnerships.degree_distribution(); // same as context.degree_distribution(..)
+partnerships.mean_degree();         // same as context.mean_degree(..)
+partnerships.degree_moment(2);      // same as context.degree_moment(.., 2)
 partnerships.get_degree(p1);
-partnerships.get_edges(p1);   // &[Edge]
+partnerships.get_edges(p1);         // &[Edge]
 
 // Every edge in the layer, by source id.
 for (source, edge) in partnerships.iter() {

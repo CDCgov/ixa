@@ -88,4 +88,27 @@ impl<'a, N: Network> LayerView<'a, N> {
     pub fn get_degree(&self, entity: EntityId<N::Entity>) -> usize {
         self.storage.get_edges(entity).len()
     }
+
+    /// The out-degree distribution of the layer over entities with at least one outgoing
+    /// edge: `result[d]` is the number of entities with `d` outgoing edges (`result[0]`
+    /// is `0` when non-empty), or empty when the layer has no edges.
+    #[must_use]
+    pub fn degree_distribution(&self) -> Vec<usize> {
+        self.storage.degree_distribution()
+    }
+
+    /// The mean out-degree (first raw moment) of entities with at least one outgoing edge,
+    /// or `0.0` when the layer has no edges.
+    #[must_use]
+    pub fn mean_degree(&self) -> f64 {
+        self.storage.mean_degree()
+    }
+
+    /// The `order`-th raw moment of the out-degree distribution over entities with at
+    /// least one outgoing edge: the mean of `degree^order` across those entities, or
+    /// `0.0` when the layer has no edges.
+    #[must_use]
+    pub fn degree_moment(&self, order: u32) -> f64 {
+        self.storage.degree_moment(order)
+    }
 }

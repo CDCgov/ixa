@@ -588,15 +588,49 @@ pub trait ContextNetworkExt: ContextBase + ContextRandomExt + ContextEntitiesExt
             .find_entities_by_degree(degree, population)
     }
 
-    /// The out-degree distribution of `layer` over the whole population: `result[d]` is
-    /// the number of entities with exactly `d` outgoing edges, so the result has
-    /// `max degree + 1` entries (at least one) and sums to the entity count.
+    /// Enables incremental degree-count indexing for `layer`, catching up from any
+    /// existing edges. Idempotent if called more than once.
+    ///
+    /// Once enabled, [`mean_degree`](Self::mean_degree) runs in O(1) time and
+    /// [`degree_distribution`](Self::degree_distribution) and
+    /// [`degree_moment`](Self::degree_moment) run in O(max degree) time instead of
+    /// scanning every entity.
+    fn index_degree_counts<N: Network>(&mut self, layer: N) {
+        self.get_data_mut(NetworkPlugin::<N>::KEY)
+            .layer_mut(layer)
+            .index_degree_counts();
+    }
+
+    /// The out-degree distribution of `layer` over entities with at least one outgoing
+    /// edge: `result[d]` is the number of entities with `d` outgoing edges (`result[0]`
+    /// is `0` when non-empty), so a non-empty result has `max degree + 1` entries and
+    /// sums to the number of entities with outgoing edges. Returns an empty `Vec` when
+    /// the layer has no edges.
     #[must_use]
     fn degree_distribution<N: Network>(&self, layer: N) -> Vec<usize> {
-        let population = self.get_entity_count::<N::Entity>();
         self.get_data(NetworkPlugin::<N>::KEY)
             .layer(layer)
-            .degree_distribution(population)
+            .degree_distribution()
+    }
+
+    /// The mean out-degree (first raw moment) in `layer` of entities with at least one
+    /// outgoing edge, or `0.0` when the layer has no edges. Entities without outgoing
+    /// edges are left out.
+    #[must_use]
+    fn mean_degree<N: Network>(&self, layer: N) -> f64 {
+        self.get_data(NetworkPlugin::<N>::KEY)
+            .layer(layer)
+            .mean_degree()
+    }
+
+    /// The `order`-th raw moment of the out-degree distribution in `layer` over entities
+    /// with at least one outgoing edge: the mean of `degree^order` across those entities,
+    /// or `0.0` when the layer has no edges. Entities without outgoing edges are left out.
+    #[must_use]
+    fn degree_moment<N: Network>(&self, layer: N, order: u32) -> f64 {
+        self.get_data(NetworkPlugin::<N>::KEY)
+            .layer(layer)
+            .degree_moment(order)
     }
 
     /// A uniformly random outgoing edge of `entity` in `layer`, or `None` if it has none.
@@ -1009,7 +1043,7 @@ mod test_api {
             context.add_edges_bidi(Contact::Household, invalid_data),
             Err(IxaError::InvalidEdgeData { .. })
         ));
-        assert_eq!(context.degree_distribution(Contact::Household), vec![size]);
+        assert!(context.degree_distribution(Contact::Household).is_empty());
     }
 
     #[test]
@@ -1204,7 +1238,11 @@ mod test_api {
     #[test]
     fn degree_distribution_of_empty_population() {
         let context = Context::new();
-        assert_eq!(context.degree_distribution(Contact::School), vec![0]);
+        assert!(context.degree_distribution(Contact::School).is_empty());
+        assert!(context
+            .get_layer(Contact::School)
+            .degree_distribution()
+            .is_empty());
     }
 
     #[test]
@@ -1371,7 +1409,7 @@ mod test_api {
     fn degree_distribution() {
         let (mut context, person1, person2) = setup();
         let person3 = context.add_entity(with!(Person, Age(3))).unwrap();
-        assert_eq!(context.degree_distribution(Contact::School), vec![3]);
+        assert!(context.degree_distribution(Contact::School).is_empty());
 
         context
             .add_edge(Contact::School, person1, person2, 1.0)
@@ -1382,8 +1420,12 @@ mod test_api {
         context
             .add_edge(Contact::School, person2, person3, 1.0)
             .unwrap();
-        assert_eq!(context.degree_distribution(Contact::School), vec![1, 1, 1]);
-        assert_eq!(context.degree_distribution(Contact::Household), vec![3]);
+        assert_eq!(context.degree_distribution(Contact::School), vec![0, 1, 1]);
+        assert_eq!(
+            context.get_layer(Contact::School).degree_distribution(),
+            vec![0, 1, 1]
+        );
+        assert!(context.degree_distribution(Contact::Household).is_empty());
     }
 
     #[test]
@@ -1523,7 +1565,7 @@ mod test_api {
         for day in 0..3 {
             context.clear_layer(Contact::School);
             assert_eq!(context.get_edge_count(Contact::School), 0);
-            assert_eq!(context.degree_distribution(Contact::School), vec![3]);
+            assert!(context.degree_distribution(Contact::School).is_empty());
             let (a, b) = [(person1, person2), (person2, person3), (person3, person1)][day];
             context.add_edge_bidi(Contact::School, a, b, 1.0).unwrap();
             context
@@ -1592,7 +1634,7 @@ mod test_api {
     }
 
     #[test]
-    fn degree_distribution_counts_entities_without_edges() {
+    fn degree_distribution_excludes_entities_without_edges() {
         let mut context = Context::new();
         let people: Vec<PersonId> = (0..10)
             .map(|_| context.add_entity(with!(Person, Age(0))).unwrap())
@@ -1604,11 +1646,290 @@ mod test_api {
                 [(people[3], people[4], 1.0), (people[4], people[6], 1.0)],
             )
             .unwrap();
-        assert_eq!(context.degree_distribution(Contact::School), vec![7, 2, 1]);
+        assert_eq!(context.degree_distribution(Contact::School), vec![0, 2, 1]);
         assert!(context
             .remove_edge_bidi(Contact::School, people[4], people[6])
             .is_some());
-        assert_eq!(context.degree_distribution(Contact::School), vec![8, 2]);
+        assert_eq!(context.degree_distribution(Contact::School), vec![0, 2]);
+        assert!(context
+            .remove_edge_bidi(Contact::School, people[3], people[4])
+            .is_some());
+        assert!(context.degree_distribution(Contact::School).is_empty());
+    }
+
+    #[test]
+    fn mean_degree_is_over_entities_with_an_edge() {
+        let mut context = Context::new();
+        assert_eq!(context.mean_degree(Contact::School), 0.0);
+
+        let people: Vec<PersonId> = (0..10)
+            .map(|_| context.add_entity(with!(Person, Age(0))).unwrap())
+            .collect();
+        assert_eq!(context.mean_degree(Contact::School), 0.0);
+
+        // Person 4 has two neighbors, persons 3 and 6 one each; the other seven have none.
+        context
+            .add_edges_bidi(
+                Contact::School,
+                [(people[3], people[4], 1.0), (people[4], people[6], 1.0)],
+            )
+            .unwrap();
+        assert_eq!(context.mean_degree(Contact::School), 4.0 / 3.0);
+        assert_eq!(context.get_layer(Contact::School).mean_degree(), 4.0 / 3.0);
+        assert_eq!(context.degree_moment(Contact::School, 1), 4.0 / 3.0);
+        assert_eq!(context.mean_degree(Contact::Household), 0.0);
+
+        // Matches the degree distribution directly.
+        let distribution = context.degree_distribution(Contact::School);
+        let mut degree_sum = 0;
+        let mut connected = 0;
+        for (degree, &count) in distribution.iter().enumerate() {
+            degree_sum += degree * count;
+            connected += count;
+        }
+        assert_eq!(
+            context.mean_degree(Contact::School),
+            degree_sum as f64 / connected as f64
+        );
+
+        // A one-way edge counts for its source only.
+        context
+            .add_edge(Contact::School, people[9], people[0], 1.0)
+            .unwrap();
+        assert_eq!(context.mean_degree(Contact::School), 5.0 / 4.0);
+
+        // People added later have no edges, so the mean does not move.
+        for _ in 0..5 {
+            context.add_entity(with!(Person, Age(0))).unwrap();
+        }
+        assert_eq!(context.mean_degree(Contact::School), 5.0 / 4.0);
+
+        // Removing edges drops entities with no remaining outgoing edges.
+        assert!(context
+            .remove_edge_bidi(Contact::School, people[4], people[6])
+            .is_some());
+        assert_eq!(context.mean_degree(Contact::School), 1.0);
+
+        context.clear_layer(Contact::School);
+        assert_eq!(context.mean_degree(Contact::School), 0.0);
+    }
+
+    #[test]
+    fn degree_moment_raw_moments_and_edge_cases() {
+        let mut context = Context::new();
+        for order in [0, 1, 2, 3, 4, 5, u32::MAX] {
+            assert_eq!(context.degree_moment(Contact::School, order), 0.0);
+            assert_eq!(context.get_layer(Contact::School).degree_moment(order), 0.0);
+        }
+
+        let people: Vec<PersonId> = (0..7)
+            .map(|_| context.add_entity(with!(Person, Age(0))).unwrap())
+            .collect();
+        // Out-degrees: p0 = 1, p1 = 2, p2 = 3; p3..p6 have out-degree 0 (some have incoming).
+        context
+            .add_edges(
+                Contact::School,
+                [
+                    (people[0], people[3], 1.0),
+                    (people[1], people[3], 1.0),
+                    (people[1], people[4], 1.0),
+                    (people[2], people[3], 1.0),
+                    (people[2], people[4], 1.0),
+                    (people[2], people[5], 1.0),
+                ],
+            )
+            .unwrap();
+
+        let expected = [
+            (0, 1.0),
+            (1, 2.0),
+            (2, 14.0 / 3.0),
+            (3, 12.0),
+            (4, 98.0 / 3.0),
+            (5, 92.0),
+        ];
+        let layer = context.get_layer(Contact::School);
+        for (order, expected_value) in expected {
+            assert_eq!(
+                context.degree_moment(Contact::School, order),
+                expected_value
+            );
+            assert_eq!(layer.degree_moment(order), expected_value);
+        }
+
+        // Matches computing each moment from degree_distribution.
+        let distribution = context.degree_distribution(Contact::School);
+        let connected: usize = distribution.iter().sum();
+        for order in 0..=5 {
+            let from_dist: f64 = distribution
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(degree, &count)| count as f64 * (degree as f64).powi(order as i32))
+                .sum::<f64>()
+                / connected as f64;
+            assert!((context.degree_moment(Contact::School, order) - from_dist).abs() < 1e-12);
+        }
+
+        // Very large order overflows to infinity for degree >= 2 and stays 1.0 for degree 1.
+        assert_eq!(
+            context.degree_moment(Contact::School, u32::MAX),
+            f64::INFINITY
+        );
+        context
+            .add_edge(Contact::Household, people[0], people[1], 1.0)
+            .unwrap();
+        assert_eq!(context.degree_moment(Contact::Household, u32::MAX), 1.0);
+    }
+
+    #[test]
+    fn degree_moments_on_undirected_network() {
+        let mut context = Context::new();
+        let people: Vec<PersonId> = (0..6)
+            .map(|_| context.add_entity(with!(Person, Age(0))).unwrap())
+            .collect();
+
+        // Star graph: center p0 has degree 3, leaves p1..p3 have degree 1, p4..p5 isolated.
+        context
+            .add_edges(
+                Partnership::Main,
+                [
+                    (people[0], people[1], ()),
+                    (people[0], people[2], ()),
+                    (people[0], people[3], ()),
+                ],
+            )
+            .unwrap();
+
+        let layer = context.get_layer(Partnership::Main);
+        assert_eq!(
+            context.degree_distribution(Partnership::Main),
+            vec![0, 3, 0, 1]
+        );
+        assert_eq!(layer.degree_distribution(), vec![0, 3, 0, 1]);
+        assert_eq!(context.mean_degree(Partnership::Main), 1.5);
+        assert_eq!(layer.mean_degree(), 1.5);
+        assert_eq!(context.degree_moment(Partnership::Main, 0), 1.0);
+        assert_eq!(context.degree_moment(Partnership::Main, 1), 1.5);
+        assert_eq!(context.degree_moment(Partnership::Main, 2), 3.0);
+        assert_eq!(context.degree_moment(Partnership::Main, 3), 7.5);
+        assert_eq!(layer.degree_moment(2), 3.0);
+        assert_eq!(layer.degree_moment(3), 7.5);
+
+        // Indexed star has a zero-count gap at degree 2; huge order must return infinity,
+        // not NaN from `0.0 * inf`.
+        context.index_degree_counts(Partnership::Main);
+        assert_eq!(
+            context.degree_moment(Partnership::Main, u32::MAX),
+            f64::INFINITY
+        );
+    }
+
+    #[test]
+    fn index_degree_counts_catches_up_and_stays_in_sync() {
+        let mut context = Context::new();
+        let people: Vec<PersonId> = (0..6)
+            .map(|_| context.add_entity(with!(Person, Age(0))).unwrap())
+            .collect();
+
+        // Enable indexing on Main before adding edges, and on Casual after adding edges.
+        context.index_degree_counts(Partnership::Main);
+        context.index_degree_counts(Partnership::Main);
+        assert!(context.degree_distribution(Partnership::Main).is_empty());
+        assert_eq!(context.mean_degree(Partnership::Main), 0.0);
+        assert_eq!(context.degree_moment(Partnership::Main, 2), 0.0);
+
+        let edges = [
+            (people[0], people[1], ()),
+            (people[0], people[2], ()),
+            (people[0], people[3], ()),
+            (people[1], people[2], ()),
+        ];
+        context.add_edges(Partnership::Main, edges).unwrap();
+        context.add_edges(Partnership::Casual, edges).unwrap();
+
+        // Catch up Casual after edges exist.
+        context.index_degree_counts(Partnership::Casual);
+        assert_eq!(
+            context.degree_distribution(Partnership::Main),
+            context.degree_distribution(Partnership::Casual)
+        );
+        // Degrees: p0=3, p1=2, p2=2, p3=1.
+        assert_eq!(
+            context.degree_distribution(Partnership::Main),
+            vec![0, 1, 2, 1]
+        );
+        assert_eq!(context.mean_degree(Partnership::Main), 2.0);
+        assert_eq!(context.degree_moment(Partnership::Main, 2), 18.0 / 4.0);
+        assert_eq!(context.degree_moment(Partnership::Casual, 2), 18.0 / 4.0);
+
+        // Rejected bulk add rolls back without corrupting the index.
+        let bad_batch = [(people[4], people[5], ()), (people[0], people[1], ())];
+        assert!(context.add_edges(Partnership::Main, bad_batch).is_err());
+        assert_eq!(
+            context.degree_distribution(Partnership::Main),
+            vec![0, 1, 2, 1]
+        );
+
+        // Updating an existing edge does not change degrees; adding via upsert does.
+        assert_eq!(
+            context
+                .add_or_update_edge(Partnership::Main, people[0], people[1], ())
+                .unwrap(),
+            Some(())
+        );
+        assert_eq!(
+            context.degree_distribution(Partnership::Main),
+            vec![0, 1, 2, 1]
+        );
+        assert_eq!(
+            context
+                .add_or_update_edge(Partnership::Main, people[4], people[5], ())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            context.degree_distribution(Partnership::Main),
+            vec![0, 3, 2, 1]
+        );
+
+        // Removal and clear keep the index active and accurate.
+        assert!(context
+            .remove_edge(Partnership::Main, people[0], people[3])
+            .is_some());
+        assert_eq!(
+            context.degree_distribution(Partnership::Main),
+            vec![0, 2, 3]
+        );
+
+        context.clear_layer(Partnership::Main);
+        assert!(context.degree_distribution(Partnership::Main).is_empty());
+        assert_eq!(context.mean_degree(Partnership::Main), 0.0);
+        assert_eq!(context.degree_moment(Partnership::Main, 2), 0.0);
+        // Casual is untouched.
+        assert_eq!(
+            context.degree_distribution(Partnership::Casual),
+            vec![0, 1, 2, 1]
+        );
+
+        // Adding edges after clear still updates the index.
+        context
+            .add_edge(Partnership::Main, people[0], people[1], ())
+            .unwrap();
+        assert_eq!(context.degree_distribution(Partnership::Main), vec![0, 2]);
+        assert_eq!(context.mean_degree(Partnership::Main), 1.0);
+        assert_eq!(context.degree_moment(Partnership::Main, u32::MAX), 1.0);
+
+        // A panicking batch iterator rolls back the degree index as well as the edges.
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let edges = std::iter::once((people[2], people[3], ())).chain(std::iter::once_with(
+                || -> (PersonId, PersonId, ()) { panic!("iterator failed") },
+            ));
+            let _ = context.add_edges(Partnership::Main, edges);
+        }));
+        assert!(panic_result.is_err());
+        assert_eq!(context.degree_distribution(Partnership::Main), vec![0, 2]);
+        assert_eq!(context.mean_degree(Partnership::Main), 1.0);
     }
 
     #[test]
@@ -1994,8 +2315,11 @@ mod test_api {
         assert_eq!(layer.get_degree(person4), 0);
         assert_eq!(
             context.degree_distribution(WeightedUndirected::Home),
-            vec![1, 0, 3]
+            vec![0, 0, 3]
         );
+        assert_eq!(layer.degree_distribution(), vec![0, 0, 3]);
+        assert_eq!(layer.mean_degree(), 2.0);
+        assert_eq!(layer.degree_moment(2), 4.0);
 
         // `iter()` yields each pair once, from lower id to higher id.
         let pairs: Vec<(PersonId, PersonId, f64)> = layer
