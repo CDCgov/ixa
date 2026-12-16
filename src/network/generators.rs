@@ -345,7 +345,12 @@ mod tests {
         const RUNS: usize = 1_000;
         const N: usize = 5;
         const PROBABILITIES: [f64; 2] = [0.2, 0.8];
-        const TOLERANCE: f64 = 0.03;
+        // Over RUNS trials, the number of times a particular edge appears is
+        // Binomial(RUNS, p). Therefore, its observed proportion has standard
+        // error sqrt(p * (1 - p) / RUNS). We test N * (N - 1) comparisons for
+        // each p, so the Bonferroni-adjusted two-sided 95% z score is
+        // z_(1 - 0.05 / (2 * N * (N - 1))) ~= 3.02.
+        const Z_SCORE: f64 = 3.02;
 
         for probability in PROBABILITIES {
             let mut edge_counts = [[0_usize; N]; N];
@@ -361,8 +366,12 @@ mod tests {
             for (left, counts) in edge_counts.iter().enumerate() {
                 for (right, &count) in counts.iter().enumerate().skip(left + 1) {
                     let observed_probability = count as f64 / RUNS as f64;
+                    // The tolerance is the adjusted z score multiplied by
+                    // the standard error of the observed edge probability.
+                    let standard_error = (probability * (1.0 - probability) / RUNS as f64).sqrt();
+                    let tolerance = Z_SCORE * standard_error;
                     assert!(
-                        (observed_probability - probability).abs() <= TOLERANCE,
+                        (observed_probability - probability).abs() <= tolerance,
                         "edge ({left}, {right}) appeared with probability {observed_probability:.4}, expected {probability}"
                     );
                 }
@@ -375,12 +384,16 @@ mod tests {
         const RUNS: usize = 1_000;
         const N: usize = 10;
         const PROBABILITIES: [f64; 2] = [0.2, 0.8];
-        const MEAN_TOLERANCE_SIGMAS: f64 = 2.0;
+        const BONFERRONI_Z_SCORE: f64 = 2.24;
         const VARIANCE_RELATIVE_TOLERANCE: f64 = 0.03;
 
         for probability in PROBABILITIES {
             let mut random = rng(0);
 
+            // There are K = N * (N - 1) / 2 possible undirected edges. Since
+            // each edge is present independently with probability p, the
+            // total edge count is Binomial(K, p), giving E[E] = K * p and
+            // Var(E) = K * p * (1 - p).
             let possible_edges = (N * (N - 1) / 2) as f64;
             let expected_edges = possible_edges * probability;
             let expected_edge_variance = possible_edges * probability * (1.0 - probability);
@@ -395,10 +408,14 @@ mod tests {
                 .collect();
 
             let observed_average = edge_counts.iter().sum::<f64>() / RUNS as f64;
-            let mean_standard_error = (expected_edge_variance / RUNS as f64).sqrt();
+            // The average of RUNS independent edge counts has standard error
+            // sqrt(Var(E) / RUNS). We test the two probabilities p and 1 - p,
+            // so Bonferroni correction gives z_(1 - 0.05 / (2 * 2)) ~= 2.24.
+            // Thus tolerance = 2.24 * sqrt(K * p * (1 - p) / RUNS).
+            let tolerance = BONFERRONI_Z_SCORE
+                * (possible_edges * probability * (1.0 - probability) / RUNS as f64).sqrt();
             assert!(
-                (observed_average - expected_edges).abs()
-                    <= MEAN_TOLERANCE_SIGMAS * mean_standard_error,
+                (observed_average - expected_edges).abs() <= tolerance,
                 "for probability {probability}, observed average edge count {observed_average:.4}, expected {expected_edges}"
             );
             let observed_variance = edge_counts
