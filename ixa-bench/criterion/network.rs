@@ -118,7 +118,7 @@ fn bench_network(c: &mut Criterion) {
         });
     });
 
-    let (context, people) = setup();
+    let (mut context, people) = setup();
 
     group.bench_function("iterate_all_layers_100k", |b| {
         b.iter(|| {
@@ -211,6 +211,20 @@ fn bench_network(c: &mut Criterion) {
             }
             black_box(picked)
         });
+    });
+
+    group.bench_function("mean_degree_100k", |b| {
+        b.iter(|| black_box(context.mean_degree(Contact::Community)));
+    });
+
+    group.bench_function("degree_moment_2_100k", |b| {
+        b.iter(|| black_box(context.degree_distribution(Contact::Community).moment(2)));
+    });
+
+    context.index_degree_counts(Contact::Community);
+
+    group.bench_function("degree_moment_2_indexed_100k", |b| {
+        b.iter(|| black_box(context.degree_distribution(Contact::Community).moment(2)));
     });
 
     group.finish();

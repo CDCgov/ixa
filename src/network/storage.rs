@@ -11,6 +11,7 @@ of a long list done once at the end instead of once per edge.
 */
 
 use crate::entity::{Entity, EntityId};
+use crate::network::degree::DegreeDistribution;
 use crate::network::edge::Edge;
 use crate::IxaError;
 
@@ -25,6 +26,72 @@ const DEFERRED_CHECK_LENGTH: usize = 32;
 const FILLED_LOG_SHARE: usize = 8;
 const FILLED_LOG_MINIMUM: usize = 1024;
 
+/// Optional histogram of positive out-degrees for a layer.
+///
+/// When enabled, `counts[d]` holds the number of entities with `d` outgoing edges,
+/// `counts[0]` is `0` whenever `counts` is non-empty, trailing zeros are trimmed so
+/// `counts` is empty when there are no edges, and `source_count` equals
+/// `counts.iter().sum()`.
+#[derive(Debug, Default)]
+struct DegreeIndex {
+    counts: Vec<usize>,
+    source_count: usize,
+}
+
+impl DegreeIndex {
+    fn from_lists<E: Entity, D>(lists: &[Vec<Edge<E, D>>]) -> Self {
+        let mut counts = Vec::new();
+        let mut source_count = 0;
+        for list in lists {
+            let degree = list.len();
+            if degree == 0 {
+                continue;
+            }
+            source_count += 1;
+            if degree >= counts.len() {
+                counts.resize(degree + 1, 0);
+            }
+            counts[degree] += 1;
+        }
+        Self {
+            counts,
+            source_count,
+        }
+    }
+
+    fn on_increment(&mut self, old_degree: usize) {
+        let new_degree = old_degree + 1;
+        if old_degree == 0 {
+            self.source_count += 1;
+        } else {
+            self.counts[old_degree] -= 1;
+        }
+        if new_degree >= self.counts.len() {
+            self.counts.resize(new_degree + 1, 0);
+        }
+        self.counts[new_degree] += 1;
+    }
+
+    fn on_decrement(&mut self, old_degree: usize) {
+        debug_assert!(old_degree >= 1);
+        let new_degree = old_degree - 1;
+        self.counts[old_degree] -= 1;
+        if new_degree == 0 {
+            self.source_count -= 1;
+        } else {
+            self.counts[new_degree] += 1;
+        }
+        while self.counts.last() == Some(&0) {
+            self.counts.pop();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.counts.clear();
+        self.source_count = 0;
+    }
+}
+
 pub(super) struct LayerStorage<E: Entity, D> {
     lists: Vec<Vec<Edge<E, D>>>,
     /// The total length of `lists`, kept in step by everything that adds or removes an edge.
@@ -33,6 +100,8 @@ pub(super) struct LayerStorage<E: Entity, D> {
     /// `clear`, so every list with an edge is in it (as may be emptied ones, and repeats).
     /// `None` once there are too many to be worth keeping, until the next `clear`.
     filled: Option<Vec<usize>>,
+    /// Optional per-degree counts enabled via `index_degree_counts`.
+    degree_index: Option<DegreeIndex>,
 }
 
 impl<E: Entity, D> Default for LayerStorage<E, D> {
@@ -41,6 +110,7 @@ impl<E: Entity, D> Default for LayerStorage<E, D> {
             lists: Vec::new(),
             edge_count: 0,
             filled: Some(Vec::new()),
+            degree_index: None,
         }
     }
 }
@@ -69,10 +139,14 @@ impl<E: Entity, D> LayerStorage<E, D> {
         if index >= self.lists.len() {
             self.lists.resize_with(index + 1, Vec::new);
         }
-        if self.lists[index].is_empty() {
+        let old_degree = self.lists[index].len();
+        if old_degree == 0 {
             self.note_filled(index);
         }
         self.lists[index].push(edge);
+        if let Some(degree_index) = &mut self.degree_index {
+            degree_index.on_increment(old_degree);
+        }
     }
 
     fn note_filled(&mut self, index: usize) {
@@ -118,7 +192,13 @@ impl<E: Entity, D> LayerStorage<E, D> {
     /// Swap-removes the edge at `pos`, a position from [`position`](Self::position).
     pub fn remove_at(&mut self, from: EntityId<E>, pos: usize) -> Edge<E, D> {
         self.edge_count -= 1;
-        self.lists[from.0].swap_remove(pos)
+        let list = &mut self.lists[from.0];
+        let old_degree = list.len();
+        let edge = list.swap_remove(pos);
+        if let Some(degree_index) = &mut self.degree_index {
+            degree_index.on_decrement(old_degree);
+        }
+        edge
     }
 
     pub fn get_edge(&self, from: EntityId<E>, to: EntityId<E>) -> Option<&Edge<E, D>> {
@@ -158,26 +238,62 @@ impl<E: Entity, D> LayerStorage<E, D> {
             .collect()
     }
 
-    /// Counts of entities by out-degree over ids `0..population`: `result[d]` is the
-    /// number of entities with degree `d`, so the result has `max degree + 1` entries,
-    /// at least one.
-    pub fn degree_distribution(&self, population: usize) -> Vec<usize> {
-        let mut distribution = vec![0];
+    /// Enables incremental degree-count indexing for this layer, catching up from any
+    /// existing edges. Idempotent if already enabled.
+    pub fn index_degree_counts(&mut self) {
+        if self.degree_index.is_some() {
+            return;
+        }
+        let degree_index = if self.edge_count == 0 {
+            DegreeIndex::default()
+        } else {
+            DegreeIndex::from_lists(&self.lists)
+        };
+        self.degree_index = Some(degree_index);
+    }
+
+    /// Out-degree distribution across entities `0..population`: `counts()[d]` is the
+    /// number of entities with `d` outgoing edges, including degree-0 entities.
+    pub fn degree_distribution(&self, population: usize) -> DegreeDistribution {
+        if population == 0 {
+            return DegreeDistribution::empty();
+        }
+        if self.edge_count == 0 {
+            return DegreeDistribution::from_parts(vec![population], population, 0);
+        }
+        if let Some(degree_index) = &self.degree_index {
+            let isolates = population.saturating_sub(degree_index.source_count);
+            let mut counts = degree_index.counts.clone();
+            counts[0] = isolates;
+            let entity_count = degree_index.source_count + isolates;
+            return DegreeDistribution::from_parts(counts, entity_count, self.edge_count);
+        }
+        let mut counts = vec![0];
         let mut connected = 0;
+        let mut degree_sum = 0;
         for list in self.lists.iter().take(population) {
             let degree = list.len();
-            // Entities without edges are counted by subtraction: most of a sparse layer.
             if degree == 0 {
                 continue;
             }
             connected += 1;
-            if degree >= distribution.len() {
-                distribution.resize(degree + 1, 0);
+            degree_sum += degree;
+            if degree >= counts.len() {
+                counts.resize(degree + 1, 0);
             }
-            distribution[degree] += 1;
+            counts[degree] += 1;
         }
-        distribution[0] = population - connected;
-        distribution
+        counts[0] = population - connected;
+        DegreeDistribution::from_parts(counts, population, degree_sum)
+    }
+
+    /// The mean out-degree across entities `0..population`, or `None` when `population`
+    /// is zero.
+    pub fn mean_degree(&self, population: usize) -> Option<f64> {
+        if population == 0 {
+            return None;
+        }
+        Some(self.edge_count as f64 / population as f64)
     }
 
     /// Removes every edge. Each entity's list keeps its allocation, so re-adding the
@@ -195,6 +311,9 @@ impl<E: Entity, D> LayerStorage<E, D> {
             self.filled = Some(Vec::new());
         }
         self.edge_count = 0;
+        if let Some(degree_index) = &mut self.degree_index {
+            degree_index.clear();
+        }
     }
 }
 
@@ -248,7 +367,12 @@ impl<E: Entity, D> Drop for Batch<'_, E, D> {
     fn drop(&mut self) {
         // Every entry stands for one edge at the end of its source's list.
         for &source in &self.appended {
-            self.storage.lists[source].pop();
+            let list = &mut self.storage.lists[source];
+            let old_degree = list.len();
+            list.pop();
+            if let Some(degree_index) = &mut self.storage.degree_index {
+                degree_index.on_decrement(old_degree);
+            }
         }
     }
 }
@@ -473,5 +597,110 @@ mod tests {
             DEFERRED_CHECK_LENGTH * 2
         );
         assert!(storage.get_edges(PersonId::new(5)).is_empty());
+    }
+
+    #[test]
+    fn dropped_batch_restores_degree_index() {
+        let mut storage = hub(DEFERRED_CHECK_LENGTH * 2);
+        let population = DEFERRED_CHECK_LENGTH * 2 + 10;
+        storage.index_degree_counts();
+        let before_distribution = storage.degree_distribution(population);
+        let before_mean = storage.mean_degree(population);
+
+        let mut batch = storage.batch(3);
+        batch.push(PersonId::new(0), edge(1000)).unwrap();
+        batch.push(PersonId::new(5), edge(0)).unwrap();
+        batch.push(PersonId::new(0), edge(1001)).unwrap();
+        drop(batch);
+
+        assert_eq!(storage.degree_distribution(population), before_distribution);
+        assert_eq!(storage.mean_degree(population), before_mean);
+        assert_eq!(storage.degree_index.as_ref().unwrap().source_count, 1);
+    }
+
+    #[test]
+    fn degree_index_matches_unindexed_through_mixed_changes() {
+        let mut indexed: LayerStorage<Person, ()> = LayerStorage::default();
+        indexed.index_degree_counts();
+        let mut unindexed: LayerStorage<Person, ()> = LayerStorage::default();
+        let mut caught_up: LayerStorage<Person, ()> = LayerStorage::default();
+
+        let population = 40;
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % bound
+        };
+
+        for step in 0..5_000 {
+            if step == 1_234 {
+                // Enable indexing mid-way and verify idempotency.
+                caught_up.index_degree_counts();
+                caught_up.index_degree_counts();
+            }
+            let from = PersonId::new(next(population));
+            let to = next(population);
+            match next(10) {
+                0..=4 => {
+                    let _ = indexed.add_edge(from, edge(to));
+                    let _ = unindexed.add_edge(from, edge(to));
+                    let _ = caught_up.add_edge(from, edge(to));
+                }
+                5..=6 => {
+                    let _ = indexed.remove_edge(from, PersonId::new(to));
+                    let _ = unindexed.remove_edge(from, PersonId::new(to));
+                    let _ = caught_up.remove_edge(from, PersonId::new(to));
+                }
+                7..=8 => {
+                    let neighbors: Vec<usize> = (0..4).map(|_| next(population)).collect();
+                    for storage in [&mut indexed, &mut unindexed, &mut caught_up] {
+                        let mut batch = storage.batch(4);
+                        let mut accepted = true;
+                        for &neighbor in &neighbors {
+                            accepted = accepted && batch.push(from, edge(neighbor)).is_ok();
+                        }
+                        if accepted {
+                            let _ = batch.commit();
+                        }
+                    }
+                }
+                _ => {
+                    if step % 500 == 0 {
+                        indexed.clear();
+                        unindexed.clear();
+                        caught_up.clear();
+                        assert!(indexed.degree_index.is_some());
+                    }
+                }
+            }
+
+            let expected_dist = unindexed.degree_distribution(population);
+            assert_eq!(indexed.degree_distribution(population), expected_dist);
+            assert_eq!(caught_up.degree_distribution(population), expected_dist);
+            assert_eq!(
+                indexed.mean_degree(population),
+                expected_dist.mean(),
+                "step {step}"
+            );
+            assert_eq!(
+                unindexed.mean_degree(population),
+                expected_dist.mean(),
+                "step {step}"
+            );
+
+            let degree_index = indexed.degree_index.as_ref().unwrap();
+            assert_ne!(degree_index.counts.last(), Some(&0));
+            if degree_index.source_count == 0 {
+                assert!(degree_index.counts.is_empty());
+            } else {
+                assert_eq!(degree_index.counts[0], 0);
+                assert_eq!(
+                    degree_index.counts.iter().sum::<usize>(),
+                    degree_index.source_count
+                );
+            }
+        }
     }
 }
