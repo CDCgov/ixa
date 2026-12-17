@@ -158,7 +158,7 @@ let active_mean = active.mean();
 
 `degree_distribution` and `mean_degree` cover the whole population of the
 network's entity type, including entities with degree `0`. `mean_degree` runs in
-O(1) time. All summary methods on `DegreeDistribution` return `Option<f64>`:
+O(1) time. All summary methods on `DegreeDistribution` return an `Option`:
 
 - `mean`, `moment`, and `variance` return `None` when the distribution covers
   zero entities (an empty population, or `without_isolates()` on a layer with no
