@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.0.0](https://github.com/CDCgov/ixa/compare/ixa-v5.1.0...ixa-v6.0.0) - 2026-12-14
+
+### Added
+
+- add undirected networks ([#1125](https://github.com/CDCgov/ixa/pull/1125))
+- random network generation ([#1129](https://github.com/CDCgov/ixa/pull/1129))
+- [**breaking**] replace run_with_args with IxaArgs and Context::from_args ([#1130](https://github.com/CDCgov/ixa/pull/1130))
+- add calendar, triggers, and profiling to PluginContext ([#1127](https://github.com/CDCgov/ixa/pull/1127))
+- add ConstantRateFn::with_delay for latent periods ([#1124](https://github.com/CDCgov/ixa/pull/1124))
+
+### Fixed
+
+- fetch setup template files from matching release tag
+
+### Other
+
+- fail docs build on rustdoc and mdbook warnings ([#1143](https://github.com/CDCgov/ixa/pull/1143))
+- test setup script branch flow against main
+- bump actions/create-github-app-token from 3.3.0 to 3.4.0 ([#1126](https://github.com/CDCgov/ixa/pull/1126))
+- rebuild the first model on core_epi with a parameters file ([#1132](https://github.com/CDCgov/ixa/pull/1132))
+- speed up plan queue ([#1133](https://github.com/CDCgov/ixa/pull/1133))
+- optimize RNG lookup, sample_weighted, and reservoir counting ([#1134](https://github.com/CDCgov/ixa/pull/1134))
+- speed up EmpiricalRateFn lookups with a guide table ([#1121](https://github.com/CDCgov/ixa/pull/1121))
+
 ## [5.1.0](https://github.com/CDCgov/ixa/compare/ixa-v5.0.0...ixa-v5.1.0) - 2026-11-21
 
 ### Added
