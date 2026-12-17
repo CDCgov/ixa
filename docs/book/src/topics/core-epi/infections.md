@@ -9,8 +9,17 @@ A person's infectiousness is a rate function of time since infection, fixed
 when they are infected. `draw_infectiousness_rate_fn` returns a `RateAssignment`:
 
 - an individual rate function (built-in rate types convert with `.into()`), or
-- `RateAssignment::Library(index)`, an index into shared curves loaded at setup
-  with `load_infectiousness_rate_library`.
+- `RateAssignment::library(index)` (or `RateAssignment::Library(index)`), an
+  index into shared curves loaded at setup with
+  `load_infectiousness_rate_library`. Chain `.scaled(factor)` and/or
+  `.delayed(latent)` on any `RateAssignment` to apply a per-person multiplier or
+  latent period without cloning the underlying curve:
+
+  ```rust
+  RateAssignment::library(curve_index)
+      .scaled(individual_dispersion)
+      .delayed(latent_period)
+  ```
 
 The built-in rate functions are:
 
