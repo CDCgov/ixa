@@ -4,6 +4,7 @@
 
 */
 
+use super::degree::DegreeDistribution;
 use super::edge::Edge;
 use super::registry::Network;
 use super::storage::LayerStorage;
@@ -14,6 +15,7 @@ use crate::entity::EntityId;
 /// so reading many entities through a view is faster than the same calls on the context.
 pub struct LayerView<'a, N: Network> {
     storage: &'a LayerStorage<N::Entity, N::Data>,
+    population: usize,
 }
 
 // Derives would require `N: Clone` and `N: Copy` bounds the view does not need.
@@ -26,8 +28,11 @@ impl<N: Network> Clone for LayerView<'_, N> {
 impl<N: Network> Copy for LayerView<'_, N> {}
 
 impl<'a, N: Network> LayerView<'a, N> {
-    pub(super) fn new(storage: &'a LayerStorage<N::Entity, N::Data>) -> Self {
-        Self { storage }
+    pub(super) fn new(storage: &'a LayerStorage<N::Entity, N::Data>, population: usize) -> Self {
+        Self {
+            storage,
+            population,
+        }
     }
 
     /// The number of edges in the layer (each direction in a directed network, each pair
@@ -89,26 +94,17 @@ impl<'a, N: Network> LayerView<'a, N> {
         self.storage.get_edges(entity).len()
     }
 
-    /// The out-degree distribution of the layer over entities with at least one outgoing
-    /// edge: `result[d]` is the number of entities with `d` outgoing edges (`result[0]`
-    /// is `0` when non-empty), or empty when the layer has no edges.
+    /// The out-degree distribution of the layer over the whole population (including
+    /// degree-0 entities).
     #[must_use]
-    pub fn degree_distribution(&self) -> Vec<usize> {
-        self.storage.degree_distribution()
+    pub fn degree_distribution(&self) -> DegreeDistribution {
+        self.storage.degree_distribution(self.population)
     }
 
-    /// The mean out-degree (first raw moment) of entities with at least one outgoing edge,
-    /// or `0.0` when the layer has no edges.
+    /// The mean out-degree across the whole population, or `None` when there are no
+    /// entities of this type. Runs in O(1) time.
     #[must_use]
-    pub fn mean_degree(&self) -> f64 {
-        self.storage.mean_degree()
-    }
-
-    /// The `order`-th raw moment of the out-degree distribution over entities with at
-    /// least one outgoing edge: the mean of `degree^order` across those entities, or
-    /// `0.0` when the layer has no edges.
-    #[must_use]
-    pub fn degree_moment(&self, order: u32) -> f64 {
-        self.storage.degree_moment(order)
+    pub fn mean_degree(&self) -> Option<f64> {
+        self.storage.mean_degree(self.population)
     }
 }

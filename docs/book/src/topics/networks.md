@@ -141,40 +141,51 @@ gap, so order is only stable while no edge is removed.
 ### Degree distribution and moments
 
 ```rust
-let distribution = context.degree_distribution(Contact::Household); // counts[d] for d >= 1
-let mean = context.mean_degree(Contact::Household);                 // first raw moment, E[d]
-let second_moment = context.degree_moment(Contact::Household, 2);   // second raw moment, E[d^2]
+let mean = context.mean_degree(Contact::Household); // O(1) across the whole population
 
-// Variance and excess degree follow directly from the raw moments.
-let variance = second_moment - mean * mean;
-let excess_degree = if mean > 0.0 {
-    (second_moment - mean) / mean
-} else {
-    0.0
-};
+let dist = context.degree_distribution(Contact::Household);
+let counts = dist.counts();              // counts[d] = entities with degree d, including 0
+let second_moment = dist.moment(2);      // second raw moment, E[d^2]
+let variance = dist.variance();          // population variance
+let skewness = dist.skewness();          // third standardized moment
+let kurtosis = dist.kurtosis();          // fourth standardized moment (3.0 for normal)
+let excess_degree = dist.excess_degree(); // (E[d^2] - E[d]) / E[d]
+
+// Exclude degree-0 entities (for example, adults in a school layer).
+let active = dist.without_isolates();
+let active_mean = active.mean();
 ```
 
-`degree_distribution`, `mean_degree`, and `degree_moment` cover only entities
-with at least one outgoing edge: entities with no outgoing edges are left out.
-When a layer has no edges, `degree_distribution` returns an empty `Vec`, and
-`mean_degree` and `degree_moment` return `0.0`. For a non-empty layer,
-`counts[0]` is `0` so `counts[d]` still gives the count of entities with degree
-`d`, `degree_moment(layer, 0)` is `1.0`, and `degree_moment(layer, 1)` equals
-`mean_degree(layer)`.
+`degree_distribution` and `mean_degree` cover the whole population of the
+network's entity type, including entities with degree `0`. `mean_degree` runs in
+O(1) time. All summary methods on `DegreeDistribution` return `Option<f64>`:
 
-By default these methods compute on demand by scanning the layer, with no extra
-work on edge mutations. If a model queries them frequently, call
-`context.index_degree_counts(layer)` once to maintain per-degree counts
-incrementally as edges change (it catches up from any existing edges and is
-idempotent):
+- `mean`, `moment`, and `variance` return `None` when the distribution covers
+  zero entities (an empty population, or `without_isolates()` on a layer with no
+  edges).
+- `variance` is the population variance (it divides by `entity_count()`, not one
+  less).
+- `skewness` and `kurtosis` are the third and fourth standardized moments (so
+  kurtosis is `3.0` for a normal distribution; subtract 3 for excess kurtosis)
+  and return `None` when the distribution is empty or every entity has the same
+  degree.
+- `excess_degree` returns `(E[d^2] - E[d]) / E[d]`, or `None` when the layer has
+  no edges. On an undirected (or symmetric bidirectional) network, this is the
+  expected number of other edges on a neighbor reached along a random edge, and
+  it is the same with or without isolates.
+
+By default `degree_distribution` scans the layer once on demand, with no extra
+work on edge mutations, and all moment calls on the returned `DegreeDistribution`
+run in O(max degree) time. If a model queries `degree_distribution` frequently in
+a tight loop, call `context.index_degree_counts(layer)` once to maintain
+per-degree counts incrementally as edges change (it catches up from any existing
+edges and is idempotent):
 
 ```rust
 context.index_degree_counts(Contact::Household);
 ```
 
-With the index enabled, `mean_degree` runs in O(1) time, and
-`degree_distribution` and `degree_moment` run in O(max degree) time for any
-order.
+With the index enabled, `degree_distribution` itself runs in O(max degree) time.
 
 ### A whole layer
 
@@ -187,9 +198,8 @@ is faster through it than through the context.
 let partnerships = context.get_layer(Contact::Household);
 
 partnerships.edge_count();          // same as context.get_edge_count(..)
-partnerships.degree_distribution(); // same as context.degree_distribution(..)
 partnerships.mean_degree();         // same as context.mean_degree(..)
-partnerships.degree_moment(2);      // same as context.degree_moment(.., 2)
+partnerships.degree_distribution(); // same as context.degree_distribution(..)
 partnerships.get_degree(p1);
 partnerships.get_edges(p1);         // &[Edge]
 

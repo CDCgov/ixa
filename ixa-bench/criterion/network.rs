@@ -218,17 +218,13 @@ fn bench_network(c: &mut Criterion) {
     });
 
     group.bench_function("degree_moment_2_100k", |b| {
-        b.iter(|| black_box(context.degree_moment(Contact::Community, 2)));
+        b.iter(|| black_box(context.degree_distribution(Contact::Community).moment(2)));
     });
 
     context.index_degree_counts(Contact::Community);
 
-    group.bench_function("mean_degree_indexed_100k", |b| {
-        b.iter(|| black_box(context.mean_degree(Contact::Community)));
-    });
-
     group.bench_function("degree_moment_2_indexed_100k", |b| {
-        b.iter(|| black_box(context.degree_moment(Contact::Community, 2)));
+        b.iter(|| black_box(context.degree_distribution(Contact::Community).moment(2)));
     });
 
     group.finish();

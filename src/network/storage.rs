@@ -11,6 +11,7 @@ of a long list done once at the end instead of once per edge.
 */
 
 use crate::entity::{Entity, EntityId};
+use crate::network::degree::DegreeDistribution;
 use crate::network::edge::Edge;
 use crate::IxaError;
 
@@ -88,18 +89,6 @@ impl DegreeIndex {
     fn clear(&mut self) {
         self.counts.clear();
         self.source_count = 0;
-    }
-
-    fn average(&self, term: impl Fn(f64) -> f64) -> f64 {
-        debug_assert!(self.source_count > 0);
-        let mut sum = 0.0;
-        for (degree, &count) in self.counts.iter().enumerate().skip(1) {
-            if count == 0 {
-                continue;
-            }
-            sum += count as f64 * term(degree as f64);
-        }
-        sum / self.source_count as f64
     }
 }
 
@@ -263,74 +252,48 @@ impl<E: Entity, D> LayerStorage<E, D> {
         self.degree_index = Some(degree_index);
     }
 
-    /// Counts of entities with at least one outgoing edge, by out-degree: `result[d]` is
-    /// the number of entities with degree `d` (`result[0]` is `0` when non-empty), or
-    /// empty when the layer has no edges.
-    pub fn degree_distribution(&self) -> Vec<usize> {
+    /// Out-degree distribution across entities `0..population`: `counts()[d]` is the
+    /// number of entities with `d` outgoing edges, including degree-0 entities.
+    pub fn degree_distribution(&self, population: usize) -> DegreeDistribution {
+        if population == 0 {
+            return DegreeDistribution::empty();
+        }
+        if self.edge_count == 0 {
+            return DegreeDistribution::from_parts(vec![population], population, 0);
+        }
         if let Some(degree_index) = &self.degree_index {
-            return degree_index.counts.clone();
+            let isolates = population.saturating_sub(degree_index.source_count);
+            let mut counts = degree_index.counts.clone();
+            counts[0] = isolates;
+            let entity_count = degree_index.source_count + isolates;
+            return DegreeDistribution::from_parts(counts, entity_count, self.edge_count);
         }
-        if self.edge_count == 0 {
-            return Vec::new();
-        }
-        DegreeIndex::from_lists(&self.lists).counts
-    }
-
-    /// The mean out-degree of entities with at least one outgoing edge, or `0.0` when the
-    /// layer has no edges.
-    pub fn mean_degree(&self) -> f64 {
-        if self.edge_count == 0 {
-            return 0.0;
-        }
-        let connected = match &self.degree_index {
-            Some(degree_index) => degree_index.source_count,
-            None => self.lists.iter().filter(|list| !list.is_empty()).count(),
-        };
-        debug_assert!(connected > 0);
-        self.edge_count as f64 / connected as f64
-    }
-
-    /// The `order`-th raw moment of the out-degree distribution over entities with at
-    /// least one outgoing edge, or `0.0` when the layer has no edges.
-    pub fn degree_moment(&self, order: u32) -> f64 {
-        if self.edge_count == 0 {
-            return 0.0;
-        }
-        match order {
-            0 => 1.0,
-            1 => self.mean_degree(),
-            2 => self.average_degree_term(|degree| degree * degree),
-            3 => self.average_degree_term(|degree| degree * degree * degree),
-            4 => self.average_degree_term(|degree| {
-                let squared = degree * degree;
-                squared * squared
-            }),
-            _ => match i32::try_from(order) {
-                Ok(exponent) => self.average_degree_term(|degree| degree.powi(exponent)),
-                Err(_) => {
-                    let exponent = f64::from(order);
-                    self.average_degree_term(|degree| degree.powf(exponent))
-                }
-            },
-        }
-    }
-
-    fn average_degree_term(&self, term: impl Fn(f64) -> f64) -> f64 {
-        if let Some(degree_index) = &self.degree_index {
-            return degree_index.average(term);
-        }
-        let mut sum = 0.0;
-        let mut connected = 0_usize;
-        for list in &self.lists {
+        let mut counts = vec![0];
+        let mut connected = 0;
+        let mut degree_sum = 0;
+        for list in self.lists.iter().take(population) {
             let degree = list.len();
             if degree == 0 {
                 continue;
             }
             connected += 1;
-            sum += term(degree as f64);
+            degree_sum += degree;
+            if degree >= counts.len() {
+                counts.resize(degree + 1, 0);
+            }
+            counts[degree] += 1;
         }
-        debug_assert!(connected > 0);
-        sum / connected as f64
+        counts[0] = population - connected;
+        DegreeDistribution::from_parts(counts, population, degree_sum)
+    }
+
+    /// The mean out-degree across entities `0..population`, or `None` when `population`
+    /// is zero.
+    pub fn mean_degree(&self, population: usize) -> Option<f64> {
+        if population == 0 {
+            return None;
+        }
+        Some(self.edge_count as f64 / population as f64)
     }
 
     /// Removes every edge. Each entity's list keeps its allocation, so re-adding the
@@ -639,10 +602,10 @@ mod tests {
     #[test]
     fn dropped_batch_restores_degree_index() {
         let mut storage = hub(DEFERRED_CHECK_LENGTH * 2);
+        let population = DEFERRED_CHECK_LENGTH * 2 + 10;
         storage.index_degree_counts();
-        let before_distribution = storage.degree_distribution();
-        let before_mean = storage.mean_degree();
-        let before_second = storage.degree_moment(2);
+        let before_distribution = storage.degree_distribution(population);
+        let before_mean = storage.mean_degree(population);
 
         let mut batch = storage.batch(3);
         batch.push(PersonId::new(0), edge(1000)).unwrap();
@@ -650,9 +613,8 @@ mod tests {
         batch.push(PersonId::new(0), edge(1001)).unwrap();
         drop(batch);
 
-        assert_eq!(storage.degree_distribution(), before_distribution);
-        assert_eq!(storage.mean_degree(), before_mean);
-        assert_eq!(storage.degree_moment(2), before_second);
+        assert_eq!(storage.degree_distribution(population), before_distribution);
+        assert_eq!(storage.mean_degree(population), before_mean);
         assert_eq!(storage.degree_index.as_ref().unwrap().source_count, 1);
     }
 
@@ -714,9 +676,19 @@ mod tests {
                 }
             }
 
-            let expected_dist = unindexed.degree_distribution();
-            assert_eq!(indexed.degree_distribution(), expected_dist);
-            assert_eq!(caught_up.degree_distribution(), expected_dist);
+            let expected_dist = unindexed.degree_distribution(population);
+            assert_eq!(indexed.degree_distribution(population), expected_dist);
+            assert_eq!(caught_up.degree_distribution(population), expected_dist);
+            assert_eq!(
+                indexed.mean_degree(population),
+                expected_dist.mean(),
+                "step {step}"
+            );
+            assert_eq!(
+                unindexed.mean_degree(population),
+                expected_dist.mean(),
+                "step {step}"
+            );
 
             let degree_index = indexed.degree_index.as_ref().unwrap();
             assert_ne!(degree_index.counts.last(), Some(&0));
@@ -727,23 +699,6 @@ mod tests {
                 assert_eq!(
                     degree_index.counts.iter().sum::<usize>(),
                     degree_index.source_count
-                );
-            }
-
-            assert_eq!(indexed.mean_degree(), unindexed.mean_degree());
-            assert_eq!(caught_up.mean_degree(), unindexed.mean_degree());
-            for order in 0..=5 {
-                let expected = unindexed.degree_moment(order);
-                let actual = indexed.degree_moment(order);
-                let actual_caught_up = caught_up.degree_moment(order);
-                let tolerance = 1e-12_f64.max(expected.abs() * 1e-12);
-                assert!(
-                    (actual - expected).abs() <= tolerance,
-                    "step {step} order {order}: indexed {actual} != unindexed {expected}"
-                );
-                assert!(
-                    (actual_caught_up - expected).abs() <= tolerance,
-                    "step {step} order {order}: caught_up {actual_caught_up} != unindexed {expected}"
                 );
             }
         }
