@@ -284,9 +284,12 @@ assert_eq!(
 // 4. Inherit a value from the nearest parent that sets one (Central Health District).
 let mask_factor = context
     .ancestors(lincoln_high)
+    .into_iter()
     .find_map(|zone| context.node_data(zone).mask_factor)
     .unwrap_or(1.0);
 assert_eq!(mask_factor, 0.6);
+// `ancestors` returns an entity set, so it also answers membership directly.
+assert!(context.ancestors(lincoln_high).contains(central_health));
 
 // 5. List everything inside a region (the region itself and all descendants).
 let inside_health_district = context.subtree(central_health);
@@ -329,7 +332,7 @@ struct PlaceData {
 | `context.node_data(node)` / `context.node_data_mut(node)` | Reads or updates the data stored on `node` |
 | `context.parent_of(node)` | Returns the first direct parent of `node`, or `None` if it is a top-level node |
 | `context.parents_of(node)` | Returns all direct parents of `node` |
-| `context.ancestors(node)` | Walks `node` and all of its parents, grandparents, and so on |
+| `context.ancestors(node)` | Returns the set of `node` and all of its parents, grandparents, and so on; iterating it starts at `node` and moves upward |
 | `context.ancestor_at_level(node, level)` | Returns the first node in `context.ancestors(node)` at `level`, if any |
 | `context.ancestors_at_level(node, level)` | Iterates over every node in `context.ancestors(node)` at `level` (for multi-parent DAGs) |
 | `context.nodes_at_level(level)` | Returns every node created at `level`, in creation order |

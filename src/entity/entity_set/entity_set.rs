@@ -109,6 +109,7 @@ impl<'a, E: Entity> EntitySet<'a, E> {
     }
 
     /// Create an entity set from a single source set.
+    #[inline]
     pub(crate) fn from_source(source: SourceSet<'a, E>) -> Self {
         Self::new(EntitySetInner::Source(source))
     }
@@ -571,6 +572,7 @@ impl<'a, E: Entity> IntoIterator for EntitySet<'a, E> {
     type Item = EntityId<E>;
     type IntoIter = EntitySetIterator<'a, E>;
 
+    #[inline]
     fn into_iter(self) -> Self::IntoIter {
         EntitySetIterator::new(self)
     }

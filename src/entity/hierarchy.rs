@@ -18,6 +18,7 @@ use std::hash::Hash;
 use smallvec::SmallVec;
 
 use crate::data_structures::id_registry::IdRegistry;
+use crate::entity::entity_set::{EntitySet, SourceSet};
 use crate::entity::{ContextEntitiesExt, Entity, EntityId};
 use crate::{Context, ContextBase, HashMap, HashSet, IxaError};
 
@@ -486,76 +487,37 @@ fn check_hierarchy_acyclic<K: Debug>(
 
 const NO_PARENT: u32 = u32::MAX;
 
-/// Backing storage for one [`Hierarchy`], laid out as separate dense arrays so
-/// hot ancestor walks only touch 4-byte parent indices without loading
-/// children lists or payloads into cache. Nodes with multiple parents spill
-/// their extra parents into `extra_parents`.
-#[doc(hidden)]
-pub struct HierarchyStore<H: Hierarchy> {
+/// Parent links of one hierarchy: each node's first parent in a dense array,
+/// and any further parents in a side map that stays empty for a tree.
+pub(crate) struct ParentLinks {
     parents: Vec<u32>,
     extra_parents: HashMap<u32, SmallVec<[u32; 2]>>,
-    levels: Vec<H::Level>,
-    data: Vec<H::Data>,
-    children: Vec<Vec<EntityId<H>>>,
 }
 
-impl<H: Hierarchy> Default for HierarchyStore<H> {
-    fn default() -> Self {
-        Self {
-            parents: Vec::new(),
-            extra_parents: HashMap::default(),
-            levels: Vec::new(),
-            data: Vec::new(),
-            children: Vec::new(),
-        }
-    }
-}
-
-impl<H: Hierarchy> HierarchyStore<H> {
+impl ParentLinks {
     #[inline]
-    fn parent_index(&self, id: EntityId<H>) -> u32 {
+    fn is_tree(&self) -> bool {
+        self.extra_parents.is_empty()
+    }
+
+    #[inline]
+    fn parent_index(&self, node: u32) -> u32 {
         *self
             .parents
-            .get(id.0)
+            .get(node as usize)
             .expect("node was not created with add_node")
     }
 
+    /// Whether `target` is `node` or one of its ancestors.
     #[inline]
-    fn parent_of(&self, id: EntityId<H>) -> Option<EntityId<H>> {
-        let parent = self.parent_index(id);
-        (parent != NO_PARENT).then(|| EntityId::new(parent as usize))
-    }
-
-    fn parents_of(&self, id: EntityId<H>) -> SmallVec<[EntityId<H>; 2]> {
-        let mut result = SmallVec::new();
-        let primary = self.parent_index(id);
-        if primary != NO_PARENT {
-            result.push(EntityId::new(primary as usize));
-        }
-        if !self.extra_parents.is_empty() {
-            if let Some(extra) = self.extra_parents.get(&(id.0 as u32)) {
-                for &parent in extra {
-                    result.push(EntityId::new(parent as usize));
-                }
-            }
-        }
-        result
-    }
-
-    #[inline]
-    fn contains(&self, ancestor: EntityId<H>, node: EntityId<H>) -> bool {
-        let target = ancestor.0 as u32;
-        let current = node.0 as u32;
-        if current == target {
+    fn contains(&self, target: u32, node: u32) -> bool {
+        if node == target {
             return true;
         }
-        if self.extra_parents.is_empty() {
-            let mut cursor = current;
+        if self.is_tree() {
+            let mut cursor = node;
             loop {
-                let parent = *self
-                    .parents
-                    .get(cursor as usize)
-                    .expect("node was not created with add_node");
+                let parent = self.parent_index(cursor);
                 if parent == NO_PARENT {
                     return false;
                 }
@@ -565,7 +527,7 @@ impl<H: Hierarchy> HierarchyStore<H> {
                 cursor = parent;
             }
         }
-        self.contains_dag(target, current)
+        self.contains_dag(target, node)
     }
 
     fn contains_dag(&self, target: u32, start: u32) -> bool {
@@ -574,10 +536,7 @@ impl<H: Hierarchy> HierarchyStore<H> {
         stack.push(start);
         visited.push(start);
         while let Some(current) = stack.pop() {
-            let primary = *self
-                .parents
-                .get(current as usize)
-                .expect("node was not created with add_node");
+            let primary = self.parent_index(current);
             if primary != NO_PARENT {
                 if primary == target {
                     return true;
@@ -601,6 +560,184 @@ impl<H: Hierarchy> HierarchyStore<H> {
         }
         false
     }
+}
+
+/// The set holding one node and all of its ancestors: the source behind the
+/// [`EntitySet`] that [`ContextHierarchyExt::ancestors`] returns.
+#[derive(Clone, Copy)]
+pub(crate) struct AncestorSource<'a> {
+    links: &'a ParentLinks,
+    start: u32,
+}
+
+impl<'a> AncestorSource<'a> {
+    // Kept out of line: inlined into `SourceSet::contains`, the walk made that
+    // function too large to inline into the query intersection loop.
+    #[inline(never)]
+    pub(crate) fn contains(self, node: usize) -> bool {
+        match u32::try_from(node) {
+            Ok(node) => self.links.contains(node, self.start),
+            Err(_) => false,
+        }
+    }
+
+    /// Counts by walking, so the cost grows with the depth of the hierarchy.
+    pub(crate) fn len(self) -> usize {
+        self.walk().count()
+    }
+
+    pub(crate) fn same_set(&self, other: &Self) -> bool {
+        std::ptr::eq(self.links, other.links) && self.start == other.start
+    }
+
+    #[inline]
+    pub(crate) fn walk(self) -> AncestorWalk<'a> {
+        let breadth_first = if self.links.is_tree() {
+            None
+        } else {
+            Some(BreadthFirst::starting_at(self.start))
+        };
+        AncestorWalk {
+            links: self.links,
+            start: self.start,
+            next: self.start,
+            breadth_first,
+        }
+    }
+}
+
+/// Walk state for a hierarchy where some node has several parents. `order`
+/// holds every node found so far, which makes it both the queue and the
+/// record of what was already visited.
+struct BreadthFirst {
+    order: SmallVec<[u32; 16]>,
+    cursor: usize,
+}
+
+impl BreadthFirst {
+    #[inline(never)]
+    fn starting_at(start: u32) -> Box<Self> {
+        let mut order = SmallVec::new();
+        order.push(start);
+        Box::new(Self { order, cursor: 0 })
+    }
+
+    // Out of line, and given only this heap state: `AncestorWalk::next` is
+    // inlined into the entity set iterator shared by every query, and a call
+    // there that took a pointer to the iterator made the query loops slower.
+    #[inline(never)]
+    fn advance(&mut self, links: &ParentLinks) -> Option<usize> {
+        let current = *self.order.get(self.cursor)?;
+        self.cursor += 1;
+        let primary = links.parent_index(current);
+        if primary != NO_PARENT && !self.order.contains(&primary) {
+            self.order.push(primary);
+        }
+        if let Some(extra) = links.extra_parents.get(&current) {
+            for &parent in extra {
+                if !self.order.contains(&parent) {
+                    self.order.push(parent);
+                }
+            }
+        }
+        Some(current as usize)
+    }
+}
+
+/// Iterates an [`AncestorSource`]: the node first, then its ancestors from
+/// nearest to farthest. A tree follows the parent array with no allocation;
+/// a hierarchy with multi-parent nodes is walked breadth first, each node once.
+pub(crate) struct AncestorWalk<'a> {
+    links: &'a ParentLinks,
+    start: u32,
+    next: u32,
+    breadth_first: Option<Box<BreadthFirst>>,
+}
+
+impl AncestorWalk<'_> {
+    /// Whether `node` is in the set this walk started from.
+    #[inline]
+    pub(crate) fn contains(&self, node: usize) -> bool {
+        let source = AncestorSource {
+            links: self.links,
+            start: self.start,
+        };
+        source.contains(node)
+    }
+}
+
+impl Iterator for AncestorWalk<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if let Some(breadth_first) = self.breadth_first.as_deref_mut() {
+            return breadth_first.advance(self.links);
+        }
+        let current = self.next;
+        if current == NO_PARENT {
+            return None;
+        }
+        self.next = self.links.parent_index(current);
+        Some(current as usize)
+    }
+}
+
+impl std::iter::FusedIterator for AncestorWalk<'_> {}
+
+/// Backing storage for one [`Hierarchy`], laid out as separate dense arrays so
+/// hot ancestor walks only touch 4-byte parent indices without loading
+/// children lists or payloads into cache.
+#[doc(hidden)]
+pub struct HierarchyStore<H: Hierarchy> {
+    links: ParentLinks,
+    levels: Vec<H::Level>,
+    data: Vec<H::Data>,
+    children: Vec<Vec<EntityId<H>>>,
+}
+
+impl<H: Hierarchy> Default for HierarchyStore<H> {
+    fn default() -> Self {
+        Self {
+            links: ParentLinks {
+                parents: Vec::new(),
+                extra_parents: HashMap::default(),
+            },
+            levels: Vec::new(),
+            data: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+}
+
+impl<H: Hierarchy> HierarchyStore<H> {
+    #[inline]
+    fn parent_of(&self, id: EntityId<H>) -> Option<EntityId<H>> {
+        let parent = self.links.parent_index(id.0 as u32);
+        (parent != NO_PARENT).then(|| EntityId::new(parent as usize))
+    }
+
+    fn parents_of(&self, id: EntityId<H>) -> SmallVec<[EntityId<H>; 2]> {
+        let mut result = SmallVec::new();
+        let primary = self.links.parent_index(id.0 as u32);
+        if primary != NO_PARENT {
+            result.push(EntityId::new(primary as usize));
+        }
+        if !self.links.is_tree() {
+            if let Some(extra) = self.links.extra_parents.get(&(id.0 as u32)) {
+                for &parent in extra {
+                    result.push(EntityId::new(parent as usize));
+                }
+            }
+        }
+        result
+    }
+
+    /// Whether `ancestor` is `node` or one of its ancestors.
+    #[inline]
+    fn contains(&self, ancestor: EntityId<H>, node: EntityId<H>) -> bool {
+        self.links.contains(ancestor.0 as u32, node.0 as u32)
+    }
 
     fn add_parent_unchecked(&mut self, child: EntityId<H>, parent: EntityId<H>) {
         assert!(
@@ -609,70 +746,20 @@ impl<H: Hierarchy> HierarchyStore<H> {
         );
         let child_idx = u32::try_from(child.0).expect("too many hierarchy nodes");
         let parent_idx = u32::try_from(parent.0).expect("too many hierarchy nodes");
-        let primary = self.parents[child.0];
+        let primary = self.links.parents[child.0];
         if primary == parent_idx {
             return;
         }
         if primary == NO_PARENT {
-            self.parents[child.0] = parent_idx;
+            self.links.parents[child.0] = parent_idx;
         } else {
-            let extra = self.extra_parents.entry(child_idx).or_default();
+            let extra = self.links.extra_parents.entry(child_idx).or_default();
             if extra.contains(&parent_idx) {
                 return;
             }
             extra.push(parent_idx);
         }
         self.children[parent.0].push(child);
-    }
-}
-
-enum AncestorsInner<H: Hierarchy> {
-    Tree {
-        next: Option<EntityId<H>>,
-    },
-    Dag {
-        queue: VecDeque<u32>,
-        visited: SmallVec<[u32; 16]>,
-    },
-}
-
-/// Iterator over a node and its ancestors, starting with the node itself and
-/// walking upward. Zero-allocation for single-parent trees; deduplicated
-/// breadth-first order for multi-parent DAGs.
-pub struct Ancestors<'a, H: Hierarchy> {
-    store: &'a HierarchyStore<H>,
-    inner: AncestorsInner<H>,
-}
-
-impl<H: Hierarchy> Iterator for Ancestors<'_, H> {
-    type Item = EntityId<H>;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            AncestorsInner::Tree { next } => {
-                let current = (*next)?;
-                *next = self.store.parent_of(current);
-                Some(current)
-            }
-            AncestorsInner::Dag { queue, visited } => {
-                let current = queue.pop_front()?;
-                let primary = self.store.parents[current as usize];
-                if primary != NO_PARENT && !visited.contains(&primary) {
-                    visited.push(primary);
-                    queue.push_back(primary);
-                }
-                if let Some(extra) = self.store.extra_parents.get(&current) {
-                    for &parent in extra {
-                        if !visited.contains(&parent) {
-                            visited.push(parent);
-                            queue.push_back(parent);
-                        }
-                    }
-                }
-                Some(EntityId::new(current as usize))
-            }
-        }
     }
 }
 
@@ -695,10 +782,10 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         let store = L::Hierarchy::store_mut(self);
         assert_eq!(
             id.0,
-            store.parents.len(),
+            store.links.parents.len(),
             "hierarchy nodes must be created with add_node"
         );
-        store.parents.push(NO_PARENT);
+        store.links.parents.push(NO_PARENT);
         store.levels.push(level);
         store.data.push(data);
         store.children.push(Vec::new());
@@ -831,7 +918,15 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         node: EntityId<H>,
         level: H::Level,
     ) -> impl Iterator<Item = EntityId<H>> + '_ {
-        self.ancestors(node)
+        // Walks the parent links directly: going through the entity set that
+        // `ancestors` returns costs a few nanoseconds per call.
+        let source = AncestorSource {
+            links: &H::store(self).links,
+            start: node.0 as u32,
+        };
+        source
+            .walk()
+            .map(EntityId::new)
             .filter(move |&id| self.node_level(id) == level)
     }
 
@@ -875,22 +970,16 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         H::store(self).parents_of(node).into_vec()
     }
 
-    /// Iterator over `node` and all its ancestors (starting with `node` itself).
+    /// The set of `node` and all its ancestors. Iterating it visits `node`
+    /// first, then its ancestors from nearest to farthest; combining it with
+    /// another set does not keep that order.
     #[inline]
-    fn ancestors<H: Hierarchy>(&self, node: EntityId<H>) -> Ancestors<'_, H> {
-        let store = H::store(self);
-        let inner = if store.extra_parents.is_empty() {
-            AncestorsInner::Tree { next: Some(node) }
-        } else {
-            let start = node.0 as u32;
-            let mut visited = SmallVec::new();
-            visited.push(start);
-            AncestorsInner::Dag {
-                queue: VecDeque::from([start]),
-                visited,
-            }
+    fn ancestors<H: Hierarchy>(&self, node: EntityId<H>) -> EntitySet<'_, H> {
+        let source = AncestorSource {
+            links: &H::store(self).links,
+            start: node.0 as u32,
         };
-        Ancestors { store, inner }
+        EntitySet::from_source(SourceSet::Ancestors(source))
     }
 
     /// Whether `ancestor` is above `node` through any chain of parents. A node
@@ -920,7 +1009,7 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         let store = H::store(self);
         let mut result = vec![root];
         let mut queue = VecDeque::from([root]);
-        if store.extra_parents.is_empty() {
+        if store.links.is_tree() {
             while let Some(current) = queue.pop_front() {
                 for &child in &store.children[current.0] {
                     result.push(child);
@@ -1016,7 +1105,7 @@ mod tests {
         context.node_data_mut(county).name = "Marion County".into();
         assert_eq!(context.node_data(county).name, "Marion County");
 
-        let lineage: Vec<AreaId> = context.ancestors(block).collect();
+        let lineage: Vec<AreaId> = context.ancestors(block).to_owned_vec();
         assert_eq!(lineage, vec![block, tract, county, state, country]);
         assert!(context.has_ancestor(block, country));
         assert!(!context.has_ancestor(block, block));
@@ -1027,8 +1116,24 @@ mod tests {
 
         let found_state = context
             .ancestors(block)
+            .into_iter()
             .find(|&id| context.node_data(id).level == AreaLevel::State);
         assert_eq!(found_state, Some(state));
+
+        // `ancestors` is an entity set, so it answers membership and composes.
+        let block_lineage = context.ancestors(block);
+        assert!(block_lineage.contains(block));
+        assert!(block_lineage.contains(country));
+        assert!(!context.ancestors(county).contains(block));
+        assert_eq!(block_lineage.try_len(), None);
+        let above_county = block_lineage.difference(context.ancestors(county));
+        assert_eq!(above_county.to_owned_vec(), vec![block, tract]);
+        let mut visited = Vec::new();
+        for node in context.ancestors(tract) {
+            visited.push(node);
+        }
+        assert_eq!(visited, vec![tract, county, state, country]);
+
         assert_eq!(context.children(state), &[county]);
         assert_eq!(context.subtree(state), vec![state, county, tract, block]);
 
@@ -1147,9 +1252,32 @@ mod tests {
         assert!(!context.has_ancestor(school_b, county_q));
 
         assert_eq!(
-            context.ancestors(school_b).collect::<Vec<_>>(),
+            context.ancestors(school_b).to_owned_vec(),
             vec![school_b, district_m, health_zone_k, county_r]
         );
+        assert!(context.ancestors(school_b).contains(county_r));
+        assert!(!context.ancestors(school_b).contains(county_q));
+        // What two schools in different counties have in common.
+        let shared = context
+            .ancestors(school_a)
+            .intersection(context.ancestors(school_b));
+        assert_eq!(shared.to_owned_vec(), vec![health_zone_k]);
+        let either = context
+            .ancestors(school_a)
+            .union(context.ancestors(school_b));
+        let mut either = either.to_owned_vec();
+        either.sort();
+        let mut expected = vec![
+            school_a,
+            school_b,
+            district_n,
+            district_m,
+            county_q,
+            county_r,
+            health_zone_k,
+        ];
+        expected.sort();
+        assert_eq!(either, expected);
         assert_eq!(
             context.subtree(health_zone_k),
             vec![
