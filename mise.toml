@@ -183,7 +183,7 @@ run = [
 ]
 
 [tasks.'bench:create']
-description = "Compare benchmarks against a Criterion baseline"
+description = "Save a Criterion baseline (optionally pass a name filter before the baseline name)"
 run = [
   "mise run rust:version",
   "cargo bench -p ixa-bench {{arg(name='name', default='')}} -- --save-baseline {{arg(name='baseline')}}",

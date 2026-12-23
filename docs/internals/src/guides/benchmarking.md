@@ -14,6 +14,10 @@ cd ixa
 mise trust mise.toml
 ```
 
+The tools the benchmarks need, including `hyperfine`, are declared in
+`mise.toml` and installed with `mise install`. If you run a Hyperfine binary
+outside of mise, make sure `hyperfine` is on your `PATH`.
+
 You can list the available tasks with:
 
 ```sh
@@ -36,8 +40,13 @@ Hyperfine benchmarks are registered in `ixa-bench/src` with the
 `hyperfine_group!` macro. The current reference SIR comparison is the
 `large_sir` group, which compares:
 
-- `baseline`: static reference implementation without Ixa
-- `entities`: equivalent Ixa implementation with queries enabled
+- `baseline`: static reference implementation without Ixa, homogeneous mixing
+- `baseline_households`: static reference implementation without Ixa, with 50%
+  of contacts drawn from the infectious person's household
+- `entities`: equivalent Ixa implementation, homogeneous mixing (no household
+  structure)
+- `households`: the same Ixa implementation, with 50% of contacts drawn from
+  the infectious person's household via an `IndexableMap` lookup
 
 Run all Hyperfine groups:
 
@@ -51,7 +60,15 @@ Run only the `large_sir` group:
 mise run bench:hyperfine large_sir
 ```
 
-Run a quick one-pass smoke test of the Hyperfine harness:
+Extra arguments are passed to the `hyperfine` binary, which defaults to
+`--warmup 3` and `--runs 50`:
+
+```sh
+mise run bench:hyperfine large_sir --runs 10
+```
+
+Run a quick one-pass smoke test of the Hyperfine harness (this is
+`bench:hyperfine` with `--warmup=0 --runs=1`):
 
 ```sh
 mise run test:hyperfine
@@ -64,7 +81,9 @@ If you need to run one Hyperfine benchmark directly, use the `run_bench` binary:
 
 ```sh
 cargo run --bin run_bench -p ixa-bench --release -- --group large_sir --bench baseline
+cargo run --bin run_bench -p ixa-bench --release -- --group large_sir --bench baseline_households
 cargo run --bin run_bench -p ixa-bench --release -- --group large_sir --bench entities
+cargo run --bin run_bench -p ixa-bench --release -- --group large_sir --bench households
 ```
 
 ## Criterion Benchmarks
@@ -75,47 +94,65 @@ Run all Criterion benchmarks:
 mise run bench:criterion
 ```
 
-Run a specific Criterion benchmark target:
+The optional argument is a benchmark name filter, not a target name. Only
+benchmarks whose ID contains the given string are run, across all targets:
 
 ```sh
-mise run bench:criterion sample_entity_scaling
+mise run bench:criterion sample_entity
 ```
 
-The current Criterion benchmark targets are defined in `ixa-bench/Cargo.toml`.
-Examples include `examples`, `large_dataset`, `algorithms`, `sampling`,
-`indexing`, `counts`, `sample_entity_scaling`, `set_property`, and
-`property_semantics`.
+Refer to `ixa-bench/Cargo.toml` for the complete list of Criterion benchmark
+targets. To run a whole target by name, which the mise tasks do not support, use
+`cargo bench` directly:
 
-The `sample_entity_scaling` target prints a scaling summary for
-`sample_entity` cases, including whole-population sampling, indexed
-single-property sampling, indexed multi-property sampling, and unindexed
-single-property sampling.
+```sh
+cargo bench -p ixa-bench --bench sample_entity_scaling
+```
+
+The `sample_entity_scaling` target prints a scaling summary for `sample_entity`
+cases, including whole-population sampling, indexed single-property sampling,
+indexed multi-property sampling, and unindexed single-property sampling. It also
+prints a sentinel-relative summary for whole-population sampling.
+
+The `algorithms` target can additionally compare alternative algorithms that Ixa
+does not use. Enable them with the `alternative_algorithm_benches` feature:
+
+```sh
+cargo bench -p ixa-bench --features alternative_algorithm_benches --bench algorithms
+```
 
 ## Criterion Baselines
 
-Create a Criterion baseline:
+The baseline tasks take two positional arguments: an optional benchmark name
+filter followed by the baseline name. Because the filter comes first, pass an
+empty string (`''`) to use no filter.
+
+Create a Criterion baseline for all benchmarks:
 
 ```sh
-mise run bench:create --baseline main
+mise run bench:create '' main
 ```
 
-Create a baseline for one benchmark target:
+Create a baseline for benchmarks matching a filter:
 
 ```sh
-mise run bench:create sample_entity_scaling --baseline main
+mise run bench:create sample_entity main
 ```
 
 Compare against a saved baseline:
 
 ```sh
-mise run bench:compare --baseline main
+mise run bench:compare '' main
 ```
 
-Compare one benchmark target against a saved baseline:
+Compare benchmarks matching a filter against a saved baseline:
 
 ```sh
-mise run bench:compare sample_entity_scaling --baseline main
+mise run bench:compare sample_entity main
 ```
 
 The `bench:compare` task runs `cargo bench` with the selected baseline and then
-runs the `check_criterion_regressions` utility.
+runs the `check_criterion_regressions` utility, which summarizes the regressions,
+improvements, and unchanged benchmarks from Criterion's comparison output, and
+lists any benchmarks that could not be compared (for example, new benchmarks or
+a missing baseline).
