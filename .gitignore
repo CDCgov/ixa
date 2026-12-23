@@ -33,6 +33,7 @@ Cargo.lock
 website/book/
 website/doc/
 website/debug/
+docs/internals/book/
 website/.rustc_info.json
 website/.rustdoc_fingerprint.json
 
