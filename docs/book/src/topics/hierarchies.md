@@ -260,8 +260,9 @@ level, list all nodes at a level, or inherit a setting from a parent region:
 
 ```rust
 // 1. Check whether a place falls inside a region (follows all parent paths).
-assert!(context.hierarchy_contains(marion_county, lincoln_high));
-assert!(context.hierarchy_contains(central_health, lincoln_high));
+assert!(context.has_ancestor(lincoln_high, marion_county));
+assert!(context.has_ancestor(lincoln_high, central_health));
+assert!(context.has_descendant(marion_county, lincoln_high));
 
 // 2. Check a node's level or find the enclosing ancestor at a given level.
 assert_eq!(context.node_level(lincoln_high), Zone::School);
@@ -332,6 +333,7 @@ struct PlaceData {
 | `context.ancestor_at_level(node, level)` | Returns the first node in `context.ancestors(node)` at `level`, if any |
 | `context.ancestors_at_level(node, level)` | Iterates over every node in `context.ancestors(node)` at `level` (for multi-parent DAGs) |
 | `context.nodes_at_level(level)` | Returns every node created at `level`, in creation order |
-| `context.hierarchy_contains(ancestor, node)` | Returns `true` if `node` is inside `ancestor` (or equal to it) |
+| `context.has_ancestor(node, ancestor)` | Returns `true` if `ancestor` is above `node` through any chain of parents (a node is not its own ancestor) |
+| `context.has_descendant(node, descendant)` | Returns `true` if `descendant` is below `node` through any chain of children (a node is not its own descendant) |
 | `context.children(parent)` | Returns the direct children of `parent` |
 | `context.subtree(root)` | Returns `root` and every node underneath it |

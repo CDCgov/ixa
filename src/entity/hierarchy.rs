@@ -100,7 +100,7 @@ pub trait HierarchyLevel: Copy + Eq + 'static {
 /// assert_eq!(context.node_data(school), "School a");
 /// assert_eq!(context.ancestor_at_level(school, Zone::County), Some(county));
 /// assert_eq!(context.ancestor_at_level(school, Zone::HealthZone), Some(health_zone));
-/// assert!(context.hierarchy_contains(county, school));
+/// assert!(context.has_ancestor(school, county));
 /// assert_eq!(context.children(district), &[school]);
 /// ```
 #[macro_export]
@@ -316,7 +316,7 @@ macro_rules! define_hierarchy {
 ///
 /// let indiana = regions.get("18").unwrap();
 /// let marion = regions.get("18097").unwrap();
-/// assert!(context.hierarchy_contains(indiana, marion));
+/// assert!(context.has_ancestor(marion, indiana));
 /// assert_eq!(context.node_data(marion), "Marion County");
 /// ```
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -893,10 +893,18 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         Ancestors { store, inner }
     }
 
-    /// Whether `node` is `ancestor` or a descendant of `ancestor`.
+    /// Whether `ancestor` is above `node` through any chain of parents. A node
+    /// is not its own ancestor.
     #[inline]
-    fn hierarchy_contains<H: Hierarchy>(&self, ancestor: EntityId<H>, node: EntityId<H>) -> bool {
-        H::store(self).contains(ancestor, node)
+    fn has_ancestor<H: Hierarchy>(&self, node: EntityId<H>, ancestor: EntityId<H>) -> bool {
+        node != ancestor && H::store(self).contains(ancestor, node)
+    }
+
+    /// Whether `descendant` is below `node` through any chain of children. A
+    /// node is not its own descendant.
+    #[inline]
+    fn has_descendant<H: Hierarchy>(&self, node: EntityId<H>, descendant: EntityId<H>) -> bool {
+        self.has_ancestor(descendant, node)
     }
 
     /// Direct children of `parent` as a borrowed slice.
@@ -1010,9 +1018,12 @@ mod tests {
 
         let lineage: Vec<AreaId> = context.ancestors(block).collect();
         assert_eq!(lineage, vec![block, tract, county, state, country]);
-        assert!(context.hierarchy_contains(country, block));
-        assert!(context.hierarchy_contains(block, block));
-        assert!(!context.hierarchy_contains(county, state));
+        assert!(context.has_ancestor(block, country));
+        assert!(!context.has_ancestor(block, block));
+        assert!(!context.has_ancestor(state, county));
+        assert!(context.has_descendant(country, block));
+        assert!(!context.has_descendant(block, block));
+        assert!(!context.has_descendant(county, state));
 
         let found_state = context
             .ancestors(block)
@@ -1127,13 +1138,13 @@ mod tests {
             context.parents_of(district_n).as_slice(),
             &[county_q, health_zone_k]
         );
-        assert!(context.hierarchy_contains(county_q, school_a));
-        assert!(context.hierarchy_contains(health_zone_k, school_a));
-        assert!(!context.hierarchy_contains(county_r, school_a));
+        assert!(context.has_ancestor(school_a, county_q));
+        assert!(context.has_ancestor(school_a, health_zone_k));
+        assert!(!context.has_ancestor(school_a, county_r));
 
-        assert!(context.hierarchy_contains(health_zone_k, school_b));
-        assert!(context.hierarchy_contains(county_r, school_b));
-        assert!(!context.hierarchy_contains(county_q, school_b));
+        assert!(context.has_ancestor(school_b, health_zone_k));
+        assert!(context.has_ancestor(school_b, county_r));
+        assert!(!context.has_ancestor(school_b, county_q));
 
         assert_eq!(
             context.ancestors(school_b).collect::<Vec<_>>(),
@@ -1259,8 +1270,8 @@ mod tests {
         context.add_parent(district, county_a);
 
         assert_eq!(context.parents_of(district), vec![county_a, county_b]);
-        assert!(context.hierarchy_contains(county_a, school));
-        assert!(context.hierarchy_contains(county_b, school));
+        assert!(context.has_ancestor(school, county_a));
+        assert!(context.has_ancestor(school, county_b));
         assert_eq!(
             context
                 .ancestors_at_level(school, LeveledUnit::County)
@@ -1347,7 +1358,7 @@ mod tests {
         let tract = regions.get("01001020100").unwrap();
         assert_eq!(context.node_level(county), FipsRegion::County);
         assert_eq!(context.node_data(county), "Autauga County");
-        assert!(context.hierarchy_contains(state, tract));
+        assert!(context.has_ancestor(tract, state));
         assert_eq!(
             context.ancestor_at_level(tract, FipsRegion::State),
             Some(state)
@@ -1393,8 +1404,8 @@ mod tests {
         let marion = zones.get("marion").unwrap();
         let central = zones.get("central_health").unwrap();
         let lincoln = zones.get("lincoln").unwrap();
-        assert!(context.hierarchy_contains(marion, lincoln));
-        assert!(context.hierarchy_contains(central, lincoln));
+        assert!(context.has_ancestor(lincoln, marion));
+        assert!(context.has_ancestor(lincoln, central));
         assert_eq!(
             context.ancestor_at_level(lincoln, ConfigZone::HealthZone),
             Some(central)
@@ -1422,9 +1433,9 @@ mod tests {
         let indiana = regions.get(&18).unwrap();
         let marion = regions.get(&18097).unwrap();
         let hamilton = regions.get(&18057).unwrap();
-        assert!(context.hierarchy_contains(indiana, marion));
-        assert!(context.hierarchy_contains(indiana, hamilton));
-        assert!(!context.hierarchy_contains(marion, hamilton));
+        assert!(context.has_ancestor(marion, indiana));
+        assert!(context.has_ancestor(hamilton, indiana));
+        assert!(!context.has_ancestor(hamilton, marion));
     }
 
     #[test]
