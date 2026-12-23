@@ -321,17 +321,17 @@ struct PlaceData {
 | --------------- | ------------ |
 | `define_hierarchy!(pub H [, data = T])` | Declares an unleveled hierarchy `H` and ID type `HId` |
 | `define_hierarchy!(pub H { L1, L2, ... } [, data = T])` | Declares a leveled hierarchy `H`, level enum `HLevel`, and ID type `HId` |
-| `load_hierarchy(nodes)` | Validates and loads a list or tree of `HierarchyNode\<H, K>` (from JSON, TOML, etc.) into an `IdRegistry\<K, HId>` |
-| `add_node(level, parents, data)` | Creates a node at `level` with no parent (`None`), one parent (`Some(p)`), or multiple parents (an array, as in `add_node(level, [p1, p2], data)`) |
-| `add_parent(child, parent)` | Links an existing `parent` above an existing `child` (idempotent; panics on cycles) |
-| `node_level(node)` | Returns the level of `node` |
-| `node_data(node)` / `node_data_mut(node)` | Reads or updates the data stored on `node` |
-| `parent_of(node)` | Returns the first direct parent of `node`, or `None` if it is a top-level node |
-| `parents_of(node)` | Returns all direct parents of `node` |
-| `ancestors(node)` | Walks `node` and all of its parents, grandparents, and so on |
-| `ancestor_at_level(node, level)` | Returns the first node in `ancestors(node)` at `level`, if any |
-| `ancestors_at_level(node, level)` | Iterates over every node in `ancestors(node)` at `level` (for multi-parent DAGs) |
-| `nodes_at_level(level)` | Returns every node created at `level`, in creation order |
-| `hierarchy_contains(ancestor, node)` | Returns `true` if `node` is inside `ancestor` (or equal to it) |
-| `children(parent)` | Returns the direct children of `parent` |
-| `subtree(root)` | Returns `root` and every node underneath it |
+| `context.load_hierarchy(nodes)` | Validates and loads a list or tree of `HierarchyNode\<H, K>` (from JSON, TOML, etc.) into an `IdRegistry\<K, HId>` |
+| `context.add_node(level, parents, data)` | Creates a node at `level` with no parent (`None`), one parent (`Some(p)`), or multiple parents (an array, as in `context.add_node(level, [p1, p2], data)`) |
+| `context.add_parent(child, parent)` | Links an existing `parent` above an existing `child` (idempotent; panics on cycles) |
+| `context.node_level(node)` | Returns the level of `node` |
+| `context.node_data(node)` / `context.node_data_mut(node)` | Reads or updates the data stored on `node` |
+| `context.parent_of(node)` | Returns the first direct parent of `node`, or `None` if it is a top-level node |
+| `context.parents_of(node)` | Returns all direct parents of `node` |
+| `context.ancestors(node)` | Walks `node` and all of its parents, grandparents, and so on |
+| `context.ancestor_at_level(node, level)` | Returns the first node in `context.ancestors(node)` at `level`, if any |
+| `context.ancestors_at_level(node, level)` | Iterates over every node in `context.ancestors(node)` at `level` (for multi-parent DAGs) |
+| `context.nodes_at_level(level)` | Returns every node created at `level`, in creation order |
+| `context.hierarchy_contains(ancestor, node)` | Returns `true` if `node` is inside `ancestor` (or equal to it) |
+| `context.children(parent)` | Returns the direct children of `parent` |
+| `context.subtree(root)` | Returns `root` and every node underneath it |
