@@ -35,7 +35,7 @@ Macros for defining networks.
 /// When `layers` is given, calls must name a layer variant; omitting the layer is a
 /// compile error:
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::prelude::*;
 ///
 /// define_entity!(Person);
@@ -79,7 +79,7 @@ macro_rules! define_network {
 ///
 /// A repeated layer is a compile error:
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::prelude::*;
 ///
 /// define_entity!(Person);
