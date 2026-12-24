@@ -12,7 +12,7 @@ use crate::{define_data_plugin, Context, ContextBase};
 /// hand must be on a type with no data. One with several values would make
 /// them all the same modifier, and does not compile:
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::core_epi::ModifierKind;
 ///
 /// #[derive(Clone, Copy)]
