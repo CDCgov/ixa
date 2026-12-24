@@ -14,7 +14,13 @@
 //! Attempting to change a global property which has been set already
 //! will result in an error.
 //!
-//! Global properties can be read with [`Context::get_global_property_value()`]
+//! Global properties can be read with [`Context::get_global_property_value()`],
+//! which returns `None` if the property has not been set.
+//!
+//! A derived property that lists a global property as a dependency has no such
+//! fallback: if the global property is unset when the derived value is computed,
+//! it panics. Set such global properties before adding entities or changing
+//! properties the derived property depends on.
 use std::any::Any;
 use std::cell::RefCell;
 use std::error::Error;
