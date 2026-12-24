@@ -30,7 +30,6 @@
     - [Modifiers](topics/core-epi/modifiers.md)
     - [Settings](topics/core-epi/settings.md)
 - [Examples](examples.md)
-- [Migrating to Ixa 2.0](migration_guide.md)
 - [Appendix: Rust](appendix_rust/appendix-rust.md)
   - [Specifying Generic Types and the Turbo Fish](appendix_rust/turbo-fish.md)
   - [Rust Learning Resources](appendix_rust/rust-resources.md)
