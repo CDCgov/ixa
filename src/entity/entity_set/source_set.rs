@@ -41,6 +41,7 @@
 //! | `SourceSet::singleton(entity_id)`     | `1`         |
 //! | `SourceSet::PopulationRange`          | `2`         |
 //! | `SourceSet::IndexSet`                 | `3`         |
+//! | `SourceSet::Ancestors`                | `4`         |
 //! | `ConcretePropertySource`              | `5`         |
 //! | `DerivedPropertySource`               | `6`         |
 //!
@@ -51,6 +52,7 @@ use std::marker::PhantomData;
 use std::ops::Range;
 
 use super::source_iterator::{IndexSetIterator, PopulationRangeIterator, SourceIterator};
+use crate::entity::hierarchy::AncestorSource;
 use crate::entity::index::IndexSetResult;
 use crate::entity::multi_property::multi_property_id_for_property_type_id;
 use crate::entity::property_value_store_core::RawPropertyValueVec;
@@ -321,6 +323,8 @@ pub(crate) enum SourceSet<'a, E: Entity> {
     PopulationRange(Range<usize>),
     IndexSet(&'a IndexSet<EntityId<E>>),
     PropertySet(BxPropertySource<'a, E>),
+    /// A hierarchy node and its ancestors, found by walking parent links.
+    Ancestors(AncestorSource<'a>),
 }
 
 impl<'a, E: Entity> Clone for SourceSet<'a, E> {
@@ -329,6 +333,7 @@ impl<'a, E: Entity> Clone for SourceSet<'a, E> {
             Self::PopulationRange(range) => Self::PopulationRange(range.clone()),
             Self::IndexSet(index_set) => Self::IndexSet(index_set),
             Self::PropertySet(source) => Self::PropertySet(source.clone_box()),
+            Self::Ancestors(source) => Self::Ancestors(*source),
         }
     }
 }
@@ -343,6 +348,7 @@ impl<'a, E: Entity> PartialEq for SourceSet<'a, E> {
             (Self::PropertySet(left), Self::PropertySet(right)) => {
                 left.same_logical_query(&**right)
             }
+            (Self::Ancestors(left), Self::Ancestors(right)) => left.same_set(right),
             _ => false,
         }
     }
@@ -369,11 +375,12 @@ impl<'a, E: Entity> SourceSet<'a, E> {
         Self::population_range(entity_id.0..entity_id.0 + 1)
     }
 
+    #[inline]
     pub(super) fn try_len(&self) -> Option<usize> {
         match self {
             SourceSet::PopulationRange(range) => Some(range.len()),
             SourceSet::IndexSet(source) => Some(source.len()),
-            SourceSet::PropertySet(_) => None,
+            SourceSet::PropertySet(_) | SourceSet::Ancestors(_) => None,
         }
     }
 
@@ -382,7 +389,7 @@ impl<'a, E: Entity> SourceSet<'a, E> {
         match self {
             SourceSet::PopulationRange(range) => range.clone().nth(idx).map(EntityId::new),
             SourceSet::IndexSet(source) => source.get_index(idx).copied(),
-            SourceSet::PropertySet(_) => None,
+            SourceSet::PropertySet(_) | SourceSet::Ancestors(_) => None,
         }
     }
 
@@ -396,6 +403,7 @@ impl<'a, E: Entity> SourceSet<'a, E> {
             },
             SourceSet::IndexSet(source) => (source.len(), 3),
             SourceSet::PropertySet(source) => source.sort_key(),
+            SourceSet::Ancestors(source) => (source.len(), 4),
         }
     }
 
@@ -455,9 +463,11 @@ impl<'a, E: Entity> SourceSet<'a, E> {
             SourceSet::PopulationRange(range) => range.contains(&id.0),
             SourceSet::IndexSet(source) => source.contains(&id),
             SourceSet::PropertySet(source) => source.contains(id),
+            SourceSet::Ancestors(source) => source.contains(id.0),
         }
     }
 
+    #[inline]
     pub(super) fn into_iter(self) -> SourceIterator<'a, E> {
         match self {
             SourceSet::PopulationRange(range) => {
@@ -467,6 +477,7 @@ impl<'a, E: Entity> SourceSet<'a, E> {
                 SourceIterator::IndexIter(IndexSetIterator::from_index_set(ids))
             }
             SourceSet::PropertySet(property_vec) => SourceIterator::PropertyVecIter(property_vec),
+            SourceSet::Ancestors(source) => SourceIterator::Ancestors(source.walk()),
         }
     }
 }

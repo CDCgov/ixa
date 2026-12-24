@@ -4,6 +4,7 @@
 - [Calendar Dates](calendar-dates.md)
 - [Command Line Arguments](command-line-arguments.md)
 - [Indexing](indexing.md)
+- [Hierarchies](hierarchies.md)
 - [Networks](networks.md)
 - [Burn-in Periods and Negative Time](burn-in-and-negative-time.md)
 - [Execution and Shutdown](execution-and-shutdown.md)

@@ -53,15 +53,28 @@ impl<'a, E: Entity> EntitySetIteratorInner<'a, E> {
         ))
     }
 
+    #[inline]
+    fn from_source(source: SourceSet<'a, E>) -> Self {
+        if source.try_len() == Some(0) {
+            Self::empty_source()
+        } else {
+            Self::Source(source.into_iter())
+        }
+    }
+
+    /// A single source is built inline; a composed set goes through the
+    /// recursive `from_composed`.
+    #[inline]
     fn from_entity_set(set: EntitySet<'a, E>) -> Self {
         match set.inner {
-            EntitySetInner::Source(source) => {
-                if source.try_len() == Some(0) {
-                    Self::empty_source()
-                } else {
-                    Self::Source(source.into_iter())
-                }
-            }
+            EntitySetInner::Source(source) => Self::from_source(source),
+            inner => Self::from_composed(inner),
+        }
+    }
+
+    fn from_composed(inner: EntitySetInner<'a, E>) -> Self {
+        match inner {
+            EntitySetInner::Source(source) => Self::from_source(source),
             EntitySetInner::Intersection(mut sets) => {
                 if sets.is_empty() {
                     return Self::empty_source();
@@ -277,6 +290,7 @@ impl<'c, E: Entity> EntitySetIterator<'c, E> {
     }
 
     #[allow(unused_mut)]
+    #[inline]
     pub(super) fn new(mut set: EntitySet<'c, E>) -> Self {
         #[cfg(feature = "profiling")]
         let query_profile = set.query_profile.take().map(QueryProfileHandle::execution);
@@ -309,6 +323,11 @@ impl<'a, E: Entity> Iterator for EntitySetIterator<'a, E> {
                 }
                 return item;
             }
+        }
+        // A single source is the common case, and handling it here keeps the
+        // call to the recursive `next_inner` off that path.
+        if let EntitySetIteratorInner::Source(source) = &mut self.inner {
+            return source.next();
         }
         self.inner.next_inner()
     }
