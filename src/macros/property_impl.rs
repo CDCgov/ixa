@@ -751,6 +751,9 @@ macro_rules! impl_property {
 /// * `$entity`: The name of the entity of which the new type is a property.
 /// * `[$($dependency),+]`: A list of person properties the derived property depends on.
 /// * `[$(global_dependency),*]`: A list of global properties the derived property depends on. Can optionally be omitted if empty.
+///   Each of these must be set before the derived property is computed (for example, before
+///   a dependency changes or an entity is created while the derived property has subscribers);
+///   otherwise the computation panics.
 /// * `$calculate`: A closure that takes the values of each dependency and returns the derived value.
 /// * Optional parameters: The same optional parameters accepted by [`impl_property!`][macro@crate::impl_property].
 ///
