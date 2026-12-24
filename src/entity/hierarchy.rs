@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::fmt::{self, Debug};
 use std::hash::Hash;
+use std::marker::PhantomData;
 
 use smallvec::SmallVec;
 
@@ -54,6 +55,40 @@ pub trait Hierarchy: Entity + Copy {
 /// (unleveled) or its generated `<Name>Level` enum (leveled).
 pub trait HierarchyLevel: Copy + Eq + 'static {
     type Hierarchy: Hierarchy<Level = Self>;
+}
+
+/// Autoref-specialization probe for the data of a loaded node that gives none:
+/// `()` and `None` for those data types, otherwise the node is rejected. It
+/// resolves only at a concrete type, so only `define_hierarchy!` uses it.
+#[doc(hidden)]
+pub struct NodeDataProbe<D>(pub PhantomData<D>);
+
+#[doc(hidden)]
+pub trait OmittableNodeData<D> {
+    fn data_when_omitted(&self) -> Option<D>;
+}
+
+impl OmittableNodeData<()> for NodeDataProbe<()> {
+    fn data_when_omitted(&self) -> Option<()> {
+        Some(())
+    }
+}
+
+impl<T> OmittableNodeData<Option<T>> for NodeDataProbe<Option<T>> {
+    fn data_when_omitted(&self) -> Option<Option<T>> {
+        Some(None)
+    }
+}
+
+#[doc(hidden)]
+pub trait RequiredNodeData<D> {
+    fn data_when_omitted(&self) -> Option<D>;
+}
+
+impl<D> RequiredNodeData<D> for &NodeDataProbe<D> {
+    fn data_when_omitted(&self) -> Option<D> {
+        None
+    }
 }
 
 /// Declares an entity-backed hierarchy with optional named levels and optional
@@ -107,32 +142,32 @@ pub trait HierarchyLevel: Copy + Eq + 'static {
 #[macro_export]
 macro_rules! define_hierarchy {
     ($vis:vis $name:ident) => {
-        $crate::define_hierarchy!(@unleveled $vis, $name, (), ::core::option::Option::Some(()));
+        $crate::define_hierarchy!(@unleveled $vis, $name, ());
     };
     ($vis:vis $name:ident, data = $data:ty) => {
-        $crate::define_hierarchy!(@unleveled $vis, $name, $data, ::core::option::Option::None);
+        $crate::define_hierarchy!(@unleveled $vis, $name, $data);
     };
     ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }) => {
         $crate::define_hierarchy!(
-            @leveled $vis, $name, { $first $(, $rest)* }, (), ::core::option::Option::Some(())
+            @leveled $vis, $name, { $first $(, $rest)* }, ()
         );
     };
     ($vis:vis $name:ident { $first:ident $(, $rest:ident)* $(,)? }, data = $data:ty) => {
         $crate::define_hierarchy!(
-            @leveled $vis, $name, { $first $(, $rest)* }, $data, ::core::option::Option::None
+            @leveled $vis, $name, { $first $(, $rest)* }, $data
         );
     };
-    (@unleveled $vis:vis, $name:ident, $data:ty, $default_data:expr) => {
+    (@unleveled $vis:vis, $name:ident, $data:ty) => {
         #[allow(unused)]
         #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
         $vis struct $name;
 
         $crate::define_hierarchy!(@serde_unit $name);
         $crate::define_hierarchy!(
-            @impl $vis, $name, $name, $data, ::core::option::Option::Some($name), $default_data
+            @impl $vis, $name, $name, $data, ::core::option::Option::Some($name)
         );
     };
-    (@leveled $vis:vis, $name:ident, { $first:ident $(, $rest:ident)* }, $data:ty, $default_data:expr) => {
+    (@leveled $vis:vis, $name:ident, { $first:ident $(, $rest:ident)* }, $data:ty) => {
         #[allow(unused)]
         #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Hash)]
         $vis struct $name;
@@ -196,7 +231,7 @@ macro_rules! define_hierarchy {
             }
 
             $crate::define_hierarchy!(
-                @impl $vis, $name, [<$name Level>], $data, ::core::option::Option::None, $default_data
+                @impl $vis, $name, [<$name Level>], $data, ::core::option::Option::None
             );
         }
     };
@@ -242,7 +277,7 @@ macro_rules! define_hierarchy {
             }
         }
     };
-    (@impl $vis:vis, $name:ident, $level:ty, $data:ty, $default_level:expr, $default_data:expr) => {
+    (@impl $vis:vis, $name:ident, $level:ty, $data:ty, $default_level:expr) => {
         $crate::impl_entity!($vis, $name);
 
         $crate::paste::paste! {
@@ -265,7 +300,12 @@ macro_rules! define_hierarchy {
                 }
 
                 fn default_data() -> ::core::option::Option<Self::Data> {
-                    $default_data
+                    #[allow(unused_imports)]
+                    use $crate::entity::hierarchy::{OmittableNodeData as _, RequiredNodeData as _};
+                    (&$crate::entity::hierarchy::NodeDataProbe::<$data>(
+                        ::core::marker::PhantomData,
+                    ))
+                        .data_when_omitted()
                 }
 
                 fn store<C: $crate::ContextBase>(
@@ -293,7 +333,10 @@ macro_rules! define_hierarchy {
 ///
 /// - `level` may be omitted for unleveled hierarchies and is required for
 ///   leveled hierarchies.
-/// - `data` may be omitted when the hierarchy has default `()` data.
+/// - `data` may be omitted when the hierarchy's data is `()` or an `Option`
+///   (which loads as `None`, as does a `null`), and is required otherwise.
+/// - Each `load_hierarchy` call resolves ids only among its own nodes, so
+///   nodes that refer to each other must be loaded in one call.
 ///
 /// ```
 /// use ixa::prelude::*;
@@ -826,7 +869,8 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
     ///
     /// Supports nested `children`, flat or out-of-order `parents`, and
     /// multi-parent DAGs. All keys, levels, data, parent references, and
-    /// acyclicity are validated before mutating the context.
+    /// acyclicity are validated before mutating the context. Ids are resolved
+    /// only among the nodes of one call.
     ///
     /// # Errors
     ///
@@ -1564,6 +1608,40 @@ mod tests {
         assert!(context.has_ancestor(marion, indiana));
         assert!(context.has_ancestor(hamilton, indiana));
         assert!(!context.has_ancestor(hamilton, marion));
+    }
+
+    define_hierarchy!(MaskZone { County, School }, data = Option<f64>);
+
+    #[test]
+    fn load_hierarchy_reads_omitted_or_null_option_data_as_none() {
+        let json = r#"[
+            { "id": "set", "level": "County", "data": 0.5 },
+            { "id": "null", "level": "County", "data": null },
+            { "id": "omitted", "level": "School", "parents": ["set"] }
+        ]"#;
+        let nodes: Vec<HierarchyNode<MaskZone>> = serde_json::from_str(json).unwrap();
+        let mut context = Context::new();
+        let zones = context.load_hierarchy(nodes).unwrap();
+        assert_eq!(*context.node_data(zones.get("set").unwrap()), Some(0.5));
+        assert_eq!(*context.node_data(zones.get("null").unwrap()), None);
+        assert_eq!(*context.node_data(zones.get("omitted").unwrap()), None);
+
+        // TOML has no null, so omission is the only way to write `None`.
+        #[derive(serde::Deserialize)]
+        struct Config {
+            zones: Vec<HierarchyNode<MaskZone>>,
+        }
+        let config: Config = toml::from_str(
+            r#"
+            [[zones]]
+            id = "county"
+            level = "County"
+            "#,
+        )
+        .unwrap();
+        let mut context = Context::new();
+        let zones = context.load_hierarchy(config.zones).unwrap();
+        assert_eq!(*context.node_data(zones.get("county").unwrap()), None);
     }
 
     #[test]

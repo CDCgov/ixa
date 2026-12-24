@@ -140,7 +140,11 @@ let config: Config = toml::from_str(toml_text)?;
 let zones = context.load_hierarchy(config.zones)?;
 ```
 
-- Omit `level` for unleveled hierarchies and omit `data` when `data = ()`.
+- Omit `level` for unleveled hierarchies. Omit `data` when it is `()` or an
+  `Option` (an omitted or `null` value loads as `None`); any other data type
+  must be given for every node.
+- Each call resolves ids only among its own nodes: load nodes that refer to
+  each other in one call (chain the lists if they come from several files).
 - Pass a second type parameter for non-string keys, such as
   `HierarchyNode\<Region, u32>` or a `serde`-deserializable FIPS code type.
 - You can also combine `children` and `parents` on the same node.
