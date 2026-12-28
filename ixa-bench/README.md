@@ -86,36 +86,40 @@ To run all benchmarks:
 cargo bench -p ixa-bench
 ```
 
-To run a specific benchmark called `example_births_deaths`:
+To run a specific benchmark target, e.g. `examples`:
 
 ```bash
-cargo bench -p ixa-bench --bench example_births_deaths
+cargo bench -p ixa-bench --bench examples
 ```
 
-To run a specific named benchmark group named `example_benches`:
+To run only the benchmarks whose ID contains a given string, e.g.
+`example-births-deaths`:
 
 ```bash
-cargo bench -p ixa-bench -- example_benches
+cargo bench -p ixa-bench -- example-births-deaths
 ```
 
 #### Using `cargo criterion`
 
+`ixa-bench` is not a default package, so `cargo criterion` needs `-p ixa-bench`.
+
 To run all benchmarks:
 
 ```bash
-cargo criterion
+cargo criterion -p ixa-bench
 ```
 
-To run a specific benchmark file called `example_births_deaths`:
+To run a specific benchmark target, e.g. `examples`:
 
 ```bash
-cargo criterion --bench example_births_deaths
+cargo criterion -p ixa-bench --bench examples
 ```
 
-To run only the benchmarks whose name or group matches `example_benches`:
+To run only the benchmarks whose ID contains a given string, e.g.
+`example-births-deaths`:
 
 ```bash
-cargo criterion -- example_benches
+cargo criterion -p ixa-bench -- example-births-deaths
 ```
 
 #### Viewing Reports
@@ -133,13 +137,10 @@ depending on your system configuration, or just open the file in a browser.
 
 ### Prerequisites
 
-You will need to
-[install `hyperfine`](https://github.com/sharkdp/hyperfine?tab=readme-ov-file#installation),
-e.g. via cargo:
-
-```bash
-cargo install hyperfine
-```
+`hyperfine` is declared in the repository's `mise.toml`, so `mise install`
+provides it. Otherwise,
+[install `hyperfine`](https://github.com/sharkdp/hyperfine?tab=readme-ov-file#installation)
+yourself and make sure it is on your `PATH`.
 
 ### Adding a Benchmark Group
 
@@ -153,30 +154,32 @@ Here's an example:
 use sort_module::sort_algos;
 
 // To run a registered benchmark, you use its group name.
-// e.g. for this group, you would run "just run sort_algorithm"
-hyperfine_group!(sort_algorithm, {
-    // benchmark comparisons have access to the outer scope of the module
-    // as well as anything in the setup scope.
+// e.g. for this group, you would run "mise run bench:hyperfine sort_algorithm"
+hyperfine_group!(sort_algorithm {
+    // benchmark bodies have access to the items in the enclosing module.
     bubble_sort => {
       sort_algos::bubble_sort(example_data);
     },
 
     quick_sort => {
       sort_algos::quick_sort(example_data);
-    },
+    }
 });
 ```
 
 ### Running a Benchmark
 
-To list all available benchmarks:
+To run all benchmark groups:
 
 ```bash
-just hyperfine-list
+mise run bench:hyperfine
 ```
 
 To run a specific benchmark group, e.g. `large_sir`:
 
 ```bash
-just hyperfine large_sir
+mise run bench:hyperfine large_sir
 ```
+
+The available groups are listed as the possible values of the group argument in
+`./target/release/hyperfine --help`.

@@ -90,6 +90,9 @@ jobs:
       - name: Build docs
         run: mise run docs
 
+      - name: Check internals book builds
+        run: mise run docs:internals
+
   setup-new-project:
     uses: ./.github/workflows/test-setup-new-project.yaml
 
