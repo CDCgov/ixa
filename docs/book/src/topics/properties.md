@@ -445,6 +445,13 @@ define_derived_property!(
 );
 ```
 
+A derived property reads its global dependencies every time its
+value is computed. That happens when one of its dependencies changes, or when
+an entity is created while the derived property has subscribers. If a global
+property hasn't been set by then, Ixa panics with
+`Global property \<Name> not initialized`. Set (or load) all global properties
+that derived properties depend on before you add people or set any properties.
+
 Use `impl_derived_property!` when the derived property type already exists, just
 as you would use `impl_property!` instead of `define_property!` for a
 non-derived property.
