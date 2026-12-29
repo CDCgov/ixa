@@ -1,3 +1,5 @@
+use super::AnyInfectionRate;
+
 /// A rate of infection over time that can be integrated and inverted.
 /// See `TransformedInvertibleRateFn` for an interval starting at a time other
 /// than 0.
@@ -13,13 +15,16 @@ pub trait InvertibleRate {
     fn inverse_cum_rate(&self, events: f64) -> Option<f64>;
 }
 
-/// A rate function scaled by `scale` and shifted to start `elapsed` into `base`.
+/// A rate function scaled by `scale`, optionally delayed by a latent period
+/// `delay`, and shifted to start `elapsed` into the delayed curve.
+#[derive(Clone, Copy, Debug)]
 pub struct TransformedInvertibleRateFn<'a, T>
 where
     T: InvertibleRate + ?Sized,
 {
     base: &'a T,
     scale: f64,
+    delay: f64,
     elapsed: f64,
 }
 
@@ -29,9 +34,26 @@ impl<'a, T: ?Sized + InvertibleRate> TransformedInvertibleRateFn<'a, T> {
     /// If `scale` or `elapsed` is negative or not finite.
     #[must_use]
     pub fn new(base: &'a T, scale: f64, elapsed: f64) -> Self {
+        Self::with_delay(base, scale, 0.0, elapsed)
+    }
+
+    /// Creates a rate function equal to `base` delayed by `delay`, scaled by
+    /// `scale`, and evaluated starting `elapsed` into the delayed curve:
+    /// `0.0` while `t + elapsed < delay`, and `base.rate(t + elapsed - delay) * scale`
+    /// afterwards.
+    ///
+    /// # Panics
+    ///
+    /// If `scale`, `delay`, or `elapsed` is negative or not finite.
+    #[must_use]
+    pub fn with_delay(base: &'a T, scale: f64, delay: f64, elapsed: f64) -> Self {
         assert!(
             scale.is_finite() && scale >= 0.0,
             "rate scale must be finite and non-negative, got {scale}"
+        );
+        assert!(
+            delay.is_finite() && delay >= 0.0,
+            "rate delay must be finite and non-negative, got {delay}"
         );
         assert!(
             elapsed.is_finite() && elapsed >= 0.0,
@@ -40,6 +62,7 @@ impl<'a, T: ?Sized + InvertibleRate> TransformedInvertibleRateFn<'a, T> {
         Self {
             base,
             scale,
+            delay,
             elapsed,
         }
     }
@@ -65,19 +88,46 @@ impl<'a, T: ?Sized + InvertibleRate> TransformedInvertibleRateFn<'a, T> {
     }
 }
 
+impl TransformedInvertibleRateFn<'_, AnyInfectionRate> {
+    /// Remaining time from `t = 0` until this rate function's infectiousness
+    /// is exhausted (`0.0` when `scale == 0.0` or the base curve has zero
+    /// duration).
+    #[must_use]
+    pub fn duration(&self) -> f64 {
+        if self.scale == 0.0 {
+            return 0.0;
+        }
+        let base_duration = self.base.duration();
+        if base_duration == 0.0 {
+            return 0.0;
+        }
+        (self.delay + base_duration - self.elapsed).max(0.0)
+    }
+}
+
 impl<T: ?Sized + InvertibleRate> InvertibleRate for TransformedInvertibleRateFn<'_, T> {
     fn rate(&self, t: f64) -> f64 {
         if t < 0.0 || self.scale == 0.0 {
             return 0.0;
         }
-        self.base.rate(t + self.elapsed) * self.scale
+        let shifted = t + self.elapsed;
+        if shifted < self.delay {
+            return 0.0;
+        }
+        self.base.rate(shifted - self.delay) * self.scale
     }
 
     fn cum_rate(&self, t: f64) -> f64 {
         if t <= 0.0 || self.scale == 0.0 {
             return 0.0;
         }
-        (self.base.cum_rate(t + self.elapsed) - self.base.cum_rate(self.elapsed)) * self.scale
+        let end = t + self.elapsed;
+        if end <= self.delay {
+            return 0.0;
+        }
+        let base_end = end - self.delay;
+        let base_start = (self.elapsed - self.delay).max(0.0);
+        (self.base.cum_rate(base_end) - self.base.cum_rate(base_start)) * self.scale
     }
 
     /// A non-positive `scale` means no events are ever reached, rather than
@@ -92,16 +142,26 @@ impl<T: ?Sized + InvertibleRate> InvertibleRate for TransformedInvertibleRateFn<
         if !events.is_finite() || self.scale <= 0.0 {
             return None;
         }
-        let elapsed_cum_rate = self.base.cum_rate(self.elapsed);
+        let base_elapsed = (self.elapsed - self.delay).max(0.0);
+        let remaining_delay = (self.delay - self.elapsed).max(0.0);
+        let elapsed_cum_rate = self.base.cum_rate(base_elapsed);
         let target = events / self.scale + elapsed_cum_rate;
         // If `events / scale` was absorbed into `elapsed_cum_rate`, distinguish
         // an already-exhausted curve from a tiny positive delay.
         if target == elapsed_cum_rate {
-            return (self.base.cum_rate(f64::INFINITY) > elapsed_cum_rate).then_some(0.0);
+            return (self.base.cum_rate(f64::INFINITY) > elapsed_cum_rate)
+                .then_some(remaining_delay);
         }
-        let time = self.base.inverse_cum_rate(target)?;
-        // Rounding can put `time` a float before `elapsed`.
-        Some((time - self.elapsed).max(0.0))
+        let base_time = self.base.inverse_cum_rate(target)?;
+        let mut time = (base_time - base_elapsed).max(0.0) + remaining_delay;
+        if !time.is_finite() {
+            return None;
+        }
+        // Guard against 1-ULP rounding putting `time + elapsed` just below `delay`.
+        if time + self.elapsed < self.delay {
+            time = time.next_up();
+        }
+        Some(time)
     }
 }
 
@@ -209,5 +269,75 @@ mod test {
         assert_eq!(shifted.inverse_cum_rate(-1.0), None);
         let zero = TransformedInvertibleRateFn::new(&rate_fn, 0.0, 3.0);
         assert_eq!(zero.inverse_cum_rate(-1.0), None);
+    }
+
+    #[test]
+    fn with_delay_rate_cum_rate_and_inverse_across_delay_boundary() {
+        // Base is rate 2.0 on [0, 5]; scaled by 1.5 -> rate 3.0, delayed by 3.0 -> active on [3, 8].
+        let base = flat_capped();
+
+        // At elapsed = 1.0, 2.0 days remain in the latent delay.
+        let mid_delay = TransformedInvertibleRateFn::with_delay(&base, 1.5, 3.0, 1.0);
+        assert_eq!(mid_delay.rate(0.0), 0.0);
+        assert_eq!(mid_delay.rate(1.5), 0.0);
+        assert_almost_eq!(mid_delay.rate(2.0), 3.0, 0.0);
+        assert_almost_eq!(mid_delay.rate(7.0), 3.0, 0.0);
+        assert_eq!(mid_delay.rate(7.5), 0.0);
+
+        assert_eq!(mid_delay.cum_rate(1.5), 0.0);
+        assert_eq!(mid_delay.cum_rate(2.0), 0.0);
+        assert_almost_eq!(mid_delay.cum_rate(4.0), 6.0, 0.0);
+        assert_almost_eq!(mid_delay.cum_rate(7.0), 15.0, 0.0);
+        assert_almost_eq!(mid_delay.cum_rate(10.0), 15.0, 0.0);
+
+        assert_eq!(mid_delay.inverse_cum_rate(0.0), Some(0.0));
+        assert_eq!(mid_delay.inverse_cum_rate(6.0), Some(4.0));
+        assert_eq!(mid_delay.inverse_cum_rate(15.0), Some(7.0));
+        assert_eq!(mid_delay.inverse_cum_rate(15.0 + 1e-9), None);
+
+        // At elapsed = 4.0, 1.0 day into the active window (4.0 days left).
+        let mid_active = TransformedInvertibleRateFn::with_delay(&base, 1.5, 3.0, 4.0);
+        assert_almost_eq!(mid_active.rate(0.0), 3.0, 0.0);
+        assert_almost_eq!(mid_active.cum_rate(2.0), 6.0, 0.0);
+        assert_eq!(mid_active.inverse_cum_rate(6.0), Some(2.0));
+        assert_eq!(mid_active.inverse_cum_rate(12.0), Some(4.0));
+        assert_eq!(mid_active.inverse_cum_rate(12.0 + 1e-9), None);
+
+        // Past the delayed end (elapsed = 8.0): exhausted.
+        let exhausted = TransformedInvertibleRateFn::with_delay(&base, 1.5, 3.0, 8.0);
+        assert_eq!(exhausted.cum_rate(10.0), 0.0);
+        assert_eq!(exhausted.inverse_cum_rate(1e-12), None);
+    }
+
+    #[test]
+    fn with_delay_tiny_events_return_remaining_delay() {
+        let base = ConstantRateFn::new(2.0, 5.0);
+        let f = TransformedInvertibleRateFn::with_delay(&base, 1.0, 3.0, 1.0);
+        let dt = f.inverse_cum_rate(1e-300).unwrap();
+        assert_almost_eq!(dt, 2.0, 1e-12);
+        assert!(f.rate(dt) > 0.0);
+    }
+
+    #[test]
+    fn with_delay_duration_accounts_for_delay_elapsed_and_zero_scale() {
+        use super::AnyInfectionRate;
+
+        let base = AnyInfectionRate::from(flat_capped());
+        assert_eq!(
+            TransformedInvertibleRateFn::with_delay(&base, 1.5, 3.0, 0.0).duration(),
+            8.0
+        );
+        assert_eq!(
+            TransformedInvertibleRateFn::with_delay(&base, 1.5, 3.0, 2.0).duration(),
+            6.0
+        );
+        assert_eq!(
+            TransformedInvertibleRateFn::with_delay(&base, 1.5, 3.0, 10.0).duration(),
+            0.0
+        );
+        assert_eq!(
+            TransformedInvertibleRateFn::with_delay(&base, 0.0, 3.0, 0.0).duration(),
+            0.0
+        );
     }
 }

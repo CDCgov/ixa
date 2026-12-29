@@ -2670,3 +2670,214 @@ fn delayed_constant_rate_stays_under_forecast_at_step_boundary() {
         context.execute();
     }
 }
+
+#[test]
+fn scaled_and_delayed_library_rate_matches_rate_duration_and_nhpp_attempts() {
+    use std::cell::{Cell, RefCell};
+
+    // Base empirical curve: triangle peaking at rate 2.0 at t=2, ending at t=4 (area = 4.0).
+    // Assigned with scale 1.5 (chained 3.0 * 0.5) and delay 2.5 (chained 1.0 + 1.5):
+    // total expected attempts = 6.0, active on [2.5, 6.5].
+    const DELAY: f64 = 2.5;
+    const SCALE: f64 = 1.5;
+
+    struct ScaledLib;
+    define_data_plugin!(ScaledLibLog, RefCell<Vec<f64>>, RefCell::new(Vec::new()));
+
+    impl InfectionManager<ScaledLib> for Context {
+        type Entity = Person;
+        type Details = ();
+
+        fn draw_infectiousness_rate_fn(
+            &mut self,
+            _person: PersonId,
+            _details: &Self::Details,
+        ) -> RateAssignment {
+            RateAssignment::library(0)
+                .scaled(3.0)
+                .scaled(0.5)
+                .delayed(1.0)
+                .delayed(1.5)
+        }
+    }
+    impl TransmissionManager<ScaledLib> for Context {
+        fn sample_contact(&self, person: PersonId) -> Option<(PersonId, ())> {
+            self.get_data(ScaledLibLog)
+                .borrow_mut()
+                .push(self.get_current_time());
+            Some((person, ()))
+        }
+    }
+
+    let base_curve = EmpiricalRateFn::new(vec![[0.0, 0.0], [2.0, 2.0], [4.0, 0.0]], 1.0);
+    let mut total_attempts = 0usize;
+    let runs = 300;
+    for seed in 0..runs {
+        let mut context = Context::new();
+        context.init_random(seed);
+        InfectionManager::<ScaledLib>::load_infectiousness_rate_library(
+            &mut context,
+            vec![base_curve.clone().into()],
+        );
+        let person = context.add_entity(Person).unwrap();
+        TransmissionManager::<ScaledLib>::setup_transmission_loop(&mut context);
+        TransmissionManager::<ScaledLib>::seed_infection(&mut context, person);
+
+        if seed == 0 {
+            assert_eq!(
+                InfectionManager::<ScaledLib>::infectiousness_duration(&context, person),
+                Some(DELAY + 4.0)
+            );
+            assert_eq!(
+                InfectionManager::<ScaledLib>::infectiousness_end_time(&context, person),
+                Some(DELAY + 4.0)
+            );
+            let assigned = InfectionManager::<ScaledLib>::infectiousness_rate_fn(&context, person)
+                .expect("assigned");
+            assert_eq!(assigned.rate(0.0), 0.0);
+            assert_eq!(assigned.rate(2.0), 0.0);
+            assert!((assigned.rate(DELAY + 2.0) - 2.0 * SCALE).abs() < 1e-12);
+            assert!((assigned.cum_rate(DELAY + 4.0) - 4.0 * SCALE).abs() < 1e-12);
+        }
+
+        context.execute();
+        let times = context.get_data(ScaledLibLog).borrow();
+        for &t in times.iter() {
+            assert!(
+                (DELAY..=DELAY + 4.0).contains(&t),
+                "attempt at {t} outside [{DELAY}, {}]",
+                DELAY + 4.0
+            );
+        }
+        total_attempts += times.len();
+    }
+    let mean = total_attempts as f64 / runs as f64;
+    assert!(
+        (mean - 6.0).abs() < 0.35,
+        "expected mean ~6.0 attempts, got {mean}"
+    );
+
+    // Zero-scaled library curve has duration 0 and never transmits.
+    let mut context = Context::new();
+    context.init_random(1);
+    InfectionManager::<ScaledLib>::load_infectiousness_rate_library(
+        &mut context,
+        vec![base_curve.into()],
+    );
+    let person = context.add_entity(Person).unwrap();
+    TransmissionManager::<ScaledLib>::setup_transmission_loop(&mut context);
+    InfectionManager::<ScaledLib>::set_infectiousness_rate_fn(
+        &mut context,
+        person,
+        RateAssignment::library(0).scaled(0.0).delayed(2.0),
+        (),
+    );
+    assert_eq!(
+        InfectionManager::<ScaledLib>::infectiousness_duration(&context, person),
+        Some(0.0)
+    );
+    assert!(!InfectionManager::<ScaledLib>::is_infectious(
+        &context, person
+    ));
+    context.execute();
+    assert!(context.get_data(ScaledLibLog).borrow().is_empty());
+
+    // Step-boundary safety for delayed + scaled library curve at fractional start time.
+    struct DelayedLibStepped;
+    impl InfectionManager<DelayedLibStepped> for Context {
+        type Entity = Person;
+        type Details = ();
+
+        fn draw_infectiousness_rate_fn(
+            &mut self,
+            _person: PersonId,
+            _details: &Self::Details,
+        ) -> RateAssignment {
+            RateAssignment::library(0).scaled(1.5).delayed(1.0)
+        }
+    }
+    impl TransmissionManager<DelayedLibStepped> for Context {
+        fn sample_contact(&self, _person: PersonId) -> Option<(PersonId, ())> {
+            None
+        }
+    }
+    for seed in 0..20 {
+        let mut context = Context::new();
+        context.init_random(seed);
+        InfectionManager::<DelayedLibStepped>::load_infectiousness_rate_library(
+            &mut context,
+            vec![EmpiricalRateFn::new(vec![[0.0, 50.0], [1.0, 50.0]], 1.0).into()],
+        );
+        let person = context.add_entity(Person).unwrap();
+        TransmissionManager::<DelayedLibStepped>::setup_transmission_loop(&mut context);
+        context.add_plan(100.3, move |ctx| {
+            TransmissionManager::<DelayedLibStepped>::seed_infection(ctx, person);
+        });
+        context.execute();
+    }
+
+    // Raising a population modifier bound after `base.duration()` (3.0) but before
+    // `delay + base.duration()` (8.0) still reforecasts the delayed infection.
+    define_modifier!(LateBoost);
+    struct DelayedReforcast;
+    define_data_plugin!(LateCount, Cell<usize>, Cell::new(0));
+    impl InfectionManager<DelayedReforcast> for Context {
+        type Entity = Person;
+        type Details = ();
+
+        fn draw_infectiousness_rate_fn(
+            &mut self,
+            _person: PersonId,
+            _details: &Self::Details,
+        ) -> RateAssignment {
+            RateAssignment::library(0).delayed(5.0)
+        }
+    }
+    impl TransmissionManager<DelayedReforcast> for Context {
+        fn sample_contact(&self, _person: PersonId) -> Option<(PersonId, ())> {
+            let c = self.get_data(LateCount);
+            c.set(c.get() + 1);
+            None
+        }
+    }
+    let mut late_total = 0usize;
+    for seed in 0..100 {
+        let mut context = Context::new();
+        context.init_random(seed);
+        InfectionManager::<DelayedReforcast>::load_infectiousness_rate_library(
+            &mut context,
+            vec![ConstantRateFn::new(1.0, 3.0).into()],
+        );
+        let person = context.add_entity(Person).unwrap();
+        TransmissionManager::<DelayedReforcast>::setup_transmission_loop(&mut context);
+        TransmissionManager::<DelayedReforcast>::seed_infection(&mut context, person);
+        // Active window is [5.0, 8.0]: boost 4x from t = 6.0..8.0 -> expected 1 + 8 = 9 attempts.
+        context.add_plan(6.0, |ctx| {
+            InfectionManager::<DelayedReforcast>::set_population_infectiousness_modifier_with_max(
+                ctx,
+                LateBoost,
+                4.0,
+                |_, _| 4.0,
+            );
+        });
+        context.execute();
+        late_total += context.get_data(LateCount).get();
+    }
+    let late_mean = late_total as f64 / 100.0;
+    assert!(
+        (late_mean - 9.0).abs() < 0.8,
+        "expected mean ~9.0 attempts after late bound raise, got {late_mean}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "not in the library")]
+fn scaled_library_rate_out_of_bounds_panics() {
+    let (mut context, people) = sir_context(1, 1, 1.0, 5.0);
+    InfectionManager::<Sir>::set_infectiousness_rate_fn(
+        &mut context,
+        people[0],
+        RateAssignment::library(5).scaled(2.0),
+        (),
+    );
+}

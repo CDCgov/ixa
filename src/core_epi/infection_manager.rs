@@ -9,20 +9,168 @@ use crate::prelude::*;
 use crate::{ContextBase, HashMap, IxaEvent};
 
 /// Which rate function a person was assigned: an index into the loaded
-/// library of shared curves, or one of their own.
+/// library of shared curves, or one of their own, optionally scaled and/or
+/// delayed without cloning the underlying curve.
+///
+/// ```
+/// use ixa::core_epi::RateAssignment;
+///
+/// // Shared library curve 0, scaled by 1.5x after a 2-day latent period:
+/// let assignment = RateAssignment::library(0).scaled(1.5).delayed(2.0);
+/// ```
 #[derive(Clone, Debug)]
 pub enum RateAssignment {
     /// Index into the library loaded with
     /// [`load_infectiousness_rate_library`](InfectionManager::load_infectiousness_rate_library).
     Library(usize),
+    /// Index into the loaded library with a per-person rate multiplier and/or
+    /// latent delay. Construct with [`RateAssignment::library`] chained with
+    /// [`scaled`](Self::scaled) and [`delayed`](Self::delayed).
+    TransformedLibrary {
+        index: usize,
+        scale: f64,
+        delay: f64,
+    },
     /// Boxed so a record is not sized for an empirical curve.
     Own(Box<AnyInfectionRate>),
+    /// An owned curve with a per-person rate multiplier and/or latent delay.
+    /// Construct with [`RateAssignment::own`] chained with
+    /// [`scaled`](Self::scaled) and [`delayed`](Self::delayed).
+    TransformedOwn {
+        rate: Box<AnyInfectionRate>,
+        scale: f64,
+        delay: f64,
+    },
 }
 
 impl RateAssignment {
+    /// An index into the library loaded with
+    /// [`load_infectiousness_rate_library`](InfectionManager::load_infectiousness_rate_library).
+    #[must_use]
+    pub fn library(index: usize) -> Self {
+        Self::Library(index)
+    }
+
     /// A rate function of the person's own.
+    #[must_use]
     pub fn own(rate_fn: impl Into<AnyInfectionRate>) -> Self {
         Self::Own(Box::new(rate_fn.into()))
+    }
+
+    /// Multiply this assignment's infectiousness rate by `factor` without
+    /// cloning a shared library curve.
+    ///
+    /// # Panics
+    ///
+    /// If `factor` is negative or not finite, or if chained scale factors
+    /// overflow.
+    #[must_use]
+    pub fn scaled(self, factor: f64) -> Self {
+        assert!(
+            factor.is_finite() && factor >= 0.0,
+            "rate scale factor must be finite and non-negative, got {factor}"
+        );
+        match self {
+            Self::Library(index) => Self::TransformedLibrary {
+                index,
+                scale: factor,
+                delay: 0.0,
+            },
+            Self::TransformedLibrary {
+                index,
+                scale,
+                delay,
+            } => {
+                let next = scale * factor;
+                assert!(next.is_finite(), "rate scale overflowed to {next}");
+                Self::TransformedLibrary {
+                    index,
+                    scale: next,
+                    delay,
+                }
+            }
+            Self::Own(rate) => Self::TransformedOwn {
+                rate,
+                scale: factor,
+                delay: 0.0,
+            },
+            Self::TransformedOwn { rate, scale, delay } => {
+                let next = scale * factor;
+                assert!(next.is_finite(), "rate scale overflowed to {next}");
+                Self::TransformedOwn {
+                    rate,
+                    scale: next,
+                    delay,
+                }
+            }
+        }
+    }
+
+    /// Shift this assignment by a non-infectious latent `delay` before the
+    /// underlying curve begins, without cloning a shared library curve.
+    ///
+    /// # Panics
+    ///
+    /// If `delay` is negative or not finite, or if chained delays overflow.
+    #[must_use]
+    pub fn delayed(self, delay: f64) -> Self {
+        assert!(
+            delay.is_finite() && delay >= 0.0,
+            "rate delay must be finite and non-negative, got {delay}"
+        );
+        match self {
+            Self::Library(index) => Self::TransformedLibrary {
+                index,
+                scale: 1.0,
+                delay,
+            },
+            Self::TransformedLibrary {
+                index,
+                scale,
+                delay: existing,
+            } => {
+                let next = existing + delay;
+                assert!(next.is_finite(), "rate delay overflowed to {next}");
+                Self::TransformedLibrary {
+                    index,
+                    scale,
+                    delay: next,
+                }
+            }
+            Self::Own(rate) => Self::TransformedOwn {
+                rate,
+                scale: 1.0,
+                delay,
+            },
+            Self::TransformedOwn {
+                rate,
+                scale,
+                delay: existing,
+            } => {
+                let next = existing + delay;
+                assert!(next.is_finite(), "rate delay overflowed to {next}");
+                Self::TransformedOwn {
+                    rate,
+                    scale,
+                    delay: next,
+                }
+            }
+        }
+    }
+
+    fn library_index(&self) -> Option<usize> {
+        match *self {
+            Self::Library(index) | Self::TransformedLibrary { index, .. } => Some(index),
+            Self::Own(_) | Self::TransformedOwn { .. } => None,
+        }
+    }
+
+    fn scale_and_delay(&self) -> (f64, f64) {
+        match *self {
+            Self::Library(_) | Self::Own(_) => (1.0, 0.0),
+            Self::TransformedLibrary { scale, delay, .. }
+            | Self::TransformedOwn { scale, delay, .. } => (scale, delay),
+        }
     }
 }
 
@@ -433,12 +581,29 @@ impl<E: Entity, D> Default for InfectionState<E, D> {
 }
 
 impl<E: Entity, D> InfectionState<E, D> {
-    /// The rate function `assigned` points at.
-    fn rate_fn<'a>(&'a self, assigned: &'a Assigned<D>) -> &'a AnyInfectionRate {
+    /// The underlying curve, scale factor, and latent delay for `assigned`.
+    fn rate_parts<'a>(&'a self, assigned: &'a Assigned<D>) -> (&'a AnyInfectionRate, f64, f64) {
         match &assigned.rate {
-            RateAssignment::Library(index) => &self.library[*index],
-            RateAssignment::Own(rate_fn) => rate_fn.as_ref(),
+            RateAssignment::Library(index) => (&self.library[*index], 1.0, 0.0),
+            RateAssignment::TransformedLibrary {
+                index,
+                scale,
+                delay,
+            } => (&self.library[*index], *scale, *delay),
+            RateAssignment::Own(rate_fn) => (rate_fn.as_ref(), 1.0, 0.0),
+            RateAssignment::TransformedOwn { rate, scale, delay } => {
+                (rate.as_ref(), *scale, *delay)
+            }
         }
+    }
+
+    /// The assigned rate function, indexed by time since infection.
+    fn rate_fn<'a>(
+        &'a self,
+        assigned: &'a Assigned<D>,
+    ) -> TransformedInvertibleRateFn<'a, AnyInfectionRate> {
+        let (base, scale, delay) = self.rate_parts(assigned);
+        TransformedInvertibleRateFn::with_delay(base, scale, delay, 0.0)
     }
 }
 
@@ -727,9 +892,18 @@ where
         details: Self::Details,
     ) {
         let rate = rate.into();
+        let (scale, delay) = rate.scale_and_delay();
+        assert!(
+            scale.is_finite() && scale >= 0.0,
+            "rate scale must be finite and non-negative, got {scale}"
+        );
+        assert!(
+            delay.is_finite() && delay >= 0.0,
+            "rate delay must be finite and non-negative, got {delay}"
+        );
         let infection_time = self.get_current_time();
         let state = state_mut::<M, _>(self);
-        if let RateAssignment::Library(index) = rate {
+        if let Some(index) = rate.library_index() {
             assert!(
                 index < state.library.len(),
                 "rate function {index} is not in the library of {}: load it with \
@@ -777,7 +951,10 @@ where
 
     /// `person`'s rate function, indexed by time since infection; `None` if
     /// they were never assigned one.
-    fn infectiousness_rate_fn(&self, person: EntityId<Self::Entity>) -> Option<&AnyInfectionRate> {
+    fn infectiousness_rate_fn(
+        &self,
+        person: EntityId<Self::Entity>,
+    ) -> Option<TransformedInvertibleRateFn<'_, AnyInfectionRate>> {
         let state = state::<M, _>(self)?;
         Some(state.rate_fn(state.assigned.get(person)?))
     }
@@ -846,9 +1023,16 @@ where
             .assigned
             .get(person)
             .expect("person was never infected");
-        TransformedInvertibleRateFn::new(
-            state.rate_fn(assigned),
-            assigned.modifier_bound * state.population_bound,
+        let (base, scale, delay) = state.rate_parts(assigned);
+        let total_scale = scale * assigned.modifier_bound * state.population_bound;
+        assert!(
+            total_scale.is_finite(),
+            "rate scale overflowed to {total_scale}"
+        );
+        TransformedInvertibleRateFn::with_delay(
+            base,
+            total_scale,
+            delay,
             self.get_current_time() - assigned.infection_time,
         )
     }
