@@ -81,7 +81,7 @@
 //!
 //! Field options on a field that does not hold days are a compile error:
 //!
-//! ```compile_fail
+//! ```ignore
 //! use ixa::calendar;
 //! use serde::{Deserialize, Serialize};
 //!

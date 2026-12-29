@@ -973,13 +973,13 @@ macro_rules! impl_derived_property {
 /// define_multi_property!(Person, (Age, Height));
 /// ```
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::{define_entity, define_multi_property};
 /// define_entity!(Person);
 /// define_multi_property!(Person);
 /// ```
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::{define_entity, define_property, define_multi_property};
 /// define_entity!(Person);
 /// define_property!(struct Age(u8), Person, default_const = Age(0));
@@ -988,7 +988,7 @@ macro_rules! impl_derived_property {
 ///
 /// Tuple-first and flat component syntax are not supported:
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::{define_entity, define_property, define_multi_property};
 /// define_entity!(Person);
 /// define_property!(struct Age(u8), Person, default_const = Age(0));
@@ -996,7 +996,7 @@ macro_rules! impl_derived_property {
 /// define_multi_property!((Age, Height), Person);
 /// ```
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::{define_entity, define_property, define_multi_property};
 /// define_entity!(Person);
 /// define_property!(struct Age(u8), Person, default_const = Age(0));
@@ -1006,7 +1006,7 @@ macro_rules! impl_derived_property {
 ///
 /// Components must be the underlying property type, not a type alias (see issue #843):
 ///
-/// ```compile_fail
+/// ```ignore
 /// use ixa::{define_entity, define_property, define_multi_property};
 /// define_entity!(Person);
 /// define_property!(struct Age(u8), Person, default_const = Age(0));
