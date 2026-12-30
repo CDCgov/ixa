@@ -132,26 +132,76 @@ for &layer in Contact::ALL {
 
 context.get_edge(Contact::Household, p1, p2); // Option<&Edge>
 context.get_degree(Contact::Household, p1);
-context.get_edge_count(Contact::Household);      // edges in the layer, each direction counted
-context.degree_distribution(Contact::Household); // counts[d] = people with degree d
+context.get_edge_count(Contact::Household);   // edges in the layer, each direction counted
 ```
 
 Edges come back in insertion order. `remove_edge` swaps the last edge into the
 gap, so order is only stable while no edge is removed.
 
+### Degree distribution and moments
+
+```rust
+let mean = context.mean_degree(Contact::Household); // O(1) across the whole population
+
+let dist = context.degree_distribution(Contact::Household);
+let counts = dist.counts();              // counts[d] = entities with degree d, including 0
+let second_moment = dist.moment(2);      // second raw moment, E[d^2]
+let variance = dist.variance();          // population variance
+let skewness = dist.skewness();          // third standardized moment
+let kurtosis = dist.kurtosis();          // fourth standardized moment (3.0 for normal)
+let excess_degree = dist.excess_degree(); // (E[d^2] - E[d]) / E[d]
+
+// Exclude degree-0 entities (for example, adults in a school layer).
+let active = dist.without_isolates();
+let active_mean = active.mean();
+```
+
+`degree_distribution` and `mean_degree` cover the whole population of the
+network's entity type, including entities with degree `0`. `mean_degree` runs in
+O(1) time. All summary methods on `DegreeDistribution` return an `Option`:
+
+- `mean`, `moment`, and `variance` return `None` when the distribution covers
+  zero entities (an empty population, or `without_isolates()` on a layer with no
+  edges).
+- `variance` is the population variance (it divides by `entity_count()`, not one
+  less).
+- `skewness` and `kurtosis` are the third and fourth standardized moments (so
+  kurtosis is `3.0` for a normal distribution; subtract 3 for excess kurtosis)
+  and return `None` when the distribution is empty or every entity has the same
+  degree.
+- `excess_degree` returns `(E[d^2] - E[d]) / E[d]`, or `None` when the layer has
+  no edges. On an undirected (or symmetric bidirectional) network, this is the
+  expected number of other edges on a neighbor reached along a random edge, and
+  it is the same with or without isolates.
+
+By default `degree_distribution` scans the layer once on demand, with no extra
+work on edge mutations, and all moment calls on the returned `DegreeDistribution`
+run in O(max degree) time. If a model queries `degree_distribution` frequently in
+a tight loop, call `context.index_degree_counts(layer)` once to maintain
+per-degree counts incrementally as edges change (it catches up from any existing
+edges and is idempotent):
+
+```rust
+context.index_degree_counts(Contact::Household);
+```
+
+With the index enabled, `degree_distribution` itself runs in O(max degree) time.
+
 ### A whole layer
 
-`get_layer` returns a view of one layer. It has the layer's edge count, an
-iterator over every edge with its source, and the same per-entity reads as the
-context. The view finds the layer once, so a loop over many people is faster
-through it than through the context.
+`get_layer` returns a view of one layer. It has the layer's edge count, degree
+summaries, an iterator over every edge with its source, and the same per-entity
+reads as the context. The view finds the layer once, so a loop over many people
+is faster through it than through the context.
 
 ```rust
 let partnerships = context.get_layer(Contact::Household);
 
-partnerships.edge_count();    // same as context.get_edge_count(..)
+partnerships.edge_count();          // same as context.get_edge_count(..)
+partnerships.mean_degree();         // same as context.mean_degree(..)
+partnerships.degree_distribution(); // same as context.degree_distribution(..)
 partnerships.get_degree(p1);
-partnerships.get_edges(p1);   // &[Edge]
+partnerships.get_edges(p1);         // &[Edge]
 
 // Every edge in the layer, by source id.
 for (source, edge) in partnerships.iter() {
