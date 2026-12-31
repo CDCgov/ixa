@@ -2,8 +2,8 @@
 //! `EntitySetIterator`.
 //!
 //! It encapsulates the concrete source chosen for traversal: an index-set
-//! iterator, a property-source iterator, or a contiguous population range
-//! iterator.
+//! iterator, a property-source iterator, a contiguous population range
+//! iterator, or a walk up a hierarchy's parent links.
 //!
 //! `SourceSet` (defined in `source_set.rs`) builds `SourceIterator` values,
 //! and `EntitySetIterator` drives them while applying remaining set-membership
@@ -22,6 +22,7 @@ use std::ops::Range;
 use ouroboros::self_referencing;
 
 use super::source_set::AbstractPropertySource;
+use crate::entity::hierarchy::AncestorWalk;
 use crate::entity::{Entity, EntityId, PopulationIterator};
 use crate::hashing::{IndexSet, IndexSetIter};
 
@@ -151,6 +152,8 @@ pub(super) enum SourceIterator<'a, E: Entity> {
     PropertyVecIter(Box<dyn AbstractPropertySource<'a, E> + 'a>),
     /// An iterator over a contiguous population subrange
     PopulationRange(PopulationRangeIterator<E>),
+    /// A walk from a hierarchy node up through its ancestors
+    Ancestors(AncestorWalk<'a>),
 }
 
 impl<'a, E: Entity> Debug for SourceIterator<'a, E> {
@@ -159,6 +162,7 @@ impl<'a, E: Entity> Debug for SourceIterator<'a, E> {
             SourceIterator::IndexIter(_iter) => write!(f, "IndexIter"),
             SourceIterator::PropertyVecIter(_iter) => write!(f, "PropertyVecIter"),
             SourceIterator::PopulationRange(..) => write!(f, "PopulationRange"),
+            SourceIterator::Ancestors(..) => write!(f, "Ancestors"),
         }
     }
 }
@@ -174,6 +178,7 @@ impl<'a, E: Entity> SourceIterator<'a, E> {
             }
             SourceIterator::PropertyVecIter(source) => source.contains(id),
             SourceIterator::PopulationRange(source) => source.range().contains(&id.0),
+            SourceIterator::Ancestors(walk) => walk.contains(id.0),
         }
     }
 }
@@ -189,6 +194,7 @@ impl<'a, E: Entity> Iterator for SourceIterator<'a, E> {
             }
             SourceIterator::PropertyVecIter(iter) => iter.next(),
             SourceIterator::PopulationRange(iter) => iter.next(),
+            SourceIterator::Ancestors(walk) => walk.next().map(EntityId::new),
         }
     }
 
@@ -198,6 +204,7 @@ impl<'a, E: Entity> Iterator for SourceIterator<'a, E> {
             SourceIterator::IndexIter(iter) => iter.with_iter(|iter| iter.size_hint()),
             SourceIterator::PropertyVecIter(iter) => iter.size_hint(),
             SourceIterator::PopulationRange(iter) => iter.size_hint(),
+            SourceIterator::Ancestors(walk) => walk.size_hint(),
         }
     }
 
@@ -208,6 +215,7 @@ impl<'a, E: Entity> Iterator for SourceIterator<'a, E> {
             SourceIterator::IndexIter(mut iter) => iter.with_iter_mut(|iter| iter.count()),
             SourceIterator::PropertyVecIter(iter) => iter.count(),
             SourceIterator::PopulationRange(iter) => iter.count(),
+            SourceIterator::Ancestors(walk) => walk.count(),
         }
     }
 
@@ -216,6 +224,7 @@ impl<'a, E: Entity> Iterator for SourceIterator<'a, E> {
             Self::IndexIter(mut iter) => iter.with_iter_mut(|iter| iter.last().copied()),
             Self::PropertyVecIter(iter) => iter.last(),
             Self::PopulationRange(iter) => iter.last(),
+            Self::Ancestors(walk) => walk.last().map(EntityId::new),
         }
     }
 
@@ -225,6 +234,7 @@ impl<'a, E: Entity> Iterator for SourceIterator<'a, E> {
             Self::IndexIter(iter) => iter.with_iter_mut(|iter| iter.nth(n).copied()),
             Self::PropertyVecIter(iter) => iter.nth(n),
             Self::PopulationRange(iter) => iter.nth(n),
+            Self::Ancestors(walk) => walk.nth(n).map(EntityId::new),
         }
     }
 
@@ -238,6 +248,7 @@ impl<'a, E: Entity> Iterator for SourceIterator<'a, E> {
             }
             Self::PropertyVecIter(iter) => iter.for_each(f),
             Self::PopulationRange(iter) => iter.for_each(f),
+            Self::Ancestors(walk) => walk.for_each(|node| f(EntityId::new(node))),
         }
     }
 
@@ -251,6 +262,7 @@ impl<'a, E: Entity> Iterator for SourceIterator<'a, E> {
             }
             Self::PropertyVecIter(iter) => iter.fold(init, f),
             Self::PopulationRange(iter) => iter.fold(init, f),
+            Self::Ancestors(walk) => walk.fold(init, |acc, node| f(acc, EntityId::new(node))),
         }
     }
 }

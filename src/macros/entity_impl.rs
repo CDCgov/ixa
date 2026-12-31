@@ -30,10 +30,13 @@ macro_rules! define_entity {
 #[macro_export]
 macro_rules! impl_entity {
     ($entity_name:ident) => {
+        $crate::impl_entity!(pub, $entity_name);
+    };
+    ($vis:vis, $entity_name:ident) => {
         // Alias of the form `MyEntityId = EntityId<MyEntity>`
         $crate::paste::paste! {
             #[allow(unused)]
-            pub type [<$entity_name Id>] = $crate::entity::EntityId<$entity_name>;
+            $vis type [<$entity_name Id>] = $crate::entity::EntityId<$entity_name>;
         }
 
         impl $crate::entity::Entity for $entity_name {

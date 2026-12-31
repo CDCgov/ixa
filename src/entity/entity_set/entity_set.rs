@@ -109,6 +109,7 @@ impl<'a, E: Entity> EntitySet<'a, E> {
     }
 
     /// Create an entity set from a single source set.
+    #[inline]
     pub(crate) fn from_source(source: SourceSet<'a, E>) -> Self {
         Self::new(EntitySetInner::Source(source))
     }
@@ -477,7 +478,8 @@ impl<'a, E: Entity> EntitySet<'a, E> {
 
     /// Returns `Some(length)` only when the set length is trivially known.
     ///
-    /// This is true only for direct `SourceSet` leaves except `PropertySet`.
+    /// This is true only for direct `SourceSet` leaves except `PropertySet`
+    /// and `Ancestors`.
     /// Composite expressions return `None`.
     #[must_use]
     pub fn try_len(&self) -> Option<usize> {
@@ -571,6 +573,7 @@ impl<'a, E: Entity> IntoIterator for EntitySet<'a, E> {
     type Item = EntityId<E>;
     type IntoIter = EntitySetIterator<'a, E>;
 
+    #[inline]
     fn into_iter(self) -> Self::IntoIter {
         EntitySetIterator::new(self)
     }
