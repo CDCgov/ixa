@@ -478,7 +478,8 @@ impl<'a, E: Entity> EntitySet<'a, E> {
 
     /// Returns `Some(length)` only when the set length is trivially known.
     ///
-    /// This is true only for direct `SourceSet` leaves except `PropertySet`.
+    /// This is true only for direct `SourceSet` leaves except `PropertySet`
+    /// and `Ancestors`.
     /// Composite expressions return `None`.
     #[must_use]
     pub fn try_len(&self) -> Option<usize> {

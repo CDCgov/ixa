@@ -201,10 +201,11 @@ Real-world boundaries often overlap instead of forming a strict tree:
 
 When building nodes directly in Rust (for tests, synthetic setups, or custom
 loaders), call `add_node` with the level constant (or the hierarchy marker
-itself for unleveled hierarchies), the parent or parents (`None` for a root,
-`Some(parent)` for one parent, or an array for multiple parents, as in
-`add_node(level, [parent_a, parent_b], data)`), and the node's data. Use `add_parent(child, parent)` if you need to wire parent
-links after nodes are already created:
+itself for unleveled hierarchies), the parent or parents (`None` for a
+top-level node, `Some(parent)` for one parent, or an array for multiple
+parents, as in `add_node(level, [parent_a, parent_b], data)`), and the node's
+data. Use `add_parent(child, parent)` if you need to wire parent links after
+nodes are already created:
 
 ```rust
 impl ZoneData {
@@ -263,12 +264,17 @@ Once your hierarchy is built, you can check membership, look up an enclosing
 level, list all nodes at a level, or inherit a setting from a parent region:
 
 ```rust
-// 1. Check whether a place falls inside a region (follows all parent paths).
+// 1. Check whether a place sits strictly inside a region (follows all parent paths).
+// `has_ancestor` and `has_descendant` are strict: a node is not its own ancestor
+// or descendant.
 assert!(context.has_ancestor(lincoln_high, marion_county));
 assert!(context.has_ancestor(lincoln_high, central_health));
 assert!(context.has_descendant(marion_county, lincoln_high));
+assert!(!context.has_ancestor(lincoln_high, lincoln_high));
 
-// 2. Check a node's level or find the enclosing ancestor at a given level.
+// 2. Check a node's level or find the enclosing node at a given level
+// (starts with the node itself, so `ancestor_at_level(lincoln_high, Zone::School)`
+// returns `Some(lincoln_high)`).
 assert_eq!(context.node_level(lincoln_high), Zone::School);
 assert_eq!(
     context.ancestor_at_level(lincoln_high, Zone::County),
@@ -285,20 +291,33 @@ assert_eq!(
     vec![lincoln_high, oakridge_middle, maple_elementary]
 );
 
-// 4. Inherit a value from the nearest parent that sets one (Central Health District).
+// 4. Inherit a value from the nearest node that sets one, starting with
+// `lincoln_high` itself and walking up to `Central Health District`.
 let mask_factor = context
     .ancestors(lincoln_high)
     .into_iter()
     .find_map(|zone| context.node_data(zone).mask_factor)
     .unwrap_or(1.0);
 assert_eq!(mask_factor, 0.6);
-// `ancestors` returns an entity set, so it also answers membership directly.
+// `ancestors` returns an entity set that includes the starting node itself, so
+// `ancestors(node).contains(node)` is `true` even though
+// `has_ancestor(node, node)` is `false`.
+assert!(context.ancestors(lincoln_high).contains(lincoln_high));
 assert!(context.ancestors(lincoln_high).contains(central_health));
 
-// 5. List everything inside a region (the region itself and all descendants).
-let inside_health_district = context.subtree(central_health);
+// 5. List a region itself and all of its descendants (moving downward).
+let inside_health_district = context.descendants(central_health);
+assert!(inside_health_district.contains(&central_health));
 assert!(inside_health_district.contains(&lincoln_high));
 ```
+
+> **Note on self-inclusion:** `has_ancestor` and `has_descendant` are strict
+> (`has_ancestor(node, node)` and `has_descendant(node, node)` are `false`),
+> whereas the traversal methods (`ancestors`, `ancestor_at_level`,
+> `ancestors_at_level`, and `descendants`) include `node` itself
+> (`ancestors(node).contains(node)` is `true`). Including `node` lets
+> inheritance lookups and level queries check the starting node first before
+> walking upward.
 
 ## One hierarchy or several?
 
@@ -336,11 +355,11 @@ struct PlaceData {
 | `context.node_data(node)` / `context.node_data_mut(node)` | Reads or updates the data stored on `node` |
 | `context.parent_of(node)` | Returns the first direct parent of `node`, or `None` if it is a top-level node |
 | `context.parents_of(node)` | Returns all direct parents of `node` |
-| `context.ancestors(node)` | Returns the set of `node` and all of its parents, grandparents, and so on; iterating it starts at `node` and moves upward |
+| `context.ancestors(node)` | Returns the set of `node` itself and all of its ancestors (`ancestors(node).contains(node)` is `true`); iterating it starts at `node` and moves upward |
 | `context.ancestor_at_level(node, level)` | Returns the first node in `context.ancestors(node)` at `level`, if any |
 | `context.ancestors_at_level(node, level)` | Iterates over every node in `context.ancestors(node)` at `level` (for multi-parent DAGs) |
 | `context.nodes_at_level(level)` | Returns every node created at `level`, in creation order |
-| `context.has_ancestor(node, ancestor)` | Returns `true` if `ancestor` is above `node` through any chain of parents (a node is not its own ancestor) |
-| `context.has_descendant(node, descendant)` | Returns `true` if `descendant` is below `node` through any chain of children (a node is not its own descendant) |
+| `context.has_ancestor(node, ancestor)` | Returns `true` if `ancestor` is strictly above `node` through any chain of parents (`has_ancestor(node, node)` is `false`) |
+| `context.has_descendant(node, descendant)` | Returns `true` if `descendant` is strictly below `node` through any chain of children (`has_descendant(node, node)` is `false`) |
 | `context.children(parent)` | Returns the direct children of `parent` |
-| `context.subtree(root)` | Returns `root` and every node underneath it |
+| `context.descendants(node)` | Returns `node` itself and all of its descendants in deduplicated breadth-first order, starting at `node` and moving downward |

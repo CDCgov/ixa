@@ -1,4 +1,4 @@
-//! Lightweight parent-child hierarchies and DAGs with arbitrary per-node data.
+//! Lightweight parent-child hierarchies (directed acyclic graphs) with arbitrary per-node data.
 //!
 //! [`define_hierarchy!`](crate::define_hierarchy) creates a typed entity ID
 //! (`RegionId = EntityId<Region>`) and stores each node's parent(s), children,
@@ -811,8 +811,8 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
     /// Add a new node to hierarchy `L::Hierarchy` at `level` (for an unleveled
     /// hierarchy, pass the hierarchy marker itself; for a leveled hierarchy,
     /// pass a level constant or enum variant like `Zone::County`) with
-    /// `parents` (`None` for a root, `Some(parent)` for a single parent, or
-    /// `[parent_a, parent_b]` for multiple parents) and `data`.
+    /// `parents` (`None` for a top-level node, `Some(parent)` for a single
+    /// parent, or `[parent_a, parent_b]` for multiple parents) and `data`.
     fn add_node<L: HierarchyLevel>(
         &mut self,
         level: L,
@@ -1003,13 +1003,13 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
             .expect("node was not created with add_node")
     }
 
-    /// The primary direct parent of `node`, or `None` for a root.
+    /// The first direct parent of `node`, or `None` for a top-level node.
     #[inline]
     fn parent_of<H: Hierarchy>(&self, node: EntityId<H>) -> Option<EntityId<H>> {
         H::store(self).parent_of(node)
     }
 
-    /// Every direct parent of `node` (0 for a root, 1 in a tree, 2+ in a DAG).
+    /// Every direct parent of `node` (0 for a top-level node, 1 in a tree, 2+ in a DAG).
     fn parents_of<H: Hierarchy>(&self, node: EntityId<H>) -> Vec<EntityId<H>> {
         H::store(self).parents_of(node).into_vec()
     }
@@ -1017,6 +1017,12 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
     /// The set of `node` and all its ancestors. Iterating it visits `node`
     /// first, then its ancestors from nearest to farthest; combining it with
     /// another set does not keep that order.
+    ///
+    /// Unlike [`has_ancestor`](Self::has_ancestor), which is strict
+    /// (`has_ancestor(node, node)` is `false`), `ancestors(node)` includes
+    /// `node` itself (`ancestors(node).contains(node)` is `true`) so callers
+    /// such as policy inheritance and [`ancestor_at_level`](Self::ancestor_at_level)
+    /// check `node` before walking upward.
     #[inline]
     fn ancestors<H: Hierarchy>(&self, node: EntityId<H>) -> EntitySet<'_, H> {
         let source = AncestorSource {
@@ -1026,15 +1032,18 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
         EntitySet::from_source(SourceSet::Ancestors(source))
     }
 
-    /// Whether `ancestor` is above `node` through any chain of parents. A node
-    /// is not its own ancestor.
+    /// Whether `ancestor` is strictly above `node` through any chain of parents.
+    /// A node is not its own ancestor (`has_ancestor(node, node)` is `false`;
+    /// by contrast, [`ancestors`](Self::ancestors) includes `node` itself).
     #[inline]
     fn has_ancestor<H: Hierarchy>(&self, node: EntityId<H>, ancestor: EntityId<H>) -> bool {
         node != ancestor && H::store(self).contains(ancestor, node)
     }
 
-    /// Whether `descendant` is below `node` through any chain of children. A
-    /// node is not its own descendant.
+    /// Whether `descendant` is strictly below `node` through any chain of
+    /// children. A node is not its own descendant (`has_descendant(node, node)`
+    /// is `false`; by contrast, [`descendants`](Self::descendants) includes
+    /// `node` itself).
     #[inline]
     fn has_descendant<H: Hierarchy>(&self, node: EntityId<H>, descendant: EntityId<H>) -> bool {
         self.has_ancestor(descendant, node)
@@ -1048,11 +1057,15 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
             .expect("node was not created with add_node")
     }
 
-    /// `root` and every descendant of `root`, in deduplicated breadth-first order.
-    fn subtree<H: Hierarchy>(&self, root: EntityId<H>) -> Vec<EntityId<H>> {
+    /// `node` and every descendant of `node`, in deduplicated breadth-first
+    /// order.
+    ///
+    /// Unlike [`has_descendant`](Self::has_descendant), which is strict,
+    /// `descendants(node)` includes `node` itself.
+    fn descendants<H: Hierarchy>(&self, node: EntityId<H>) -> Vec<EntityId<H>> {
         let store = H::store(self);
-        let mut result = vec![root];
-        let mut queue = VecDeque::from([root]);
+        let mut result = vec![node];
+        let mut queue = VecDeque::from([node]);
         if store.links.is_tree() {
             while let Some(current) = queue.pop_front() {
                 for &child in &store.children[current.0] {
@@ -1063,7 +1076,7 @@ pub trait ContextHierarchyExt: ContextBase + ContextEntitiesExt {
             return result;
         }
         let mut seen = HashSet::default();
-        seen.insert(root);
+        seen.insert(node);
         while let Some(current) = queue.pop_front() {
             for &child in &store.children[current.0] {
                 if seen.insert(child) {
@@ -1102,7 +1115,7 @@ mod tests {
     define_network!(Travel, Area, data = f64);
 
     #[test]
-    fn arbitrary_depth_ancestors_data_and_subtree() {
+    fn arbitrary_depth_ancestors_data_and_descendants() {
         let mut context = Context::new();
         let country = context.add_node(
             Area,
@@ -1170,8 +1183,8 @@ mod tests {
         assert!(block_lineage.contains(country));
         assert!(!context.ancestors(county).contains(block));
         assert_eq!(block_lineage.try_len(), None);
-        let above_county = block_lineage.difference(context.ancestors(county));
-        assert_eq!(above_county.to_owned_vec(), vec![block, tract]);
+        let below_county = block_lineage.difference(context.ancestors(county));
+        assert_eq!(below_county.to_owned_vec(), vec![block, tract]);
         let mut visited = Vec::new();
         for node in context.ancestors(tract) {
             visited.push(node);
@@ -1179,7 +1192,10 @@ mod tests {
         assert_eq!(visited, vec![tract, county, state, country]);
 
         assert_eq!(context.children(state), &[county]);
-        assert_eq!(context.subtree(state), vec![state, county, tract, block]);
+        assert_eq!(
+            context.descendants(state),
+            vec![state, county, tract, block]
+        );
 
         // Node IDs are ordinary EntityIds, so networks and EntityMaps work directly.
         context.add_edge_bidi(Travel, state, county, 0.2).unwrap();
@@ -1216,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_parent_dag_containment_ancestors_and_subtree() {
+    fn multi_parent_dag_containment_ancestors_and_descendants() {
         let mut context = Context::new();
         let county_q = context.add_node(
             Area,
@@ -1323,7 +1339,7 @@ mod tests {
         expected.sort();
         assert_eq!(either, expected);
         assert_eq!(
-            context.subtree(health_zone_k),
+            context.descendants(health_zone_k),
             vec![
                 health_zone_k,
                 district_n,
@@ -1474,6 +1490,165 @@ mod tests {
         let mut context = Context::new();
         let a = context.add_node(FlatRegion, None, ());
         context.add_parent(a, a);
+    }
+
+    #[test]
+    #[should_panic(expected = "would create a cycle")]
+    fn add_parent_rejects_cycle_in_dag_through_first_parent() {
+        let mut context = Context::new();
+        let top_a = context.add_node(FlatRegion, None, ());
+        let top_b = context.add_node(FlatRegion, None, ());
+        let mid = context.add_node(FlatRegion, [top_a, top_b], ());
+        let leaf = context.add_node(FlatRegion, Some(mid), ());
+        assert!(!FlatRegion::store(&context).links.is_tree());
+        context.add_parent(top_a, leaf);
+    }
+
+    #[test]
+    #[should_panic(expected = "would create a cycle")]
+    fn add_parent_rejects_cycle_in_dag_through_second_parent() {
+        let mut context = Context::new();
+        let grand_b = context.add_node(FlatRegion, None, ());
+        let top_a = context.add_node(FlatRegion, None, ());
+        let top_b = context.add_node(FlatRegion, Some(grand_b), ());
+        let mid = context.add_node(FlatRegion, [top_a, top_b], ());
+        let leaf = context.add_node(FlatRegion, Some(mid), ());
+        assert!(!FlatRegion::store(&context).links.is_tree());
+        // Only closes a cycle by following `mid`'s second parent (`top_b`) up to `grand_b`.
+        context.add_parent(grand_b, leaf);
+    }
+
+    define_hierarchy!(DiamondUnit {
+        Country,
+        State,
+        County,
+        District,
+        School,
+    });
+
+    #[test]
+    fn diamond_dag_is_valid_and_deduplicates_walks() {
+        let mut context = Context::new();
+        let country = context.add_node(DiamondUnit::Country, None, ());
+        let state = context.add_node(DiamondUnit::State, Some(country), ());
+        let county_a = context.add_node(DiamondUnit::County, Some(state), ());
+        let county_b = context.add_node(DiamondUnit::County, Some(state), ());
+        let district = context.add_node(DiamondUnit::District, [county_a, county_b], ());
+        let school = context.add_node(DiamondUnit::School, Some(district), ());
+        let unrelated = context.add_node(DiamondUnit::State, None, ());
+
+        // Adding a second diamond edge via `add_parent` in DAG mode must be accepted.
+        let annex = context.add_node(DiamondUnit::District, Some(county_a), ());
+        context.add_parent(annex, county_b);
+
+        let links = &DiamondUnit::store(&context).links;
+        assert!(!links.is_tree());
+
+        // `contains_dag` finds shared ancestors through either path and handles misses without looping.
+        assert!(links.contains_dag(state.0 as u32, school.0 as u32));
+        assert!(links.contains_dag(country.0 as u32, school.0 as u32));
+        assert!(links.contains_dag(county_b.0 as u32, school.0 as u32));
+        assert!(!links.contains_dag(unrelated.0 as u32, school.0 as u32));
+        assert!(!links.contains_dag(school.0 as u32, country.0 as u32));
+
+        assert!(context.has_ancestor(school, state));
+        assert!(context.has_ancestor(school, country));
+        assert!(!context.has_ancestor(school, unrelated));
+        assert!(context.has_descendant(country, school));
+
+        // `AncestorSource::len()` counts each shared ancestor once.
+        let school_source = AncestorSource {
+            links,
+            start: school.0 as u32,
+        };
+        assert_eq!(school_source.len(), 6);
+        let district_source = AncestorSource {
+            links,
+            start: district.0 as u32,
+        };
+        assert_eq!(district_source.len(), 5);
+
+        // `ancestors` visits each node once in breadth-first order.
+        assert_eq!(
+            context.ancestors(school).to_owned_vec(),
+            vec![school, district, county_a, county_b, state, country]
+        );
+        assert!(context.ancestors(school).contains(country));
+        assert!(!context.ancestors(school).contains(unrelated));
+
+        // `ancestors_at_level` yields both counties and deduplicates shared ancestors.
+        assert_eq!(
+            context
+                .ancestors_at_level(school, DiamondUnit::County)
+                .collect::<Vec<_>>(),
+            vec![county_a, county_b]
+        );
+        assert_eq!(
+            context
+                .ancestors_at_level(school, DiamondUnit::State)
+                .collect::<Vec<_>>(),
+            vec![state]
+        );
+        assert_eq!(
+            context
+                .ancestors_at_level(school, DiamondUnit::Country)
+                .collect::<Vec<_>>(),
+            vec![country]
+        );
+
+        // `descendants` visits each shared descendant once in breadth-first order.
+        assert_eq!(
+            context.descendants(country),
+            vec![country, state, county_a, county_b, district, annex, school]
+        );
+        assert_eq!(
+            context.descendants(state),
+            vec![state, county_a, county_b, district, annex, school]
+        );
+    }
+
+    #[test]
+    fn load_hierarchy_accepts_diamond_dag() {
+        let json = r#"[
+            {
+                "id": "state",
+                "level": "State",
+                "data": "Indiana",
+                "children": [
+                    { "id": "county_a", "level": "County", "data": "County A" },
+                    { "id": "county_b", "level": "County", "data": "County B" }
+                ]
+            },
+            {
+                "id": "tract",
+                "level": "Tract",
+                "parents": ["county_a", "county_b"],
+                "data": "Shared Tract"
+            }
+        ]"#;
+        let nodes: Vec<HierarchyNode<FipsRegion>> = serde_json::from_str(json).unwrap();
+        let mut context = Context::new();
+        let regions = context.load_hierarchy(nodes).unwrap();
+
+        let state = regions.get("state").unwrap();
+        let county_a = regions.get("county_a").unwrap();
+        let county_b = regions.get("county_b").unwrap();
+        let tract = regions.get("tract").unwrap();
+
+        assert_eq!(
+            context.ancestors(tract).to_owned_vec(),
+            vec![tract, county_a, county_b, state]
+        );
+        assert_eq!(
+            context
+                .ancestors_at_level(tract, FipsRegion::State)
+                .collect::<Vec<_>>(),
+            vec![state]
+        );
+        assert_eq!(
+            context.descendants(state),
+            vec![state, county_a, county_b, tract]
+        );
     }
 
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1675,6 +1850,75 @@ mod tests {
                     { "id": "a", "level": "State", "parents": ["c"], "data": "A" },
                     { "id": "b", "level": "County", "parents": ["a"], "data": "B" },
                     { "id": "c", "level": "Tract", "parents": ["b"], "data": "C" }
+                ]"#,
+                "cycle detected",
+            ),
+            // Cycle through nested children (node lists its own nested child in parents)
+            (
+                r#"[
+                    {
+                        "id": "a",
+                        "level": "State",
+                        "parents": ["b"],
+                        "data": "A",
+                        "children": [
+                            { "id": "b", "level": "County", "data": "B" }
+                        ]
+                    }
+                ]"#,
+                "cycle detected",
+            ),
+            // Deeper cycle through nested children
+            (
+                r#"[
+                    {
+                        "id": "a",
+                        "level": "State",
+                        "parents": ["c"],
+                        "data": "A",
+                        "children": [
+                            {
+                                "id": "b",
+                                "level": "County",
+                                "data": "B",
+                                "children": [
+                                    { "id": "c", "level": "Tract", "data": "C" }
+                                ]
+                            }
+                        ]
+                    }
+                ]"#,
+                "cycle detected",
+            ),
+            // Cycle closing only through a node's second parent
+            (
+                r#"[
+                    { "id": "top", "level": "State", "data": "Top" },
+                    { "id": "a", "level": "County", "parents": ["top", "c"], "data": "A" },
+                    { "id": "b", "level": "County", "parents": ["top", "a"], "data": "B" },
+                    { "id": "c", "level": "Tract", "parents": ["b"], "data": "C" }
+                ]"#,
+                "cycle detected",
+            ),
+            // Cycle closing through an explicit second parent alongside a nested parent
+            (
+                r#"[
+                    {
+                        "id": "top",
+                        "level": "State",
+                        "data": "Top",
+                        "children": [
+                            {
+                                "id": "a",
+                                "level": "County",
+                                "parents": ["b"],
+                                "data": "A",
+                                "children": [
+                                    { "id": "b", "level": "Tract", "data": "B" }
+                                ]
+                            }
+                        ]
+                    }
                 ]"#,
                 "cycle detected",
             ),
